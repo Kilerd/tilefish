@@ -61,4 +61,4 @@ pin 针对的是一个导出的产物，而不是一份配方：manifest 的 dig
 
 CI 在 GPU 上（标记为 `gpu` 的测试）断言：`jit` 构建的 cubin 具有 manifest 中那个 cubin 的 digest，`jit` 和 `replay` 逐字节一致，`replay` 与 `reference` 的差异在容差之内。容差按输入分布和 dtype 分别测量（输入输出为 f32、bf16 和 f16；正态、均匀、重尾、稀疏离群值、各种数量级的值），并在 `python/tests/test_gpu_reference.py` 中列成表：ULP 计数只有在结果远离零时才有意义（对均值很大的数据做 layernorm，输出很小），所以 bf16 输出的界限是最大参考值的半个 bf16 步长加上允许不同的元素比例，f32 softmax 的界限是绝对误差 5e-7，gelu 是 3e-5。在 `replay` 中通过的实验，逐个 kernel 来看，就是生产环境运行的东西。
 
-**没有 GPU 的导出。** cubin 不需要设备（Triton 针对一个架构做提前编译），但已 pin 的库调用和融合区域的验证需要。`tilefish.runtime.write_lock(directory, path)` 记录在 GPU 上的一次导出从其设备得知的东西，`export(..., lock=path)` 则在一台没有 GPU 的机器上逐字节一致地写出同样的文件，并与 lock（锁定表）的哈希对照（[`locked-export.md`](locked-export.md)）。
+**没有 GPU 的导出。** cubin 不需要设备（Triton 针对一个架构做提前编译），但已 pin 的库调用和融合区域的验证需要。`tilefish.runtime.write_lock(directory, path)` 记录在 GPU 上的一次导出从其设备得知的东西，`export(..., lock=path)` 则在一台没有 GPU 的机器上逐字节一致地写出同样的文件，并与 lock（锁定表）的哈希对照；lock 还说明是什么选择了每个算子的实现（[`locked-export.md`](locked-export.md)）。

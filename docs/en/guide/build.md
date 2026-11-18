@@ -243,4 +243,5 @@ experiment that passes in `replay` is, kernel for kernel, what production runs.
 
 **An export without a GPU.** A cubin needs no device (Triton compiles ahead of time for an architecture), but a pinned library call and the
 verification of fused regions do. `tilefish.runtime.write_lock(directory, path)` records what an export on a GPU learnt from its device, and
-`export(..., lock=path)` writes the same files byte for byte on a machine without one, held to the lock's hashes ([`locked-export.md`](locked-export.md)).
+`export(..., lock=path)` writes the same files byte for byte on a machine without one, held to the lock's hashes; the lock also says what chose the
+implementation of every operator ([`locked-export.md`](locked-export.md)).

@@ -5,6 +5,32 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
+## Unreleased
+
+A Python release: a lock says which implementation every operator runs and what chose it. The crates are unchanged (`tilefish` 0.0.11,
+`tilefish-capi` 0.0.2), and so are manifest schema 3, plan schema 1, every digest and every cubin: an export of 0.0.14's operators has 0.0.14's
+manifest, plan and set digests and the same cubins, and one more file next to the manifest, `selection.json`.
+
+### Locks say what chose each implementation (`docs/en/guide/locked-export.md`)
+
+- **Changed (breaking for locks): `tilefish.lock.v2`.** `write_lock` writes, besides every field of v1, `selections` (per operator, what chose its
+  implementation) and `graphs` (per graph, the operator each step runs, in order, the buckets that run the same together). A `tilefish.lock.v1` lock
+  is refused with a re-lock, which every upgrade of tilefish needs anyway (a lock is of the tilefish that wrote it).
+- **`selections`: one record per choice point** (an extern, an extern declared `by_arch=` counted once; a kernel tilefish generated; a library
+  declaration): its `candidates` as declared (each `by_arch` implementation with its kernel, launch and `by_bucket` configurations; the imported
+  tables, or the heuristic's posture and what it is asked), what the export took per bucket (`chosen`: `at`, the candidate, the configuration, the
+  entries) and `chosen_by`: `by_arch`, `by_bucket`, `algos`, `heuristic:<posture>`, `rule:<name>` (tilefish's rules: a generated kernel's warps,
+  `rule:row.warps` and the others of `tilefish/lower.py`; a copy), or `call` (no declared alternative); `measured` is reserved and never written.
+  A cuBLASLt pin's nine configuration attributes, as cuBLASLt reads them back (in the form of an `AlgoTable` row), and a cuDNN pin with the names
+  of its knobs; `made_by` for what fusion made (a region, an epilogue hook, a library epilogue).
+- **`selection.json`**: every export writes them next to the manifest, by architecture, merged by operator. It is outside every digest and no host
+  reads it; the lock's `files` hold it. On the device a declared cuBLASLt configuration must read back as declared (refused otherwise).
+- **A locked export checks them.** What chose each implementation is made again from the declarations (a declared cuBLASLt configuration from its
+  table) and held to the lock field by field before anything is written; a heuristic's cuBLASLt configuration is the lock's, held by the sha256 of
+  `selection.json`. `write_lock` refuses a directory without `selection.json` or whose file does not describe its manifest.
+- `python/tests/locked_graphs.py` has an extern with an implementation per architecture and a configuration per bucket (`lk_rows`); its set is 17
+  files, 0 differences between a B300 MIG slice and a CPU-only machine, and between an RTX 5090 and the CPU-only machine.
+
 ## tilefish 0.0.14 (2026-11-17)
 
 A Python release, for a model migration whose CI and image builds have no GPU (`docs/en/scope.md`): locked exports. The crates are unchanged, so

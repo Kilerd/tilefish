@@ -91,6 +91,8 @@ sha256( b"tilefish.manifest-digest.v3\0" + canonical_json({"schema": 3, "kernels
 
 **锁定导出（locked export；tilefish 0.0.14）。** `tilefish.runtime.export(..., lock=path)` 在一台没有 GPU 的机器上逐字节一致地写出这个文档：由设备决定的字段（每个库条目的 `algo` 或 `pin`、`cublaslt_version` 或 `cudnn_version`、`sm_count`，`cublaslt.matmul` 的 `contract` 和 `verification`，每个 `canary`）取自 `tilefish.runtime.write_lock` 根据设备上的一次导出生成的 lock（锁定表）文件，并且每个文件都与 lock 记录的 sha256 对照（`docs/zh-CN/guide/locked-export.md`）。schema 中没有为它设的字段：读取方无法、也无需分辨是哪台机器写出了一个 manifest。
 
+**是什么选择了每个实现：`selection.json`（未发布）。** 导出还会在 manifest 旁边写出 `selection.json`：按架构和算子，记录其声明提供的实现（`by_arch=`、`by_bucket=`、`algos=`、一个启发式）、每个条目所取的实现以及是什么选择了它，还有每个 cuBLASLt pin 的九个配置属性，由 cuBLASLt 读回（`docs/zh-CN/guide/locked-export.md`，lock 会把它复制进去）。manifest 中没有字段指向它，也没有 digest 覆盖它，所以有它没它，manifest、它的 digest 和每个 pin 都一样；两个读取方都不看它。
+
 **manifest 旁边的 trace（追踪记录）（tilefish 0.0.9）。** 使用 `trace=True`（或 `TILEFISH_TRACE=1`）的导出还会在 manifest 所在目录中写入 `trace/`：每个二进制文件的每一层，供 `tilefish-explain` 使用（`docs/zh-CN/explain.md`）。manifest 中没有任何字段提到它，也没有 digest 覆盖它，因此不论有没有它，manifest、其 digest 和每个 pin 都相同；两个读取器都不查看它（读取器读取 `manifest.json` 及其提到的 cubin，不读该目录的其他内容）。它包含源码（kernel 的文件、生成的源码、Triton 的源码）：它不属于交付的内容，为 host 打包导出的工具会把它排除在外。
 
 ## 4. kernel 条目
