@@ -80,7 +80,7 @@ def test_the_manifest_has_one_library_entry_per_bucket_and_no_kernel(ops, export
     directory, manifest = exported
     doc = json.loads((directory / "manifest.json").read_text())
     assert doc["schema"] == 3 and doc["kernels"] == [] and len(doc["library"]) == len(ops) * len(BUCKETS)
-    assert [p.name for p in directory.iterdir()] == ["manifest.json"]  # a library entry has no file
+    assert sorted(p.name for p in directory.iterdir()) == ["manifest.json", "selection.json"]  # a library entry has no file (selection.json: what chose it)
     version = _cublaslt.version()
     for e in doc["library"]:
         n, k, bias = e["n"], e["k"], e["impl"].endswith("bias")

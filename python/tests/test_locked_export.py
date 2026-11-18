@@ -7,19 +7,22 @@ No ``from __future__ import annotations`` here: tilefish evaluates annotations a
 """
 
 import hashlib
+import importlib
 import json
+import linecache
 import pathlib
 import shutil
 import sys
 import tempfile
 
+import algo_fakes
 import fake_compile
 import pytest
 from binary_fakes import fake_binary_build, make_ptx_op, write_ptx
 
 import tilefish
-from tilefish import Dim, Tensor, TilefishLockError, bf16, f16, f32, runtime
-from tilefish import _binary, _conv, _cublaslt, _cudnn, _fusion, _library, _lock, _planrun, _trace
+from tilefish import AlgoTable, Dim, Out, Tensor, TilefishBuildError, TilefishLockError, bf16, const, f16, f32, runtime
+from tilefish import _binary, _conv, _cublaslt, _cudnn, _fusion, _library, _lock, _planrun, _selection, _trace
 
 ARCH = 103
 SMS = 30  # a MIG slice of a B300
@@ -68,8 +71,11 @@ GRAPHS = [lt_mlp, lt_conv]
 
 
 def fake_pin(spec, cap):
-    """What an export on the device pins for ``spec`` (the heuristic's algorithm, a verification and a canary), made up."""
+    """What an export on the device pins for ``spec`` (the heuristic's algorithm, or its table's, a verification and a canary), made up."""
     algo = hashlib.sha512(spec.stem.encode()).hexdigest()
+    if not isinstance(spec, _conv.ConvSpec) and spec.algos:
+        row = _library.table_for(spec.algos, f"sm_{cap}", SMS, CUBLASLT).algos[spec.key]
+        algo = algo_fakes.encode(row) if isinstance(row, dict) else row
     if isinstance(spec, _conv.ConvSpec):
         pin = _cudnn.pin_of({"api": "backend", "engine": 7, "knobs": [[1, 2], [3, 0]]})
         return _conv.BuiltConv(spec, f"sm_{cap}", pin, CUDNN, SMS, {"seed": 1, "y_digest": algo[:32]})
@@ -122,12 +128,14 @@ def lock_on_gpu(monkeypatch, tmp_path, ops=None, **kw):
         m.setattr(_planrun, "_verify_fusion", fake_verify)
         m.setattr(_library, "build_library", lambda spec, *, arch, canary=False, device_index=None: fake_pin(spec, arch))  # (an export of library ops)
         m.setattr(_conv, "build_conv", lambda spec, *, arch, canary=False, device_index=None: fake_pin(spec, arch))
+        m.setattr(_selection, "decode_algo", algo_fakes.decode)  # (what cuBLASLt reads back from a made-up pin)
         out = tmp_path / "gpu"
         runtime.export(GRAPHS if ops is None else ops, out, arch=ARCH, **kw)
         doc = runtime.write_lock(out, tmp_path / "sm_103.lock.json")
     for module, name in (
         (_planrun, "_pin_library"), (_planrun, "_verify_fusion"), (_library, "build_library"), (_conv, "build_conv"), (_cublaslt, "pin_algo"),
         (_cublaslt, "check_algo"), (_cudnn, "pin_conv"), (_cudnn, "check_pin"), (_fusion, "verify"), (_fusion, "verify_for_export"), (runtime, "_torch"),
+        (_selection, "decode_algo"),
     ):  # fmt: skip
         monkeypatch.setattr(module, name, no_device)
     return out, tmp_path / "sm_103.lock.json", doc
@@ -154,7 +162,7 @@ def test_a_locked_export_writes_the_bytes_of_the_export_on_the_gpu_and_asks_no_h
     assert files_of(tmp_path / "cpu") == files_of(gpu_dir)  # every file, byte for byte
     assert got.digest == doc["digests"]["set"]
     # the lock: the device, the toolchain, every pin with what the device measured, the verification of the regions, the digests, every file
-    assert doc["schema"] == "tilefish.lock.v1" and doc["tilefish"] == tilefish.__version__
+    assert doc["schema"] == "tilefish.lock.v2" and doc["tilefish"] == tilefish.__version__
     assert doc["device"] == {"arch": "sm_103", "sm_count": SMS}
     assert doc["toolchain"] == {"cublaslt": CUBLASLT, "cudnn": CUDNN, "ptxas": PTXAS, "triton": "3.5.1"}
     assert sorted(doc["library"]) == ["lt_conv1d.T128", "lt_conv1d.T64", "lt_down.M32", "lt_down.M64", "lt_up.M32", "lt_up.M64"]
@@ -164,7 +172,7 @@ def test_a_locked_export_writes_the_bytes_of_the_export_on_the_gpu_and_asks_no_h
     assert sorted(doc["fusion"]) == ["lt_conv", "lt_mlp"] and all(r["verified"] == {"runs": 4, "buckets": 2, "seeds": 2} for rs in doc["fusion"].values() for r in rs)
     assert set(doc["digests"]["plans"]) == {"lt_mlp", "lt_conv"} and doc["digests"]["manifest"] == tilefish.Manifest.load(gpu_dir).digest
     assert doc["files"] == {name: hashlib.sha256(data).hexdigest() for name, data in files_of(gpu_dir).items()}
-    assert {"manifest.json", "plans.json", "lt_mlp.plan.json", "lt_conv.plan.json", "lt_mlp.fusion.json", "lt_conv.fusion.json"} <= set(doc["files"])
+    assert {"manifest.json", "plans.json", "lt_mlp.plan.json", "lt_conv.plan.json", "lt_mlp.fusion.json", "lt_conv.fusion.json", "selection.json"} <= set(doc["files"])
     # canonical: the same directory gives the same bytes, and a locked export gives the same lock
     first = lock.read_bytes()
     runtime.write_lock(tmp_path / "cpu", tmp_path / "again.lock.json")
@@ -289,7 +297,7 @@ def test_a_malformed_lock_is_refused(fake, monkeypatch, tmp_path):
     _, lock, doc = lock_on_gpu(monkeypatch, tmp_path)
     text = lock.read_text()
     for edit, message in (
-        (lambda d: d.update(schema="tilefish.lock.v2"), "schema must be 'tilefish.lock.v1'"),
+        (lambda d: d.update(schema="tilefish.lock.v3"), "schema must be 'tilefish.lock.v2'"),
         (lambda d: d.pop("files"), r"must have the fields .*missing \['files'\]"),
         (lambda d: d["library"]["lt_up.M32"].update(algo="xyz"), "library.lt_up.M32.algo must be 128 lowercase hex digits"),
         (lambda d: d["library"]["lt_conv1d.T64"].update(pin={"api": "backend", "engine": -1, "knobs": []}), "engine index from 0"),
@@ -334,3 +342,223 @@ def test_write_lock_takes_one_export_of_one_device_whose_regions_were_verified(f
     with pytest.raises(TilefishLockError, match=r"the fused regions of 'lt_.*' were not verified by the export \(no CUDA device\)"):
         runtime.write_lock(tmp_path / "skipped", tmp_path / "x.lock.json")
     assert not (tmp_path / "x.lock.json").exists()
+
+
+
+# -- what chose each implementation: the lock's selections ----------------------------------------------------------------------------------------
+
+LTK = """from fake_jit import jit
+
+
+@jit
+def rows_a(x, y, n_rows, BLOCK_T):
+    return (x, y, n_rows, BLOCK_T)
+
+
+@jit
+def rows_b(x, y, n_rows, BLOCK_T):
+    return (x + 0, y, n_rows, BLOCK_T)
+"""
+
+TB = Dim("TB", buckets=[64, 4096])
+SMALL = tilefish.config(num_warps=2, BLOCK_T=32)
+BIG = tilefish.config(num_warps=8, num_stages=2, BLOCK_T=128)
+CONFIG = {"id": 21, "tile_id": 15, "stages_id": 18, "splitk_num": 1, "reduction_scheme": 0, "cta_swizzling": 0, "custom_option": 0, "inner_shape_id": 0, "cluster_shape_id": 0}
+
+
+@pytest.fixture
+def ltk(fake, tmp_path, monkeypatch):
+    """The fake Triton kernels of :func:`lt_rows` in a module ``ltk`` of their own."""
+    d = tmp_path / "kernels"
+    d.mkdir()
+    (d / "ltk.py").write_text(LTK)
+    monkeypatch.syspath_prepend(str(d))
+    sys.modules.pop("ltk", None)
+    importlib.invalidate_caches()
+    linecache.clearcache()
+    yield
+    sys.modules.pop("ltk", None)
+
+
+def lt_rows():
+    """An implementation per architecture (a fallback for any other), each with a configuration per bucket (the sm_120 one and the fallback: their
+    own for every bucket)."""
+
+    @tilefish.extern(
+        by_arch={
+            "sm_103": tilefish.impl(triton="ltk:rows_a", num_warps=4, by_bucket=lambda TB: SMALL if TB == 64 else BIG),
+            "sm_120": tilefish.impl(triton="ltk:rows_b", num_warps=2, by_bucket=lambda TB: None),
+        },
+        fallback=tilefish.impl(triton="ltk:rows_a", num_warps=4, by_bucket=lambda TB: None),
+        grid=lambda TB, BLOCK_T: (tilefish.cdiv(TB, BLOCK_T),),
+        name="lt_rows",
+    )
+    def lt_rows(x: Tensor[TB, 128, f32], y: Out[Tensor[TB, 128, f32]], n_rows: TB, BLOCK_T: const = 16): ...
+
+    return lt_rows
+
+
+def lt_up_table(config_64=CONFIG):
+    """``lt_up`` with its algorithms imported: a table for the device of the lock, its rows the nine attributes."""
+    table = AlgoTable("sm_103", SMS, CUBLASLT, {(32, 512, 256, True): CONFIG, (64, 512, 256, True): config_64})
+
+    @tilefish.library("lt_up_t", acc=f32, impl="cublaslt.gemm_bias", algos=table)
+    def lt_up_t(a: Tensor[M, 256, bf16], b: Tensor[512, 256, bf16], bias: Tensor[512, bf16]) -> Tensor[M, 512, bf16]: ...
+
+    return lt_up_t
+
+
+def test_the_lock_says_what_chose_each_implementation_and_what_each_step_runs(fake, monkeypatch, tmp_path):
+    gpu_dir, lock, doc = lock_on_gpu(monkeypatch, tmp_path)
+    sel = doc["selections"]
+    assert sorted(sel) == sorted(["lt_axpy", "lt_conv1d", "lt_down", "lt_norm", "lt_up", *(n for n in sel if n.startswith("fused_"))]) and len(sel) == 7
+    # a kernel tilefish generated: its warps by the row template's rule (the kernel declares none)
+    assert sel["lt_norm"]["candidates"] == {
+        "generated": {"kernel": "lowered test_locked_export:lt_norm, template row, lowering 1", "launch": "grid (M,), 1 warp, 3 stages; D=256 BLOCK_D=256"}
+    }
+    assert sel["lt_norm"]["chosen"] == [{"at": "every call", "candidate": "generated", "chosen_by": "rule:row.warps", "entries": ["lt_norm"]}]
+    # a prebuilt PTX with no alternative: the graph's code called it
+    assert sel["lt_axpy"]["chosen"][0]["chosen_by"] == "call" and sel["lt_axpy"]["candidates"]["declared"]["kernel"].startswith("ptx tf_k (sha256 ")
+    # cuBLASLt: the heuristic and what it is asked; each pin's nine attributes, as cuBLASLt reads them back (algo_fakes here)
+    up = sel["lt_up"]
+    assert up["candidates"] == {
+        "heuristic": {
+            "asks": "cuBLASLt's heuristic, the first of 8 answers, 16-byte alignment, within 8519680 B of workspace, no split-K (a bias or an epilogue)",
+            "posture": "tilefish",
+        }
+    }
+    assert [(g["at"], g["chosen_by"], g["entries"]) for g in up["chosen"]] == [("M=32", "heuristic:tilefish", ["lt_up.M32"]), ("M=64", "heuristic:tilefish", ["lt_up.M64"])]
+    assert all(g["config"] == algo_fakes.decode(doc["library"][g["entries"][0]]["algo"]) for g in up["chosen"])
+    assert up["problem"] == "a: Tensor[M, 256, bf16], b: Tensor[512, 256, bf16], bias: Tensor[512, bf16] -> Tensor[M, 512, bf16]; layout TN, f32 accumulate, epilogue bias"
+    assert sel["lt_down"]["problem"].endswith("epilogue relu_bias, beta 1")
+    # cuDNN: the pin read with the names of its knobs, the buckets that took the same pin together
+    assert sel["lt_conv1d"]["chosen"] == [
+        {"at": "T=64, T=128", "candidate": "heuristic", "chosen_by": "heuristic:instant", "entries": ["lt_conv1d.T64", "lt_conv1d.T128"], "pin": "engine 7: SWIZZLE=2 USE_TEX=0"}
+    ]
+    # the fused regions: what made them, and the rule of their warps
+    fused = {n: r for n, r in sel.items() if n.startswith("fused_")}
+    assert sorted(r["made_by"] for r in fused.values()) == ["rule:fusion.v2, lt_conv region 0 (cast, mul)", "rule:fusion.v2, lt_mlp region 0 (cast, silu, cast)"]
+    assert all(r["chosen"][0]["chosen_by"] == "rule:elementwise.warps" for r in fused.values())
+    # what each step runs
+    region = {r["made_by"].split(", ")[1].split(" ")[0]: n for n, r in fused.items()}
+    assert doc["graphs"] == {
+        "lt_conv": {"steps": ["lt_conv1d", region["lt_conv"], "lt_axpy"]},
+        "lt_mlp": {"steps": ["lt_norm", "lt_up", region["lt_mlp"], "lt_down"]},
+    }
+    # the export's selection.json holds them, for its architecture; the lock holds the file too
+    assert json.loads((gpu_dir / "selection.json").read_text()) == {"schema": "tilefish.selection.v1", "selections": {"sm_103": sel}}
+
+
+def test_a_choice_per_architecture_and_per_bucket_reads_as_declared(ltk, monkeypatch, tmp_path):
+    op = lt_rows()
+    gpu_dir, lock, doc = lock_on_gpu(monkeypatch, tmp_path, ops=[op])
+    rec = doc["selections"]["lt_rows"]
+    assert rec["candidates"] == {
+        "fallback": {
+            "by_bucket": {"4 warps, 3 stages, grid (cdiv(TB, 16),); BLOCK_T=16": "TB=64, TB=4096"},
+            "for": "any other architecture (the fallback)",
+            "kernel": "triton ltk:rows_a",
+            "launch": "grid (cdiv(TB, 16),), 4 warps, 3 stages; BLOCK_T=16",
+        },
+        "sm_103": {
+            "by_bucket": {"2 warps, 3 stages, grid (cdiv(TB, 32),); BLOCK_T=32": "TB=64", "8 warps, 2 stages, grid (cdiv(TB, 128),); BLOCK_T=128": "TB=4096"},
+            "for": "sm_103",
+            "kernel": "triton ltk:rows_a",
+            "launch": "grid (cdiv(TB, 16),), 4 warps, 3 stages; BLOCK_T=16",
+        },
+        "sm_120": {
+            "by_bucket": {"2 warps, 3 stages, grid (cdiv(TB, 16),); BLOCK_T=16": "TB=64, TB=4096"},
+            "for": "sm_120",
+            "kernel": "triton ltk:rows_b",
+            "launch": "grid (cdiv(TB, 16),), 2 warps, 3 stages; BLOCK_T=16",
+        },
+    }
+    assert rec["chosen"] == [
+        {"at": "TB=64", "candidate": "sm_103", "chosen_by": "by_arch, by_bucket", "config": "2 warps, 3 stages, grid (cdiv(TB, 32),); BLOCK_T=32", "entries": ["lt_rows.TB64"]},
+        {"at": "TB=4096", "candidate": "sm_103", "chosen_by": "by_arch, by_bucket", "config": "8 warps, 2 stages, grid (cdiv(TB, 128),); BLOCK_T=128", "entries": ["lt_rows.TB4096"]},
+    ]
+    runtime.export([op], tmp_path / "cpu", lock=lock)
+    assert files_of(tmp_path / "cpu") == files_of(gpu_dir)
+    # on another architecture, the implementation declared for it, or the fallback
+    for arch, candidate in ((120, "sm_120"), (90, "fallback")):
+        runtime.export([op], tmp_path / f"sm_{arch}", arch=arch)
+        got = _lock.lock_of(tmp_path / f"sm_{arch}")["selections"]["lt_rows"]["chosen"]
+        assert [(g["at"], g["candidate"], g["chosen_by"]) for g in got] == [("TB=64, TB=4096", candidate, "by_arch, by_bucket")]
+    # what chose it is made again from the declarations: a lock that says otherwise is refused before anything is written
+    for edit, where in (
+        (lambda d: d["selections"]["lt_rows"]["chosen"][0].update(chosen_by="by_bucket"), r"selections.lt_rows.chosen\[0\].chosen_by 'by_bucket', and the declarations give 'by_arch, by_bucket'"),
+        (lambda d: d["selections"]["lt_rows"]["candidates"]["sm_120"].update(kernel="triton ltk:rows_c"), r"selections.lt_rows.candidates.sm_120.kernel 'triton ltk:rows_c', and the declarations give 'triton ltk:rows_b'"),
+        (lambda d: d["selections"]["lt_rows"]["chosen"][1].update(config="8 warps"), r"selections.lt_rows.chosen\[1\].config '8 warps'"),
+    ):
+        with pytest.raises(TilefishLockError, match=rf"says at {where}.*if the change is meant, re-lock on a GPU"):
+            runtime.export([op], tmp_path / "edited", lock=edited(lock, tmp_path, edit))
+        assert not (tmp_path / "edited").exists()
+
+
+def test_a_declared_cublaslt_configuration_is_held_to_its_table_and_a_heuristic_one_to_the_lock(fake, monkeypatch, tmp_path):
+    ops = [lt_up_table(), lt_up]
+    gpu_dir, lock, doc = lock_on_gpu(monkeypatch, tmp_path, ops=ops)
+    rec = doc["selections"]["lt_up_t"]
+    assert rec["candidates"] == {"algos": {"tables": ["sm_103 with 30 SMs, cuBLASLt 120804"]}}
+    assert rec["chosen"] == [{"at": "M=32, M=64", "candidate": "algos", "chosen_by": "algos", "config": CONFIG, "entries": ["lt_up_t.M32", "lt_up_t.M64"]}]
+    assert doc["selections"]["lt_up"]["chosen"][0]["chosen_by"] == "heuristic:tilefish"
+    runtime.export(ops, tmp_path / "cpu", lock=lock)
+    assert files_of(tmp_path / "cpu") == files_of(gpu_dir)
+    # a declared configuration is the table's: the locked export makes it again from the declaration
+    bad = edited(lock, tmp_path, lambda d: d["selections"]["lt_up_t"]["chosen"][0]["config"].update(tile_id=16))
+    with pytest.raises(TilefishLockError, match=r"says at selections.lt_up_t.chosen\[0\].config.tile_id 16, and the declarations give 15"):
+        runtime.export(ops, tmp_path / "a", lock=bad)
+    # a heuristic's is what cuBLASLt read on the device: no locked export can read it again, and the file it is in holds the lock to it
+    bad = edited(lock, tmp_path, lambda d: d["selections"]["lt_up"]["chosen"][0]["config"].update(tile_id=16))
+    with pytest.raises(TilefishLockError, match=r"a file the export wrote, 'selection.json', is not the lock's"):
+        runtime.export(ops, tmp_path / "b", lock=bad)
+    # on the device, a declared configuration cuBLASLt reads back as another is refused: the selection would not say what runs
+    with monkeypatch.context() as m:
+        m.setattr(_library, "build_library", lambda spec, *, arch, canary=False, device_index=None: _library.BuiltLibrary(spec, f"sm_{arch}", algo_fakes.encode({**CONFIG, "stages_id": 9}), CUBLASLT, SMS))
+        m.setattr(_selection, "decode_algo", algo_fakes.decode)
+        with pytest.raises(TilefishBuildError, match=r"'lt_up_t.M32': cuBLASLt encodes the configuration its algos= table declares, .* as an algorithm that it reads back as .*'stages_id': 9"):
+            runtime.export([lt_up_table()], tmp_path / "c", arch=ARCH)
+
+
+def test_a_lock_without_selections_or_of_another_format_is_refused(fake, monkeypatch, tmp_path):
+    gpu_dir, lock, doc = lock_on_gpu(monkeypatch, tmp_path)
+    with pytest.raises(TilefishLockError, match=r"is a tilefish.lock.v1 lock \(tilefish 0.0.14\), and this tilefish reads tilefish.lock.v2.*re-lock with this tilefish on a GPU"):
+        runtime.export(GRAPHS, tmp_path / "a", lock=edited(lock, tmp_path, lambda d: d.update(schema="tilefish.lock.v1")))
+    for edit, message in (
+        (lambda d: d.pop("selections"), r"missing \['selections'\]"),
+        (lambda d: d["selections"]["lt_up"]["chosen"][0].update(chosen_by="fastest"), r"chosen_by must be one of by_arch, by_bucket, algos, call, measured"),
+        (lambda d: d["selections"]["lt_up"]["chosen"][0]["config"].pop("id"), r"lt_up.chosen\[0\].config must be a text, or the nine attributes of a cuBLASLt algorithm"),
+        (lambda d: d["graphs"].update(lt_mlp={"steps": "lt_norm"}), r"graphs.lt_mlp.steps must be a list of operator names"),
+    ):
+        with pytest.raises(TilefishLockError, match=message):
+            runtime.export(GRAPHS, tmp_path / "b", lock=edited(lock, tmp_path, edit))
+    # what made a region and what a step runs are what the declarations and the files say
+    region = next(n for n in doc["selections"] if n.startswith("fused_"))
+    with pytest.raises(TilefishLockError, match=rf"says at selections.{region}.made_by 'rule:fusion.v1"):
+        runtime.export(GRAPHS, tmp_path / "c", lock=edited(lock, tmp_path, lambda d: d["selections"][region].update(made_by="rule:fusion.v1, by hand")))
+    with pytest.raises(TilefishLockError, match=r"is not the lock of the files it holds: at graphs.lt_mlp.steps\[0\] it has 'lt_up'"):
+        runtime.export(GRAPHS, tmp_path / "d", lock=edited(lock, tmp_path, lambda d: d["graphs"]["lt_mlp"]["steps"].__setitem__(0, "lt_up")))
+    # an export directory without its selection.json (an older export's, or a file removed) is not locked
+    (gpu_dir / "selection.json").unlink()
+    with pytest.raises(TilefishLockError, match=r"has no selection.json: an export of this tilefish writes one"):
+        runtime.write_lock(gpu_dir, tmp_path / "x.lock.json")
+
+
+@tilefish.library("lt_gemm", acc=f32, impl="cublaslt.gemm")
+def lt_gemm(a: Tensor[M, 256, bf16], b: Tensor[512, 256, bf16]) -> Tensor[M, 512, bf16]: ...
+
+
+@tilefish.graph(fusion=tilefish.fusion(epilogues="library"))
+def lt_epilogue(x: Tensor[M, 256, bf16], w: Tensor[512, 256, bf16], bias: Tensor[512, bf16]):
+    return (lt_gemm(x, w).to(f32) + bias.to(f32)).to(bf16)  # a GEMM and the bias after it: one cublaslt.matmul with the bias epilogue
+
+
+def test_an_operator_tilefish_made_says_what_made_it(fake, monkeypatch, tmp_path):
+    gpu_dir, lock, doc = lock_on_gpu(monkeypatch, tmp_path, ops=lt_epilogue)
+    rec = doc["selections"]["lt_gemm__bias"]
+    assert rec["made_by"] == "rule:fusion.library-epilogue, lt_epilogue: lt_gemm and the bias after it"
+    assert [g["chosen_by"] for g in rec["chosen"]] == ["heuristic:tilefish", "heuristic:tilefish"] and "lt_gemm" not in doc["selections"]
+    assert rec["problem"].endswith("layout TN, f32 accumulate, epilogue bias")
+    assert doc["graphs"] == {"lt_epilogue": {"steps": ["lt_gemm__bias"]}}
+    runtime.export(lt_epilogue, tmp_path / "cpu", lock=lock)
+    assert files_of(tmp_path / "cpu") == files_of(gpu_dir)

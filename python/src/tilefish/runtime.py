@@ -1222,6 +1222,7 @@ def _export(
     built: "list[BuiltKernel]" = []
     pinned_library: "list[Any]" = []
     traces: "list[Any]" = []
+    chosen: "list[Any]" = []  # (the operator as declared, its lowering, a spec, its pin): what selection.json says of every entry
     for op in items:
         if isinstance(op, LibraryOp) and op.impl is not None:  # a pinned library operation (a cuBLASLt GEMM, a cuDNN convolution): an entry, no file
             from ._conv import build_conv, is_conv
@@ -1230,12 +1231,15 @@ def _export(
             for lspec in library_specs_of(op):
                 if lock is not None:  # what the export on the lock's device pinned, from the lock: no heuristic, no library
                     pinned_library.append(_lock.locked_library(lspec, lock, cap))
-                    continue
-                pinned_library.append(build_conv(lspec, arch=cap, canary=True) if is_conv(op) else build_library(lspec, arch=cap, canary=True))
+                else:
+                    pinned_library.append(build_conv(lspec, arch=cap, canary=True) if is_conv(op) else build_library(lspec, arch=cap, canary=True))
+                chosen.append((op, None, lspec, pinned_library[-1]))
             continue
         target = _target(op).at(cap)  # an extern declared with by_arch=: the implementation of the target architecture
         extern = target.launch_extern()
+        public = op.kernel if isinstance(op, LoweredKernel) else op
         for spec in target.compile_specs():
+            chosen.append((public, target.lowered, spec, None))
             jit = None
             if extern.binary is not None and extern.binary.kind == "cute":  # compiled by the DSL, its launch captured on the device (of arch)
                 from ._cute import build_cute
@@ -1254,6 +1258,11 @@ def _export(
                 _lock.check_built(built[-1], lock)
             if traced:
                 traces.append(_trace.item_of(built[-1], target, jit))
+    from . import _selection
+
+    selections = _selection.records(chosen, cap, _selection.config_for(lock))
+    if lock is not None:  # what chose each implementation, made from the declarations, is the lock's: before anything is written
+        _selection.check_against_lock(selections, lock)
     path, written = write_manifest_doc(
         built, pathlib.Path(directory) / MANIFEST_NAME, cubins=True, merge=True, overwrite=overwrite, library=pinned_library
     )
@@ -1265,6 +1274,7 @@ def _export(
             f"written has digest {expected}: the directory changed while it was being exported"
         )
     loaded.pinned = True  # its digest is the one of the manifest this process wrote from its own builds
+    _selection.write(directory, cap, selections)
     if traced:
         _trace.write(directory, traces, loaded)
     if lock is not None:  # every file of the directory, the lock's

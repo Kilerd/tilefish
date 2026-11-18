@@ -6,13 +6,15 @@ verification of a graph's fused regions. Everything else (every cubin: Triton co
 function of the sources, the declarations and the toolchain.
 
 * :func:`write_lock` reads an export directory (made on a GPU of the target device) and writes its **lock**: every device fact the directory holds,
-  the toolchain versions it records, and the sha256 of every file. It reads files only.
+  the toolchain versions it records, what chose the implementation of every operator (``selections``, from the export's ``selection.json``:
+  :mod:`tilefish._selection`), the operator each step of each plan runs (``graphs``), and the sha256 of every file. It reads files only.
 * ``tilefish.runtime.export(ops, directory, lock=path)`` is the **locked export**: it builds every binary for the lock's architecture, takes every
   device fact from the lock and never asks a heuristic, runs nothing on a device (with or without one), writes the files an export writes, and
   holds every file to the lock's sha256 (:func:`verify_tree`). A fact the lock does not have refuses the export with what to do: re-lock on a GPU.
 
 The lock is canonical JSON (sorted keys, one space of indent), so a re-lock that changes nothing changes no byte of it, and a review of its diff
-reads what changed: a pin, a version, a file. Its format is ``tilefish.lock.v1`` (the guide page lists every field).
+reads what changed: a pin, a version, a choice, a file. Its format is ``tilefish.lock.v2`` (the guide page lists every field; ``v1``, tilefish
+0.0.14's, had no ``selections`` and ``graphs``, and is refused with a re-lock).
 """
 
 from __future__ import annotations
@@ -30,8 +32,9 @@ from .errors import TilefishError, TilefishLockError, TilefishManifestError
 if TYPE_CHECKING:
     from ._build import BuiltKernel
 
-LOCK_SCHEMA = "tilefish.lock.v1"
-TOP_KEYS = ("schema", "tilefish", "device", "toolchain", "library", "fusion", "kernels", "digests", "files")
+LOCK_SCHEMA = "tilefish.lock.v2"
+LOCK_SCHEMA_V1 = "tilefish.lock.v1"  # tilefish 0.0.14's: refused, with what to do
+TOP_KEYS = ("schema", "tilefish", "device", "toolchain", "library", "fusion", "kernels", "selections", "graphs", "digests", "files")
 TOOLCHAIN_KEYS = {"triton": str, "ptxas": str, "cublaslt": int, "cudnn": int}
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _HEX128 = re.compile(r"[0-9a-f]{128}\Z")
@@ -216,6 +219,17 @@ def lock_of(directory: "str | os.PathLike[str]") -> "dict[str, Any]":
             verified.append({"region": i, "op": item["op"], "verified": item["verified"]})
         if verified:
             fusion[name] = verified
+    from . import _selection
+
+    found = _selection.read(directory)
+    if found is None:
+        raise TilefishLockError(
+            f"{str(directory)!r} has no {_selection.FILE_NAME}: an export of this tilefish writes one (what chose each operator's implementation), so the "
+            "directory is of an older export, or the file was removed; export with this tilefish into an empty directory and lock that"
+        )
+    known.add(_selection.FILE_NAME)
+    selections = _selections_of(directory, found, arch, m.doc)
+    graphs = _graphs_of(docs, m.doc)
     files = tree(directory)
     unknown = sorted(set(files) - known)
     if unknown:
@@ -231,9 +245,72 @@ def lock_of(directory: "str | os.PathLike[str]") -> "dict[str, Any]":
         "library": dict(sorted(library.items())),
         "fusion": dict(sorted(fusion.items())),
         "kernels": dict(sorted(kernels.items())),
+        "selections": selections,
+        "graphs": graphs,
         "digests": digests,
         "files": files,
     }
+
+
+def _selections_of(directory: pathlib.Path, found: "dict[str, Any]", arch: str, manifest: "dict[str, Any]") -> "dict[str, Any]":
+    """The selections of ``arch`` in the export's ``selection.json``, held to its manifest: every entry is in the selection of its operator, once, and
+    what a library entry's selection says chose it is what its entry records (an imported table, or the heuristic's posture, and the cuDNN pin)."""
+    from . import _cudnn, _selection
+
+    def stale(why: str) -> NoReturn:
+        raise TilefishLockError(
+            f"{_selection.FILE_NAME} in {str(directory)!r} does not describe the manifest next to it ({why}): it is left from another export into the "
+            "directory; export into an empty directory and lock that"
+        )
+
+    other = sorted(set(found["selections"]) - {arch})
+    if other or arch not in found["selections"]:
+        stale(f"it has selections for {other or 'no architecture'}, and the manifest's entries are for {arch}")
+    selections = found["selections"][arch]
+    where: "dict[str, tuple[str, dict[str, Any]]]" = {}
+    for name, rec in selections.items():
+        for g in rec.get("chosen", []) if isinstance(rec, dict) else []:
+            for stem in g.get("entries", []) if isinstance(g, dict) else []:
+                if stem in where:
+                    stale(f"'{stem}' is in two selections")
+                where[stem] = (name, g)
+    entries = {e["stem"]: e for e in [*manifest["kernels"], *manifest["library"]]}
+    if set(where) != set(entries):
+        missing, extra = sorted(set(entries) - set(where)), sorted(set(where) - set(entries))
+        stale(f"entries without a selection: {missing[:5]}; selections of entries the manifest does not have: {extra[:5]}")
+    for stem, e in entries.items():
+        name, g = where[stem]
+        if name != e["op"]:
+            stale(f"'{stem}' is an entry of the operator '{e['op']}', and its selection is of '{name}'")
+        if "impl" in e:  # a library entry
+            if e["impl"] == CONV_IMPL:
+                want = "algos" if e["choice"] == "imported" else f"heuristic:{e['choice']}"
+                if g.get("pin") != _selection.pin_text(_cudnn.pin_of(e["pin"])):
+                    stale(f"the pin of '{stem}' reads {g.get('pin')!r} in it, and the entry's is {_selection.pin_text(_cudnn.pin_of(e['pin']))!r}")
+            else:
+                want = "algos" if e.get("algo_source") == "imported" else f"heuristic:{e.get('heuristic', 'tilefish')}"
+                if not isinstance(g.get("config"), dict):
+                    stale(f"the cuBLASLt pin of '{stem}' has no configuration in it")
+            if g.get("chosen_by") != want:
+                stale(f"it says {g.get('chosen_by')!r} chose the pin of '{stem}', and the entry records {want!r}")
+    return selections
+
+
+def _graphs_of(docs: "list[dict[str, Any]]", manifest: "dict[str, Any]") -> "dict[str, Any]":
+    """The operator each step of each plan runs (``copy`` and ``memset`` for those): ``{"steps": [...]}`` when every bucket runs the same, else
+    ``{"buckets": [{"values": [...], "steps": [...]}, ...]}``, the buckets grouped by the steps they run."""
+    op_of = {e["stem"]: e["op"] for e in [*manifest["kernels"], *manifest["library"]]}
+    out: "dict[str, Any]" = {}
+    for doc in docs:
+        groups: "dict[tuple[str, ...], list[Any]]" = {}
+        for b in doc["buckets"]:
+            steps = tuple(op_of[st["entry"]] if "entry" in st else st["kind"] for st in b["steps"])
+            groups.setdefault(steps, []).append(b["values"])
+        if len(groups) == 1:
+            out[doc["graph"]] = {"steps": list(next(iter(groups)))}
+        else:
+            out[doc["graph"]] = {"buckets": [{"values": values, "steps": list(steps)} for steps, values in groups.items()]}
+    return dict(sorted(out.items()))
 
 
 def write_lock(directory: "str | os.PathLike[str]", path: "str | os.PathLike[str]") -> "dict[str, Any]":
@@ -338,7 +415,75 @@ def _check_library(path: str, stem: str, rec: Any) -> None:
         _bad(path, f"{where}.workspace_bytes must be an int from 1 to 2**40, got {rec['workspace_bytes']!r}")
 
 
+def _check_selections(path: str, doc: "dict[str, Any]") -> None:
+    from . import _cublaslt, _selection
+
+    if not isinstance(doc["selections"], dict):
+        _bad(path, "selections must be an object")
+    for name, rec in doc["selections"].items():
+        where = f"selections.{name}"
+        if not _STEM.match(name):
+            _bad(path, f"selections has a key that is not an operator name: {name!r}")
+        _keys(path, where, rec, ("candidates", "chosen"), ("made_by", "problem"))
+        for key in ("made_by", "problem"):
+            if key in rec and not isinstance(rec[key], str):
+                _bad(path, f"{where}.{key} must be a string")
+        cands = rec["candidates"]
+        if not isinstance(cands, dict) or not cands:
+            _bad(path, f"{where}.candidates must be a non-empty object")
+        for key, c in cands.items():
+            ok = isinstance(c, dict) and all(
+                isinstance(v, str)
+                or (isinstance(v, list) and all(isinstance(x, str) for x in v))
+                or (isinstance(v, dict) and all(isinstance(x, str) for x in v.values()))
+                for v in c.values()
+            )
+            if not ok:
+                _bad(path, f"{where}.candidates.{key} must be an object of texts")
+        if not isinstance(rec["chosen"], list) or not rec["chosen"]:
+            _bad(path, f"{where}.chosen must be a non-empty list")
+        for k, g in enumerate(rec["chosen"]):
+            at = f"{where}.chosen[{k}]"
+            _keys(path, at, g, ("at", "candidate", "chosen_by", "entries"), ("config", "pin"))
+            if not isinstance(g["at"], str) or g["candidate"] not in cands:
+                _bad(path, f"{at} must have an 'at' text and a candidate of {where}.candidates")
+            if not (isinstance(g["chosen_by"], str) and _selection.CHOSEN_BY.match(g["chosen_by"])):
+                _bad(path, f"{at}.chosen_by must be one of by_arch, by_bucket, algos, call, measured, heuristic:<posture>, rule:<name>, got {g['chosen_by']!r}")
+            if not isinstance(g["entries"], list) or not g["entries"] or not all(isinstance(s, str) and _STEM.match(s) for s in g["entries"]):
+                _bad(path, f"{at}.entries must be a non-empty list of stems")
+            if "config" in g:  # a kernel's configuration (a text), or a cuBLASLt pin's nine attributes
+                c = g["config"]
+                if not (isinstance(c, str) or (isinstance(c, dict) and sorted(c) == sorted(_cublaslt.ALGO_CONFIG_FIELDS) and all(type(v) is int for v in c.values()))):
+                    _bad(path, f"{at}.config must be a text, or the nine attributes of a cuBLASLt algorithm ({', '.join(_cublaslt.ALGO_CONFIG_FIELDS)}), ints")
+            if "pin" in g and not isinstance(g["pin"], str):
+                _bad(path, f"{at}.pin must be a string")
+    if not isinstance(doc["graphs"], dict):
+        _bad(path, "graphs must be an object")
+    for graph, rec in doc["graphs"].items():
+        where = f"graphs.{graph}"
+
+        def steps_ok(s: Any) -> bool:
+            return isinstance(s, list) and all(isinstance(x, str) for x in s)
+
+        if isinstance(rec, dict) and set(rec) == {"steps"}:
+            if not steps_ok(rec["steps"]):
+                _bad(path, f"{where}.steps must be a list of operator names")
+        elif isinstance(rec, dict) and set(rec) == {"buckets"} and isinstance(rec["buckets"], list) and rec["buckets"]:
+            for k, b in enumerate(rec["buckets"]):
+                _keys(path, f"{where}.buckets[{k}]", b, ("values", "steps"))
+                if not steps_ok(b["steps"]) or not isinstance(b["values"], list) or not all(isinstance(v, dict) for v in b["values"]):
+                    _bad(path, f"{where}.buckets[{k}] must be {{\"values\": [bucket values], \"steps\": [operator names]}}")
+        else:
+            _bad(path, f"{where} must be {{\"steps\": [...]}} or {{\"buckets\": [{{\"values\": [...], \"steps\": [...]}}, ...]}}")
+
+
 def _check_doc(path: str, doc: Any) -> None:
+    if isinstance(doc, dict) and doc.get("schema") == LOCK_SCHEMA_V1:
+        raise TilefishLockError(
+            f"the lock {path!r} is a {LOCK_SCHEMA_V1} lock (tilefish 0.0.14), and this tilefish reads {LOCK_SCHEMA}, which says what chose the "
+            "implementation of every operator (selections) and what each step runs (graphs): re-lock with this tilefish on a GPU of the target device "
+            "(export there, then tilefish.runtime.write_lock)"
+        )
     _keys(path, "the document", doc, TOP_KEYS)
     if doc["schema"] != LOCK_SCHEMA:
         _bad(path, f"schema must be {LOCK_SCHEMA!r}, got {doc['schema']!r}")
@@ -356,6 +501,7 @@ def _check_doc(path: str, doc: Any) -> None:
     for section in ("library", "fusion", "kernels", "files"):
         if not isinstance(doc[section], dict):
             _bad(path, f"{section} must be an object")
+    _check_selections(path, doc)
     for stem, rec in doc["library"].items():
         if not _STEM.match(stem):
             _bad(path, f"library has a key that is not a stem: {stem!r}")

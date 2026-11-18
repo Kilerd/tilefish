@@ -82,7 +82,7 @@ import dataclasses
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from . import _ir, _plan, _probe, runtime
+from . import _ir, _plan, _probe, _selection, runtime
 from ._build import check_launch_config
 from ._launch import (
     TORCH_DTYPE_NAMES,
@@ -2553,8 +2553,10 @@ def export_graph(
         cap = parse_arch(arch)
     checked = _verify_fusion(graph, p, cap, verify) if lock is None else _lock.locked_fusion(graph, verify, lock)
     built, pinned, traces = _build_callees(sorted(p.callees.items(), key=lambda kv: kv[0]), cap, trace, at=True, instrument=instrument, lock=lock)
+    selections = _selections(p.callees, pinned, cap, [graph], lock)
     written = write_export(p, built, pinned, directory, cap, overwrite)
     _write_fusion_report(graph, directory, checked)
+    _selection.write(directory, cap, selections)
     if trace:
         from . import _trace
         from ._manifest import Manifest
@@ -2563,6 +2565,24 @@ def export_graph(
     if lock is not None:
         _lock.verify_tree(directory, lock)
     return written
+
+
+def _selections(public: "Mapping[str, Any]", pinned: "Sequence[Any]", cap: int, graphs: "Sequence[GraphOp]", lock: Any) -> "dict[str, Any]":
+    """What ``selection.json`` says of every entry of an export of ``graphs`` (:mod:`tilefish._selection`): ``public`` is every stem's callee as the
+    graphs call it (an extern declared with ``by_arch=``, not its implementation), ``pinned`` the library pins. With ``lock`` (a locked export) the
+    selections, made from the declarations, must be the lock's: refused before anything is written."""
+    by_stem = {b.stem: b for b in pinned}
+    items = []
+    for stem, callee in sorted(public.items(), key=lambda kv: kv[0]):
+        if callee.kind == "library":
+            items.append((callee.op, None, callee.by_stem[stem], by_stem[stem]))
+        else:
+            one = callee.at(cap)
+            items.append((callee.op, getattr(one.target, "lowered", None), one.by_stem[stem], None))
+    out = _selection.records(items, cap, _selection.config_for(lock), _selection.made_by(graphs))
+    if lock is not None:
+        _selection.check_against_lock(out, lock)
+    return out
 
 
 def _build_callees(
@@ -2722,16 +2742,20 @@ def export_graphs(
     else:
         checked = {p.name: _lock.locked_fusion(p.graph, verify, lock) for p in plans}
     callees: "dict[str, Any]" = {}
+    public: "dict[str, Any]" = {}
     for p in plans:
         for stem, callee in p.callees.items():
+            public.setdefault(stem, callee)
             callee = callee.at(cap)  # an extern declared with by_arch=: the implementation of the target architecture
             other = callees.setdefault(stem, callee)
             if other is not callee and callee.by_stem[stem] != other.by_stem[stem]:
                 raise TilefishRuntimeError(f"two plans of the set launch different binaries under one name '{stem}': rename one of the operators")
     built, pinned, traces = _build_callees(sorted(callees.items(), key=lambda kv: kv[0]), cap, trace, at=False, instrument=instrument, lock=lock)
+    selections = _selections(public, pinned, cap, [p.graph for p in plans], lock)
     written = write_plan_set(plans, built, pinned, directory, cap, overwrite)
     for p in plans:
         _write_fusion_report(p.graph, directory, checked[p.name])
+    _selection.write(directory, cap, selections)
     if trace:
         from . import _trace
         from ._manifest import Manifest

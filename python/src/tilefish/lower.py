@@ -910,6 +910,10 @@ class LoweredKernel:
     # kernel's graph>, "op": ..., "loc": "file:line" of the body}`` (``"origin"`` for a fused region's: the op's position in the region's body), or
     # ``{"what": "load x"}`` for code of no op. For the traceability views (tilefish.explain); not in the source, so no digest depends on it.
     line_map: "tuple[Any, ...]" = field(default=(), repr=False, compare=False)
+    # the rule that gave ``num_warps`` when the kernel did not declare it (``"row.warps"``, ``"row.ordered-warps"``, ``"row.chunk-warps"``,
+    # ``"elementwise.warps"``; ``None``: declared, ``@tilefish.kernel(num_warps=N)`` or ``lower(num_warps=N)``): what a lock's selections say chose
+    # the warps (docs/en/guide/locked-export.md). Not in the source, so no digest depends on it.
+    warps_rule: "str | None" = field(default=None, compare=False)
 
     def run(self, /, *args: Any, mode: str = "jit", **kwargs: Any) -> Any:
         """``tilefish.run(self, *args, mode=mode, **kwargs)``."""
@@ -1361,6 +1365,10 @@ class _Layout:
         """The warp count the template's rule gives each bucket of a bucketed dimension, by stem suffix (``".D96"``)."""
         return {}
 
+    def warps_rule(self) -> str:
+        """The name of the rule :meth:`default_num_warps` and :meth:`bucket_num_warps` follow (what a lock's selections say chose the warps)."""
+        raise NotImplementedError
+
     def header(self) -> "list[str]":
         raise NotImplementedError
 
@@ -1732,6 +1740,11 @@ class _RowLayout(_Layout):
             return ARG_CHUNK_WARPS
         return self.warps_of(self.block_max)
 
+    def warps_rule(self) -> str:
+        if self.chunk is not None:
+            return "row.chunk-warps"  # ARG_CHUNK_WARPS (note 8)
+        return "row.ordered-warps" if self.ordered_rule else "row.warps"  # _ordered_row_warps (note 21), _row_warps (note 6)
+
     def bucket_num_warps(self) -> "dict[str, int]":
         """One warp count per bucket of ``D``, from the ``BLOCK_D`` of that bucket alone (none for a static ``D``)."""
         if self.D.is_static or self.chunk is not None:  # a chunked row has the same block in every bucket
@@ -2042,6 +2055,9 @@ class _ElementwiseLayout(_Layout):
 
     def default_num_warps(self) -> int:
         return ELEMENTWISE_NUM_WARPS
+
+    def warps_rule(self) -> str:
+        return "elementwise.warps"  # ELEMENTWISE_NUM_WARPS
 
     def header(self) -> "list[str]":
         n = str(self.total) if self.total is not None else " * ".join(str(d) for d in self.shape)
@@ -3362,6 +3378,7 @@ def _assemble(
             taken_dims.update(p.dim.named_dims())
     extras = layout.extras(names, taken_dims)
     bucket_warps: dict[str, int] = {}
+    warps_rule = None if num_warps is not None else layout.warps_rule()
     if num_warps is None:
         num_warps = layout.default_num_warps()  # for a bucketed D: the largest bucket's, which no binary of a bucket falls back to
         bucket_warps = layout.bucket_num_warps()  # each bucket has the warps of its own BLOCK_D
@@ -3463,7 +3480,7 @@ def _assemble(
         source_sha256=hashlib.sha256(source.encode("utf-8")).hexdigest(),
         sass=getattr(op, "sass", None),
     )
-    return LoweredKernel(op.name, fn_name, module, layout.template, source, extern, num_warps, op, line_map)
+    return LoweredKernel(op.name, fn_name, module, layout.template, source, extern, num_warps, op, line_map, warps_rule)
 
 
 def _text_lines(elements: "list[str]") -> int:

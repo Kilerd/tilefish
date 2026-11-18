@@ -240,7 +240,7 @@ def test_two_exports_from_two_checkouts_and_two_cache_directories_are_the_same_f
     first, second = out
     assert first.digest == second.digest
     files = sorted(p.name for p in first.directory.iterdir())
-    assert files == sorted(p.name for p in second.directory.iterdir()) and len(files) == 3
+    assert files == sorted(p.name for p in second.directory.iterdir()) and len(files) == 4  # the manifest, two cubins and selection.json
     for name in files:
         assert (first.directory / name).read_bytes() == (second.directory / name).read_bytes(), name
 

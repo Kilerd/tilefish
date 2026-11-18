@@ -556,7 +556,7 @@ def test_the_cubin_of_a_manifest_is_written_where_the_manifest_says(tmp_path):
     manifest = runtime.export(softmax, tmp_path / "out")
     entry = manifest.get("softmax", ARCH).entry
     assert hashlib.sha256((tmp_path / "out" / entry["cubin"]).read_bytes()).hexdigest() == entry["sha256"]
-    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == sorted([entry["cubin"], "manifest.json"])
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == sorted([entry["cubin"], "manifest.json", "selection.json"])
     assert not [p for p in tmp_path.rglob("*.cubin") if p.parent != tmp_path / "out"]
 
 

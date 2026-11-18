@@ -8,7 +8,8 @@ No ``from __future__ import annotations``: tilefish evaluates annotations.
 * ``lk_mlp`` (``M`` in 32 and 64): a generated kernel (``lk_rmsnorm``, a lowered ``@tilefish.kernel``), a pinned cuBLASLt GEMM with a bias
   (``lk_up``, its workspace in the arena), the arithmetic of the body (a SiLU between two casts: a fused region, which an export verifies on the
   device), a cuBLASLt matmul with an epilogue (``lk_down``: ``relu((acc + c) + bias)``, ``c`` the graph's input; its pin verified at the export and
-  a canary), and a hand-written Triton extern (``lk_scale``).
+  a canary), a hand-written Triton extern (``lk_scale``), and one with an implementation per architecture, each with a configuration per bucket
+  (``lk_rows``: what the lock's selections say chose them, ``by_arch`` and ``by_bucket``).
 * ``lk_conv`` (``T`` in 64 and 128): a pinned cuDNN convolution (``lk_conv1d``, NHWC, the backend API, a canary), the body's arithmetic (a cast and a
   product: a fused region), a Gluon extern over two views (``gluon_kernels.row_dot``), a prebuilt PTX (``lk_axpy_ptx``) and a prebuilt cubin
   (``lk_axpy_cubin``) over a flat view, and a Triton extern whose device-side TMA descriptors live in its global scratch, the plan's workspace
@@ -66,6 +67,23 @@ def _lk_scale(x, y, COLS: tl.constexpr):
 def lk_scale(x: Tensor[M, 256, bf16], y: Out[Tensor[M, 256, bf16]], *, COLS: const = 256): ...
 
 
+@triton.jit
+def _lk_rows(x, y, n_rows, ROWS: tl.constexpr, COLS: tl.constexpr):
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    at = rows[:, None] * COLS + tl.arange(0, COLS)[None, :]
+    keep = (rows < n_rows)[:, None]
+    tl.store(y + at, (tl.load(x + at, mask=keep).to(tl.float32) + 1.0).to(tl.bfloat16), mask=keep)
+
+
+@tilefish.extern(
+    by_arch={"sm_120": tilefish.impl(triton=_lk_rows, num_warps=2, by_bucket=lambda M: tilefish.config(ROWS=2) if M <= 32 else tilefish.config(num_warps=4, ROWS=4))},
+    fallback=tilefish.impl(triton=_lk_rows, num_warps=4, by_bucket=lambda M: tilefish.config(ROWS=1) if M <= 32 else tilefish.config(num_warps=8, ROWS=8)),
+    grid=lambda M, ROWS: (tilefish.cdiv(M, ROWS),),
+    reference=lambda x: (x.float() + 1).to(x.dtype),
+)
+def lk_rows(x: Tensor[M, 256, bf16], y: Out[Tensor[M, 256, bf16]], n_rows: M, ROWS: const = 1, COLS: const = 256): ...
+
+
 @tilefish.graph(inputs=("x",), weights=("w_n", "w_up", "b_up", "w_down", "b_down"))
 def lk_mlp(
     x: Tensor[M, 256, bf16],
@@ -79,7 +97,7 @@ def lk_mlp(
     u = lk_up(h, w_up, b_up)
     g = tilefish.silu(u.to(f32)).to(bf16)  # a fused region of the body
     y = lk_down(g, w_down, b_down, x)  # relu((g @ w_down^T + x) + b_down), rounded once
-    return lk_scale(y)
+    return lk_rows(lk_scale(y))  # (sm_120: its own implementation; any other architecture: the fallback; each bucket its configuration)
 
 
 # -- lk_conv --------------------------------------------------------------------------------------------------------------------------------

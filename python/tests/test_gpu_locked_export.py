@@ -22,7 +22,7 @@ from gpu_util import same_bytes  # noqa: E402
 
 import tilefish  # noqa: E402
 from tilefish import TilefishLockError, runtime  # noqa: E402
-from tilefish import _conv, _cublaslt, _cudnn, _fusion, _library, _planrun  # noqa: E402
+from tilefish import _conv, _cublaslt, _cudnn, _fusion, _library, _planrun, _selection  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -76,6 +76,18 @@ def test_a_locked_export_without_a_device_writes_the_files_of_the_export_on_it(l
     assert {"tilefish.triton-ir.v1", "tilefish.gluon-ir.v1", "tilefish.binary.v1"} <= kinds
     assert {r["impl"] for r in doc["library"].values()} == {"cublaslt.gemm_bias", "cublaslt.matmul", "cudnn.conv_fwd"}
     assert all("canary" in r for r in doc["library"].values() if r["impl"] != "cublaslt.gemm_bias") and sorted(doc["fusion"]) == ["lk_conv", "lk_mlp"]
+    # what chose each implementation (selection.json, in the lock): every cuBLASLt pin's nine attributes as cuBLASLt reads them back, and the
+    # implementation per architecture and configuration per bucket of lk_rows
+    sel = doc["selections"]
+    configs = [(s, g["config"]) for r in sel.values() for g in r["chosen"] if isinstance(g.get("config"), dict) for s in g["entries"]]
+    assert len(configs) == 4 and all(c == _cublaslt.algo_info(doc["library"][s]["algo"]) for s, c in configs)
+    own = "sm_120" if doc["device"]["arch"] == "sm_120" else "fallback"
+    assert sorted(sel["lk_rows"]["candidates"]) == ["fallback", "sm_120"]
+    assert [(g["at"], g["candidate"], g["chosen_by"]) for g in sel["lk_rows"]["chosen"]] == [("M=32", own, "by_arch, by_bucket"), ("M=64", own, "by_arch, by_bucket")]
+    assert {g["chosen_by"] for r in sel.values() for g in r["chosen"]} == {
+        "call", "by_arch, by_bucket", "heuristic:tilefish", "heuristic:instant", "rule:row.warps", "rule:elementwise.warps"
+    }  # fmt: skip
+    assert "selection.json" in doc["files"] and sorted(doc["graphs"]) == ["lk_conv", "lk_mlp"] and doc["graphs"]["lk_mlp"]["steps"][-1] == "lk_rows"
 
 
 def test_the_locked_plans_replay_with_their_canaries_to_the_bytes_of_jit(locked, tmp_path):
@@ -100,7 +112,10 @@ def test_every_refusal_asks_no_heuristic(locked, tmp_path, monkeypatch):
     def no_device(*a, **k):
         raise AssertionError("a locked export asked a heuristic, a library or a device")
 
-    for module, name in ((_planrun, "_pin_library"), (_library, "build_library"), (_conv, "build_conv"), (_cublaslt, "pin_algo"), (_cudnn, "pin_conv"), (_fusion, "verify")):
+    for module, name in (
+        (_planrun, "_pin_library"), (_library, "build_library"), (_conv, "build_conv"), (_cublaslt, "pin_algo"), (_cudnn, "pin_conv"), (_fusion, "verify"),
+        (_selection, "decode_algo"),
+    ):  # fmt: skip
         monkeypatch.setattr(module, name, no_device)
     graphs = list(lg.GRAPHS)
 
@@ -121,7 +136,9 @@ def test_every_refusal_asks_no_heuristic(locked, tmp_path, monkeypatch):
         runtime.export(graphs, tmp_path / "c", lock=edited(lambda d: d["library"].pop(stem)))
     with pytest.raises(TilefishLockError, match=r"was made with the ptxas 'ptxas 0.0', and this process compiles with"):
         runtime.export(graphs, tmp_path / "d", lock=edited(lambda d: d["toolchain"].update(ptxas="ptxas 0.0")))
+    with pytest.raises(TilefishLockError, match=r"says at selections.lk_rows.chosen\[0\].chosen_by 'call', and the declarations give 'by_arch, by_bucket'"):
+        runtime.export(graphs, tmp_path / "f", lock=edited(lambda d: d["selections"]["lk_rows"]["chosen"][0].update(chosen_by="call")))
     other = "sm_120" if doc["device"]["arch"] != "sm_120" else "sm_103"
     with pytest.raises(TilefishLockError, match=rf"is of a device of {doc['device']['arch']} with \d+ SMs, and this export is for {other}"):
         runtime.export(graphs, tmp_path / "e", lock=lock, arch=other)
-    assert not any((tmp_path / name).exists() for name in "acde")  # refused before anything was written (a file's sha256 is held to the lock after)
+    assert not any((tmp_path / name).exists() for name in "acdef")  # refused before anything was written (a file's sha256 is held to the lock after)

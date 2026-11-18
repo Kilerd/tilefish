@@ -112,6 +112,19 @@ def _isolated_build_cache(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("TILEFISH_CACHE_DIR", str(tmp_path_factory.mktemp("tilefish-cache")))
 
 
+@pytest.fixture(autouse=True)
+def _made_up_algo_decode(request, monkeypatch):
+    """Off the GPU, an export reads the configuration of a cuBLASLt pin (the tests' pins are made up) with the stand-in of ``algo_fakes``; a ``gpu``
+    test reads it from cuBLASLt."""
+    if request.node.get_closest_marker("gpu") is not None:
+        return
+    import algo_fakes
+
+    from tilefish import _selection
+
+    monkeypatch.setattr(_selection, "decode_algo", algo_fakes.decode)
+
+
 def pytest_configure(config):
     # also registered in pyproject.toml; repeated here for a run from the repository root, which has no ini file
     config.addinivalue_line("markers", "gpu: needs a CUDA device with torch, triton and cuda-python; skipped automatically when any is missing")
