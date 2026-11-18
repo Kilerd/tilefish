@@ -139,7 +139,7 @@ a device determines (each library entry's `algo` or `pin`, `cublaslt_version` or
 `verification`, every `canary`) come from a lock file that `tilefish.runtime.write_lock` made of an export on the device, and every file is held to the
 sha256 the lock records (`docs/en/guide/locked-export.md`). The schema has no field for it: a reader cannot tell, and need not, which machine wrote a manifest.
 
-**What chose each implementation: `selection.json` (unreleased).** An export also writes `selection.json` next to the manifest: per architecture
+**What chose each implementation: `selection.json` (tilefish 0.0.15).** An export also writes `selection.json` next to the manifest: per architecture
 and operator, the implementations its declaration offers (`by_arch=`, `by_bucket=`, `algos=`, a heuristic), the one each entry took and what chose it,
 and the nine configuration attributes of each cuBLASLt pin, which cuBLASLt reads back (`docs/en/guide/locked-export.md`, which a lock copies it into).
 No field of the manifest names it and no digest covers it, so the manifest, its digest and every pin are the same with or without it; neither reader

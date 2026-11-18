@@ -5,7 +5,7 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
-## Unreleased
+## tilefish 0.0.15 (2026-11-27)
 
 A Python release: a lock says which implementation every operator runs and what chose it. The crates are unchanged (`tilefish` 0.0.11,
 `tilefish-capi` 0.0.2), and so are manifest schema 3, plan schema 1, every digest and every cubin: an export of 0.0.14's operators has 0.0.14's
