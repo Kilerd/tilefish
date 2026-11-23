@@ -107,6 +107,15 @@ from .types import DevScalar, InOut, MayAlias, Null, Out, StrideOf, Strided, Ten
 __version__ = "0.0.14"
 
 
+def from_torch(model: object, example_inputs: object, **kwargs: object) -> object:
+    """A torch module's forward as a ``@tilefish.graph`` (an experiment): ``torch.export`` to core ATen, each op mapped to a tilefish op, a pinned
+    cuBLASLt GEMM (torch's choice) or an extern. ``buckets={"T": [64, 256, 1024]}`` names the dynamic dimensions. Returns a ``TorchGraph``
+    (call it to run, ``.export(directory)`` for the plan). Imports torch. See :mod:`tilefish._torchcap`."""
+    from ._torchcap import from_torch as _from_torch
+
+    return _from_torch(model, example_inputs, **kwargs)  # type: ignore[arg-type]
+
+
 def fusion_report(graph: GraphOp) -> dict:
     """The fusion report of a ``@tilefish.graph`` (what ``export`` writes as ``<graph>.fusion.json``): every fused region, the ops of the body it
     took, what it reads and writes, every rounding it keeps and the rewrites of the graph's ``tilefish.fusion`` mode (``docs/en/rfcs/0001-plan-fusion.md``)."""
