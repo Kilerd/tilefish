@@ -21,7 +21,7 @@ import tilefish
 from tilefish import Dim, Tensor
 
 from . import aten
-from .aten import TV, Arange, tdtype
+from .aten import TV, tdtype
 from .geometry import Geo, Symbols, TorchCaptureError, realize
 
 
@@ -389,5 +389,3 @@ def _flatten(x: Any) -> list:
         return out
     return [x]
 
-
-_ = Arange

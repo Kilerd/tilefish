@@ -14,7 +14,6 @@ at every sample. The tilefish type of the result is checked against torch's geom
 
 from __future__ import annotations
 
-import itertools
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -229,4 +228,3 @@ def contiguous_strides(sizes: Sequence[Any]) -> tuple:
 
 
 __all__ = ["Geo", "Symbols", "TorchCaptureError", "realize", "is_row_major", "contiguous_strides"]
-_ = itertools

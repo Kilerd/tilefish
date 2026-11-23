@@ -430,15 +430,12 @@ def _sdpa(ip: Any, node: Any, q: TV, k: TV, v: TV, attn_mask: Any = None, dropou
     dt = tdtype(q.dtype)
     qv, kv, vv = (realize(ip.syms, x.root, x.geo.drop(0), f"sdpa.{nm}") for x, nm in ((q, "q"), (k, "k"), (v, "v")))
     out = Geo.of(node.meta["val"])
-    sz = out.sizes
-    thd = Geo(sz, (sz[2] * sz[1] * sz[3], sz[3], sz[1] * sz[3], 1), 0)  # memory order [B, T, H, D]
-    if is_row_major(ip.syms, out.permuted([0, 2, 1, 3])) and ip.syms.dim(out.offset) == 0:
+    if is_row_major(ip.syms, out.permuted([0, 2, 1, 3])) and ip.syms.dim(out.offset) == 0:  # memory order [B, T, H, D] (torch's flash kernels)
         thd_out = True
     elif is_row_major(ip.syms, out):
         thd_out = False
     else:
         raise TorchCaptureError(f"scaled_dot_product_attention: the output layout {out.strides} is not mapped")
-    _ = thd
     sc = float(scale) if scale is not None else 1.0 / math.sqrt(d)
     op = ip.extern_attention(make_attention, heads=heads, d=d, dt=dt, causal=bool(is_causal), scale=sc, thd_out=thd_out, t=t)
     o = op(qv, kv, vv)
