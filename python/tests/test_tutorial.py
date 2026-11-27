@@ -5,7 +5,7 @@
 * The steps that need no GPU (the IR, the generated Triton, the type errors, the extern's compile spec, the plan) are run from that directory,
   and print exactly the output the page shows.
 * On a GPU (marked ``gpu``): the Python steps run in a copy of the directory, jit, export, replay, the weights bound once, the lock and the export
-  from the lock with the GPU hidden, which writes the same files. The Rust and C++ hosts are built by the workspace and were run by hand.
+  from the lock with the GPU hidden, which writes the same files, and the attention block of step 13 with its taps. The Rust and C++ hosts are built by the workspace and were run by hand.
 """
 
 import os
@@ -38,7 +38,8 @@ def test_every_titled_block_is_a_file_of_the_example():
         if m:
             files.setdefault(m.group(1), []).append(body.rstrip("\n"))
     assert set(files) >= {"model.py", "kernels.py", "errors.py", "data.py", "run.py", "export.py", "lock.py", "cpu_export.py",
-                          "host/src/main.rs", "cpp/main.cpp"}
+                          "host/src/main.rs", "cpp/main.cpp",
+                          "attention_kernel.py", "attention_block.py", "run_attention.py"}
     for name, parts in files.items():
         assert (FILES / name).read_text(encoding="utf-8") == "\n\n\n".join(parts) + "\n", f"{name}: the page's blocks are not the file"
 
@@ -88,10 +89,13 @@ def test_the_gpu_steps_run(tmp_path):
     names = sorted(p.name for p in gpu.iterdir())
     assert names == sorted(p.name for p in cpu.iterdir())
     assert all((gpu / n).read_bytes() == (cpu / n).read_bytes() for n in names)
+    out = run("run_attention.py")  # step 13: the attention block, its taps against torch
+    assert "qkv       t0   elements equal 1.0000" in out and "out_proj alone on torch's input, equal to F.linear: True" in out
 
 
 def test_the_example_directory_has_only_the_page_s_files():
     blocks()  # skips outside a source checkout
-    shown = {"model.py", "kernels.py", "errors.py", "data.py", "run.py", "export.py", "lock.py", "cpu_export.py"}
+    shown = {"model.py", "kernels.py", "errors.py", "data.py", "run.py", "export.py", "lock.py", "cpu_export.py",
+             "attention_kernel.py", "attention_block.py", "run_attention.py"}
     assert {p.name for p in FILES.glob("*.py")} == shown
     assert pathlib.Path(FILES / "host" / "Cargo.toml").exists()  # the workspace's copy of `cargo new host && cargo add tilefish`

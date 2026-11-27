@@ -1,7 +1,7 @@
 import tilefish
 from tilefish import Dim, Out, Tensor, bf16, const, f32
 
-T = Dim("T", buckets=[16, 64, 256])  # tokens: a runtime size, one binary per bucket
+T = Dim("T", buckets=[16, 64, 256])  # tokens: a runtime size; each bucket gets its own launches and GEMM pins
 D = Dim("D", 512)                    # model width: static, compiled into the binaries
 
 

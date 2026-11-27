@@ -77,6 +77,7 @@ plugins:
             Guide: 指南
             Getting started: 入门教程
             Migrating a model: 迁移已有模型
+            Glossary: 术语表
             The build: 构建
             Operators: 算子
             Lowered kernels: 下沉生成的 kernel
@@ -107,6 +108,7 @@ nav:
   - Guide:
       - Getting started: guide/tutorial.md
       - Migrating a model: guide/migrate.md
+      - Glossary: guide/glossary.md
       - The build: guide/build.md
       - Operators: guide/operators.md
       - Lowered kernels: guide/lowering.md

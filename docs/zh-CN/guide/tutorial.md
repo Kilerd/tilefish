@@ -2,17 +2,22 @@
 
 [English](../../en/guide/tutorial.md) | **简体中文**
 
-本页从零开始，一小步一小步地走到一个在 Python、Rust 和 C++ 中运行的小模型。每一步都说明它的用途，给出代码和命令，并展示你应当看到的输出。第 1 到 7 步不需要 GPU（macOS 也可以）；第 8 到 12 步需要带 NVIDIA GPU 的 Linux。本页的每个文件都在仓库的 [`python/examples/tutorial/`](https://github.com/Kilerd/tilefish/tree/main/python/examples/tutorial) 中，有一个测试检查它们就是这里展示的文件。输出是在一块 B300 MIG 切片（sm_103）上用 tilefish 0.0.15、torch 2.9.1 和 Triton 3.5.1 记录的。
+本页从零开始，一小步一小步地走到一个能在 Python、Rust 和 C++ 中运行的小模型。每一步都说明它是做什么的，给出代码和命令，并列出你应该看到的输出。本页的每个文件都在仓库的 [`python/examples/tutorial/`](https://github.com/Kilerd/tilefish/tree/main/python/examples/tutorial) 里，有一个测试检查它们与这里展示的一致。输出是在一块 B300 的 MIG 切片（sm_103）上，用 tilefish 0.0.15、torch 2.9.1 和 Triton 3.5.1 记录的。带链接的术语在[术语表](glossary.md)里有解释。要迁移你已有的模型，读完本页后再读 [`migrate.md`](migrate.md)。
 
-要迁移你已有的模型，读完本页之后再读 [`migrate.md`](migrate.md)。
+## 开始之前
+
+- **Python 3.10 或更新版本。** macOS 自带的 `python3` 是 3.9，这时 `pip` 找不到 tilefish（"No matching distribution"）：先装一个更新的 Python。
+- **第 2 到 7 步不需要 GPU**（macOS 也可以，第 1 步说明了在那里装什么）。**第 8 到 13 步需要带 NVIDIA GPU 的 Linux**，驱动要足够新，能支持 CUDA 12.8（torch 2.9.1 用的版本）；这些步骤不需要 CUDA toolkit，torch 的 pip wheel 自带所需的库。
+- **第 10 步（Rust）**：用 [rustup](https://rustup.rs) 安装 Rust。crate 默认的 CUDA 绑定要求 CUDA 13.2 或更新的驱动；驱动更旧时怎么办，第 10 步有说明。
+- **第 11 步（C++）**：git、CMake 3.19 或更新版本、支持 C++17 的编译器，以及 CUDA toolkit 或 torch 的 pip wheel 里的 CUDA runtime，二者任选其一（第 11 步两种都有演示）。
 
 ## 基本思路
 
-你 **声明类型化的算子**：tilefish 根据几行数组代码生成的 kernel（核函数；`@tilefish.kernel`），一个你已有的、被赋予了类型的 kernel（`@tilefish.extern`），或者一个已 pin（固定）的 cuBLASLt 或 cuDNN 调用（`@tilefish.library`）。你 **在 graph（计算图）中组合它们**（`@tilefish.graph`）：graph 是在类型化的值上写的普通 Python，由 tilefish 追踪并检查：形状、dtype 和布局都是每个类型的一部分，所以一个错误会在写出它的那一行报错。你 **在 Python 中运行 graph**（`tilefish.run`），并与你原有的实现比较。然后你 **只导出一次**：cubin，一个描述每个二进制文件的 manifest（清单）`manifest.json`，以及一个 `plan.json`，它列出 graph 在一块设备内存上的每一次启动，每个运行时尺寸的每个 bucket（分桶）各一个 plan（计划）。**Python、Rust 和 C++ 加载的是同样的这些文件**，对照你 pin 住的 digest（摘要）检查它们，并启动同样的机器码。你还可以选择 **锁定（lock）** 这次导出，这样 CI 或镜像构建就能在一台没有 GPU 的机器上写出同样的文件。
+tilefish 不能从 torch 导入模型：你要照着原模型，逐个算子手写一遍前向。先用带类型的签名声明[算子](glossary.md#operator)（第 3 到 6 步），再在 graph（计算图）里调用它们（第 7 步），tilefish 一边追踪 graph 一边做检查。然后在 Python 里运行 graph（第 8 步）。导出（第 9 步）把每个二进制文件构建一次，和 [manifest](glossary.md#manifest)（清单）、[plan](glossary.md#plan)（计划）写在一起；plan 就是每个 [bucket](glossary.md#bucket)（分桶）的启动列表。Python、Rust 和 C++ 加载这些文件，对照你 [pin](glossary.md#pin)（固定）住的 [digest](glossary.md#digest)（摘要）检查它们，再运行同一份机器码（第 9 到 11 步）。有了 [lock](glossary.md#lock)（锁定表），没有 GPU 的机器也能写出同样的文件（第 12 步）。第 13 步是一个更大的 block：一个 attention 层。
 
 ## 1. 安装
 
-用途：Python 包，以及 GPU 步骤要用的 torch 和 Triton。在带 NVIDIA GPU 的 Linux 上：
+用途：安装 Python 包，以及 GPU 步骤要用的 torch 和 Triton。在带 NVIDIA GPU 的 Linux 上：
 
 ```sh
 python -m venv .venv && . .venv/bin/activate
@@ -25,9 +30,9 @@ python -c "import tilefish, torch, triton; print(tilefish.__version__, torch.__v
 0.0.15 2.9.1+cu128 3.5.1
 ```
 
-要固定 torch 的版本：更新的 torch 会带来 tilefish 没有测试过的 Triton。在没有 GPU 的机器上（包括 macOS），`pip install tilefish`（纯 Python，没有依赖）就足以完成第 2 到 7 步；Triton 没有 macOS 版本，所以 `[gpu]` extra 在那里装不上。
+torch 要固定版本：更新的 torch 会带来 tilefish 没有测试过的 Triton。在没有 GPU 的机器上（包括 macOS），`pip install tilefish`（纯 Python，没有依赖）就够第 2 到 7 步用了；Triton 没有 macOS 版本，所以在 macOS 上装不了 `[gpu]` extra。
 
-在 sm_103 GPU（B300）上，Triton 3.5.1 自带的 `ptxas`（CUDA 12.8 的）无法构建；给它 CUDA 12.9 或更新版本的 `ptxas`：
+在 sm_103 GPU（B300）上，Triton 3.5.1 自带的 `ptxas`（来自 CUDA 12.8）无法构建；给它换上 CUDA 12.9 或更新版本的 `ptxas`：
 
 ```sh
 pip install "nvidia-cuda-nvcc-cu12==12.9.86"
@@ -36,21 +41,21 @@ export TRITON_PTXAS_PATH=$(python -c "import nvidia.cuda_nvcc as m; print(m.__pa
 
 ## 2. 维度与张量类型
 
-用途：每个张量的形状和 dtype 都是它类型的一部分，所以 tilefish 可以检查调用、把尺寸编译进二进制文件，并规划内存。
+用途：每个张量的形状和 dtype 都是它的类型的一部分，所以 tilefish 能检查调用、把尺寸编译进二进制文件，并规划内存。
 
-`Dim` 是一个具名的尺寸。`Dim("D", 512)` 是静态的：它的值被编译进二进制文件。`Dim("T", buckets=[16, 64, 256])` 是一个带 **bucket** 的运行时尺寸：每个 bucket 生成一个 plan，一次运行必须恰好是其中之一（没有填充）。`Tensor[T, D, bf16]` 是一个稠密、行主序的 `T x 512` bf16 张量。开始写 `model.py`：
+`Dim` 是一个有名字的尺寸。`Dim("D", 512)` 是静态的：它的值被编译进二进制文件。`Dim("T", buckets=[16, 64, 256])` 是带 [bucket](glossary.md#bucket) 的运行时尺寸：运行时 `T` 必须恰好等于某个 bucket，不会自动填充；第 7 步生成的 [plan](glossary.md#plan) 为每个 bucket 准备一份启动列表。`Tensor[T, D, bf16]` 是一个稠密、行主序、`T x 512` 的 bf16 张量。开始写 `model.py`：
 
 ```python title="model.py"
 import tilefish
 from tilefish import Dim, Out, Tensor, bf16, const, f32
 
-T = Dim("T", buckets=[16, 64, 256])  # tokens: a runtime size, one binary per bucket
+T = Dim("T", buckets=[16, 64, 256])  # tokens: a runtime size; each bucket gets its own launches and GEMM pins
 D = Dim("D", 512)                    # model width: static, compiled into the binaries
 ```
 
 ## 3. tilefish 生成的 kernel：`@tilefish.kernel`
 
-用途：简单的逐元素代码和归约，写成数组代码；tilefish 替你把它下沉（lowering）到 Triton。
+用途：写成数组代码的简单逐元素运算和归约；tilefish 替你把它下沉（lowering）成 Triton 的 kernel（核函数）。
 
 ```python title="model.py"
 @tilefish.kernel
@@ -60,7 +65,7 @@ def rmsnorm(x: Tensor[T, D, bf16], w: Tensor[D, bf16]) -> Tensor[T, D, bf16]:
     return (v * tilefish.rsqrt(ms + 1e-6) * w.to(f32)).to(bf16)
 ```
 
-没有任何隐式类型提升：函数体写明在哪里加宽到 f32，又在哪里舍入回 bf16。看看类型化的 IR，以及 tilefish 由它写出的 Triton 源码：
+没有任何隐式类型提升：函数体自己写明在哪里加宽到 f32、在哪里舍入回 bf16。看看类型化的 IR，以及 tilefish 由它写出的 Triton 源码：
 
 ```sh
 python -c "import model; print(model.rmsnorm.graph); print(model.rmsnorm.lower().source)"
@@ -114,11 +119,11 @@ def tf_rmsnorm(
 
 ```
 
-函数体可以使用什么（掩码、gather、有序求和、IEEE 数学函数）见 [`lowering.md`](lowering.md)。
+IR 的每一行是一个算子及其结果类型。`# rounding point` 标出唯一一个做舍入的算子，即把 f32 结果转成 bf16 的那一步，它是一个[舍入点](glossary.md#rounding-point)；加宽的类型转换是精确的。`template: row` 说明函数体是怎么下沉的：每行一个 program，因为函数体沿行做归约；没有归约的函数体用 `elementwise` 模板。函数体能用什么（掩码、gather、有序求和、IEEE 数学函数）见 [`lowering.md`](lowering.md)。
 
 ## 4. 类型错误是什么样子
 
-用途：错误的形状或 dtype 会在调用处被拒绝，早于任何编译或启动。`errors.py` 声明了三个错误的 graph：
+用途：形状或 dtype 不对，在调用处就会被拒绝，早于任何编译或启动。`errors.py` 声明了三个错误的 graph：
 
 ```python title="errors.py"
 import tilefish
@@ -157,11 +162,11 @@ in graph 'wrong_dtype': rmsnorm: argument 'x': expected dtype bf16, got f32 (par
 in graph 'no_promotion': add (+): no implicit promotion between tensor dtypes: left operand is Tensor[T, D, bf16], right operand is Tensor[D, f32]; cast one side explicitly with .to(dtype)
 ```
 
-启动时也会在运行期做同样的检查：dtype、形状或 bucket 不对的 torch 张量，不是 16 字节对齐的指针，不连续的张量，都会在 kernel 运行之前被拒绝。
+启动时，运行期也会做同样的检查：dtype、形状或 bucket 不对的 torch 张量，没有 16 字节对齐的指针，不连续的张量，都会在 kernel 运行之前被拒绝。
 
 ## 5. 你已有的 kernel：`@tilefish.extern`
 
-用途：一个你自己写的或从别处拿来的 Triton（或 Gluon、CuTe DSL、PTX、cubin）kernel，原样使用。下面是一个很小的 Triton kernel，放在它自己的文件里：
+用途：直接使用你自己写的或从别处拿来的 Triton kernel，也可以是 Gluon、CuTe DSL、PTX 或 cubin。下面是一个很小的 Triton kernel，单独放在一个文件里：
 
 ```python title="kernels.py"
 import triton
@@ -176,14 +181,14 @@ def silu(x, y, n, BLOCK: tl.constexpr):
     tl.store(y + offs, (v / (1.0 + tl.exp(-v))).to(tl.bfloat16), mask=mask)
 ```
 
-声明是一个 stub（存根），**按顺序** 列出 kernel 的参数，每个参数带一个类型：张量是一个指针，`n: T * D` 是一个由 tilefish 根据形状计算的 `i32`，`BLOCK: const = 1024` 是编译进去的 `constexpr`，`Out[...]` 是 kernel 写出的张量，调用会返回它。`grid=` 在每次启动时计算。kernel 用 `"module:function"` 指名，所以声明它不会导入 Triton：
+声明是一个 [stub](glossary.md#stub)（存根）：函数体是 `...`，参数就是 kernel 的参数，**按顺序**排列，每个都带类型。张量就是指针；`n: T * D` 是由 tilefish 根据形状算出的 `i32`；`BLOCK: const = 1024` 是编译进去的 `constexpr`；`Out[...]` 是 kernel 写出的张量，调用会返回它（见 [Out](glossary.md#out-and-inout)）。`grid=` 在每次启动时计算。kernel 用 `"module:function"` 指定，所以声明它时不会导入 Triton：
 
 ```python title="model.py"
 @tilefish.extern(triton="kernels:silu", num_warps=4, grid=lambda n, BLOCK: (tilefish.cdiv(n, BLOCK),))
 def silu(x: Tensor[T, D, bf16], y: Out[Tensor[T, D, bf16]], n: T * D, BLOCK: const = 1024): ...
 ```
 
-这些类型会成为二进制文件的编译输入，也成为每个 host（宿主）在启动前所做的检查：
+这些类型会变成二进制文件的编译输入，也变成每个宿主程序（host）在启动前做的检查：
 
 ```sh
 python -c "import tilefish, model; (s,) = tilefish.aot.compile_specs(model.silu); print(s.signature); print(s.grid); print(sorted({p.kind for p in s.preconditions}))"
@@ -195,22 +200,22 @@ python -c "import tilefish, model; (s,) = tilefish.aot.compile_specs(model.silu)
 ['divisible', 'max_elements', 'pointer_alignment', 'static_size']
 ```
 
-带步长的视图、设备标量、每个架构一个 kernel，以及 extern（外部 kernel）的其他形式，见 [`operators.md`](operators.md)。
+签名就是 Triton 编译时用的：两个 bf16 指针、一个 `i32` 和一个常量。[前置条件](glossary.md#precondition)是每次启动前先做的检查：`static_size`（`x` 和 `y` 的第 1 轴是 512）、`pointer_alignment`（两个指针都按 16 字节对齐，编译时做了这个假定）、`max_elements`（元素少于 2**31 个，因为 kernel 用 32 位偏移计算）和 `divisible`（`n = 512 * T` 是 16 的倍数，编译时用到了这个提示）。带步长的视图、设备标量、每个架构一个 kernel，以及 extern（外部 kernel）的其他形式，见 [`operators.md`](operators.md)。
 
 ## 6. 已 pin 的 cuBLASLt GEMM：`@tilefish.library`
 
-用途：GEMM（通用矩阵乘）以及卷积（用 cuDNN）最好交给 NVIDIA 的库。library operator（库算子）有类型化的签名，没有函数体；tilefish 每个 bucket 向 cuBLASLt 询问一次算法，并 **pin** 住它，这样每个 host 运行的都是那个算法。
+用途：GEMM（通用矩阵乘）和卷积最好交给 NVIDIA 的库，卷积用 cuDNN。库算子有带类型的签名，没有函数体；tilefish 为每个 bucket 向 cuBLASLt 询问一次算法并把它 **pin** 住，这样每个宿主程序运行的都是这个算法。
 
 ```python title="model.py"
 @tilefish.library("proj", acc=f32, impl="cublaslt.gemm_bias", heuristic="torch", allow_bf16_reduction=True)
 def proj(a: Tensor[T, D, bf16], w: Tensor[D, D, bf16], bias: Tensor[D, bf16]) -> Tensor[T, D, bf16]: ...
 ```
 
-`impl="cublaslt.gemm_bias"` 用 f32 累加器和一次舍入计算 `a @ w.T + bias`。`heuristic="torch"` 按 torch 的 `addmm` 的方式询问 cuBLASLt，`allow_bf16_reduction=True` 是 torch 对 split-K（K 维切分）部分和的默认设置：两者合起来，结果与 `F.linear(a, w, bias)` 逐字节一致（第 8 步会检查）。布局、f16 和 f32、导入的算法表以及 cuDNN 见 [`operators.md`](operators.md)。
+`impl="cublaslt.gemm_bias"` 用 f32 累加器计算 `a @ w.T + bias`，只舍入一次。`heuristic="torch"` 按 torch 的 `addmm` 的方式向 cuBLASLt 询问算法，见[询问方式](glossary.md#heuristic-posture)。cuBLASLt 可能用 [split-K](glossary.md#split-k)（K 维切分）计算 GEMM：把 `K` 切成几段，最后把各段的部分和加起来；`allow_bf16_reduction=True` 允许它用 bf16 做这些加法，torch 默认也是这样。两者合起来，结果与 `F.linear(a, w, bias)` 逐字节一致（第 8 步会检查）。布局、f16 和 f32、导入的算法表以及 cuDNN 见 [`operators.md`](operators.md)。
 
 ## 7. 组合它们的 graph：`@tilefish.graph`
 
-用途：模型本身。graph 的函数体是在类型化的值上写的普通 Python：对算子的调用，以及算术，tilefish 会把算术融合进生成的 kernel。
+用途：模型本身。graph 的函数体是作用在带类型的值上的普通 Python：对算子的调用，以及算术；tilefish 把算术融合成生成的 kernel。
 
 ```python title="model.py"
 @tilefish.graph(inputs=("x",))
@@ -219,7 +224,7 @@ def block(x: Tensor[T, D, bf16], w_norm: Tensor[D, bf16], w: Tensor[D, D, bf16],
     return (x.to(f32) + h.to(f32)).to(bf16)
 ```
 
-`inputs=("x",)` 说明 `x` 每次调用都会变，其他参数是权重，由 host 绑定一次。生成 plan；这一步既不需要 GPU，也不需要 torch：
+`inputs=("x",)` 表示 `x` 每次调用都会变，其他参数是权重，宿主程序只绑定一次。生成 plan；这一步既不需要 GPU，也不需要 torch：
 
 ```sh
 python -c "import tilefish, model; print(tilefish.plan(model.block).describe())"
@@ -245,11 +250,29 @@ steps at {'T': 256}:
   #3 fused_8fc7ca452d82 (kernel): x, t2, out0
 ```
 
-每个步骤是一次启动。函数体中的残差加变成了 `fused_8fc7ca452d82`，一个由 tilefish 生成的 kernel；中间值 `t0` 到 `t2` 和 cuBLASLt 的 workspace（工作区）都放在 **arena（内存池）** 中：一块设备内存，其中的偏移是固定的，每个 bucket 都相同（所以 plan 可以被 capture（捕获）进 CUDA graph（CUDA 图））。返回值是 `out0`。融合见 [`fusion.md`](fusion.md)，plan 见 [`plans.md`](plans.md)。
+怎么读：
+
+- `05bcc33b507f` 是这个 plan 的 [digest](glossary.md#digest) 的开头。导出之后（第 9 步），plan 还会写明它的 manifest 和 GPU 架构，所以 digest 会变。
+- [arena](glossary.md#arena) 是 plan 一次性分配好的一块设备内存，用来放调用方没有提供的东西。`arena:` 这一行说了三件事：这个 plan 的 arena 是 1835008 字节，因为它是按默认方式、不复用生成的；然后是两种方式各自的大小，不复用时 1835008 字节，复用时 1572864 字节。`reuse=True` 让生命周期不重叠的缓冲区共享字节。
+- 每个缓冲区都有一个角色。`external` 的那些（`x`、权重、`out0`）是调用方的张量；`t0` 到 `t2` 是中间值，放在 arena 中固定的偏移上；`workspace` 是 cuBLASLt GEMM 用的临时内存。返回值名为 `out0`，写成 `@tilefish.graph(outputs=("y",))` 就会叫 `y`。
+- 每个 [step](glossary.md#step)（步骤）是一次启动：先是各个算子，然后是 `fused_8fc7ca452d82`，即函数体中的残差加，由 tilefish 生成为一个 kernel，它是一个[融合区域](glossary.md#fused-region)，以内容的哈希命名。`proj.T256` 是为 bucket `T = 256` pin 住的 GEMM。
+
+融合见 [`fusion.md`](fusion.md)，plan 见 [`plans.md`](plans.md)。
+
+## 哪种算子用哪种声明
+
+每种[算子](glossary.md#operator)一条规则：
+
+- **调用之间的算术**（逐元素运算、类型转换、bias、激活、残差加，以及用 `order=` 固定了求和顺序的 norm 或 softmax）：写在 graph 函数体里。融合会把它们变成 kernel，并把相邻的算子合进同一个 kernel。
+- **`@tilefish.kernel`**：同一类数组代码，但你希望它成为一个有名字、有自己二进制文件的算子，被多个 graph 调用，或者由宿主程序单独启动。一次调用就是一道边界：融合从不把 kernel 和它周围的算子合并。
+- **`@tilefish.extern`**：你已有的 kernel，或者需要 tile、tensor core 或共享内存的 kernel（attention、自定义 GEMM）。
+- **`@tilefish.library`**：GEMM 或卷积。
+
+本教程的 RMSNorm 写成 `@tilefish.kernel`，是为了演示这种声明；在真实模型里，norm 要写在 graph 函数体中，就像 [`migrate.md`](migrate.md) 里 GPT-2 的 LayerNorm：在那里它和它前面的残差加合成一个 kernel，而调用一个 kernel 要多一次启动，还要多一趟内存读写。怎样预判哪些会融合：[融合区域](glossary.md#fused-region)从不跨过对算子的调用，最多包含 64 个算子；逐元素运算、带 `order=` 的求和与均值、`max`、`argmax` 和 `gather_rows` 都能并入；不带 `order=` 的求和或均值单独成为一个 kernel。`tilefish.plan(graph).describe()` 和 `tilefish.fusion_report(graph)` 不用 GPU 就能显示结果。
 
 ## 8. 在 GPU 上运行，并与 torch 比较
 
-用途：在继续之前，先对照你原有的实现检查这次移植。`data.py` 生成带种子的输入；`run.py` 运行 graph（`jit`：每个二进制文件都在内存中构建），以及用 torch 写的同一个 block。
+用途：在继续之前，先拿原来的实现检查这次移植。`data.py` 用固定的随机种子生成输入，每次运行看到的数据都一样；`run.py` 运行 graph（[jit](glossary.md#jit-and-replay)：每个二进制文件都在内存中构建），也运行用 torch 写的同一个 block。
 
 ```python title="data.py"
 import torch
@@ -297,11 +320,11 @@ block, elements equal: 1.0
 proj alone, bytes equal to F.linear: True
 ```
 
-GEMM 按构造就与 torch 的逐位相同（`heuristic="torch"`）。生成的 RMSNorm 和 Triton 的 SiLU 不是 torch 的 kernel：它们按另一种顺序做加法，用的是另一个 `exp`，所以一般会有少数元素相差一个 bf16 步长；在这个尺寸和这些数据上，每个元素都相等。[`migrate.md`](migrate.md) 展示了如何逐个算子地比较一个真实的模型。
+GEMM 给出的字节与 torch 相同，因为它运行的就是 torch 的 `addmm` 所用的那个算法（`heuristic="torch"`）。生成的 RMSNorm 和 Triton 的 SiLU 不是 torch 的 kernel：它们的加法顺序不同，用的 `exp` 也不同，所以一般会有少数元素相差一个 bf16 步长；在这个尺寸和这组数据上，所有元素都相等。[`migrate.md`](migrate.md) 讲了怎样逐个算子地比较一个真实模型。
 
-## 9. 导出一次，并在 Python 中 replay（回放）这些文件
+## 9. 导出一次，并在 Python 中回放这些文件
 
-用途：把每个二进制文件构建一次，连同 manifest 和 plan 一起写出，然后运行这些文件，它们就是每个 host 运行的东西。
+用途：把每个二进制文件构建一次，和 manifest、plan 一起写出来，然后运行这些文件；每个宿主程序运行的也正是它们。
 
 ```python title="export.py"
 import pathlib
@@ -348,11 +371,11 @@ selection.json
 silu.sm_103.cubin
 ```
 
-**plan 的 digest** 覆盖 plan、manifest、每个 cubin 和每个已 pin 的 GEMM 算法：拿到它的 host 会拒绝其中任何东西有改动的目录。导出是可复现的，所以在另一台工具链和 GPU 都相同的机器上，同样的文件会得到同样的 digest；如果你的 GPU 或工具链不同，你得到的 digest 也会不同。三个 GEMM pin（`proj.T16`、`proj.T64`、`proj.T256`）是 `manifest.json` 中的条目，而不是文件。构建做了什么、`replay` 会拒绝什么，见 [`build.md`](build.md)。
+[replay](glossary.md#jit-and-replay)（回放）先对照 [pin](glossary.md#pin) 检查 `build/` 中的文件，再运行它们。**plan digest** 覆盖 plan、manifest、每个 cubin 和每个已 pin 的 GEMM 算法：拿到它的宿主程序会拒绝任何有改动的目录。导出是可复现的，所以在另一台工具链和 GPU 都相同的机器上，同样的文件会得到同样的 digest；如果你的 GPU 或工具链不同，digest 也会不同。`build/` 里有：每个生成的 kernel 或 Triton kernel 一个 cubin（各只有一个：对它们来说 `T` 是运行时参数，一个二进制文件就能服务所有 bucket）、`manifest.json`、`plan.json`，以及两个宿主程序不读的文件：`block.fusion.json`，即[融合报告](glossary.md#fusion-report)；`selection.json`，记录每个实现是怎么选出来的，见 [selections](glossary.md#selections)。三个 GEMM pin（`proj.T16`、`proj.T64`、`proj.T256`）是 `manifest.json` 里的条目，不是文件。构建做了什么、`replay` 会拒绝什么，见 [`build.md`](build.md)。
 
 ## 10. 在 Rust 中运行同一个 plan
 
-用途：生产环境的 host，不需要 Python。`tilefish` crate 加载 `build/`，对照 pin 检查它，绑定一次权重，然后启动 plan，并事先检查每个步骤的前置条件。
+用途：生产环境的宿主程序，不需要 Python。`tilefish` crate 加载 `build/`，对照 pin 检查它，绑定一次权重，然后启动 plan，每个步骤启动前先检查它的前置条件。
 
 ```sh
 cargo new host && (cd host && cargo add tilefish@0.0.11)    # then replace host/src/main.rs with the file below
@@ -399,7 +422,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-crate 默认的绑定针对 CUDA 13.2 或更新版本的驱动；驱动更旧时，用 `cargo add tilefish@0.0.11 --no-default-features --features cuda-12080`（或 `cuda-12040`、`cuda-13000`）添加它。它在运行时按名字打开 cuBLASLt：如果你的 cuBLASLt 来自 torch（一个 pip wheel）而不是 CUDA toolkit，先把它放进库路径：
+`instantiate_all` 加载每个 bucket 的二进制文件并分配 arena；启动时按名字传入输入和输出，最后一个参数 `&[]` 给出 plan 的[设备标量](glossary.md#device-scalar)的值，这个 plan 没有设备标量。crate 默认的绑定要求 CUDA 13.2 或更新的驱动；驱动更旧时，这样添加它：`cargo add tilefish@0.0.11 --no-default-features --features cuda-12080`（或 `cuda-12040`、`cuda-13000`）。它在运行时按名字打开 cuBLASLt：如果你的 cuBLASLt 来自 torch 的 pip wheel 而不是 CUDA toolkit，先把它加到库路径里：
 
 ```sh
 export LD_LIBRARY_PATH=$(python -c "import nvidia.cublas as m; print(m.__path__[0])")/lib:$LD_LIBRARY_PATH
@@ -412,11 +435,11 @@ wrote data/y_rust.bin
 identical
 ```
 
-字节与 Python 的相同：同样的 cubin、同样的已 pin 算法、同样的启动。CUDA graph、plan set（plan 集）、shared arena（共享内存池），以及由 plan 生成的类型化启动器（`tilefish.hosts.rust.emit_plan`）见 [`rust.md`](rust.md)。
+字节与 Python 的完全相同：同样的 cubin、同样的已 pin 算法、同样的启动。CUDA graph、plan set（plan 集）、共享 arena，以及由 plan 生成的类型化启动器（`tilefish.hosts.rust.emit_plan`）见 [`rust.md`](rust.md)。
 
 ## 11. ……以及在 C++ 中
 
-用途：同样的事，换成一个 C++ 程序。C 库从仓库构建（需要 CMake 和 cargo），程序自己持有它的设备内存（这里用的是 CUDA runtime）：
+用途：同样的事，换成 C++ 程序。C 库从仓库源码构建（需要 CMake 和 cargo），程序自己管理设备内存，这里用的是 CUDA runtime。`tilefish::Region` 是由程序担保有效的一段设备内存：它的地址、以字节计的长度和设备编号。
 
 ```cpp title="cpp/main.cpp"
 #include <cuda_runtime_api.h>
@@ -467,12 +490,33 @@ int main(int argc, char** argv) {
 }
 ```
 
+`instantiate(ctx, stream)` 相当于 Rust 的 `instantiate_all`：不给 bucket 列表时，它加载每个 bucket。构建 C 库：
+
 ```sh
 git clone https://github.com/Kilerd/tilefish ../tilefish-src
 cmake -S ../tilefish-src/crates/tilefish-capi -B ../capi-build -DCMAKE_BUILD_TYPE=Release
 cmake --build ../capi-build && cmake --install ../capi-build --prefix ../tilefish-capi
-g++ -std=c++17 -O2 cpp/main.cpp -o cpp/host -I../tilefish-capi/include -I$CUDA_HOME/include \
-    -L../tilefish-capi/lib -ltilefish_capi -L$CUDA_HOME/lib64 -lcudart -Wl,-rpath,$PWD/../tilefish-capi/lib
+```
+
+程序还需要 CUDA runtime 的头文件和库。有 CUDA toolkit 时（`CUDA_HOME`，通常是 `/usr/local/cuda`）：
+
+```sh
+CUDA_FLAGS="-I$CUDA_HOME/include -L$CUDA_HOME/lib64 -lcudart"
+```
+
+没有的话，从 pip wheel 里取：torch 带的 CUDA runtime，它没有 `lib64`，也没有 `libcudart.so`，只有 `libcudart.so.12`；以及第 1 步装的 `nvidia-cuda-nvcc-cu12` wheel 里的头文件（`crt/host_defines.h`）：
+
+```sh
+NV=$(python -c "import nvidia; print(nvidia.__path__[0])")
+CUDA_FLAGS="-I$NV/cuda_runtime/include -I$NV/cuda_nvcc/include -L$NV/cuda_runtime/lib -l:libcudart.so.12 -Wl,-rpath,$NV/cuda_runtime/lib"
+```
+
+然后编译并运行，像第 10 步那样把 cuBLASLt 加到库路径里：
+
+```sh
+g++ -std=c++17 -O2 cpp/main.cpp -o cpp/host -I../tilefish-capi/include -L../tilefish-capi/lib -ltilefish_capi $CUDA_FLAGS \
+    -Wl,-rpath,$PWD/../tilefish-capi/lib
+export LD_LIBRARY_PATH=$(python -c "import nvidia.cublas as m; print(m.__path__[0])")/lib:$LD_LIBRARY_PATH
 ./cpp/host $(cat plan.pin) && cmp data/y.bin data/y_cpp.bin && echo identical
 ```
 
@@ -481,11 +525,11 @@ wrote data/y_cpp.bin
 identical
 ```
 
-`CUDA_HOME` 是你的 CUDA toolkit（`/usr/local/cuda`）。CMake 项目改用 `find_package(tilefish)`；类型化的启动器、CUDA graph 和错误见 [`cpp.md`](cpp.md)。
+CMake 项目改用 `find_package(tilefish)`；类型化的启动器、CUDA graph 和错误处理见 [`cpp.md`](cpp.md)。
 
 ## 12. 锁定它，然后不用 GPU 导出
 
-用途：CI 和镜像构建很少有 GPU。**lock（锁定表）** 记录导出从设备得知的东西（已 pin 的 GEMM 算法、融合区域的验证结果）以及每个文件的哈希；之后按 lock 进行的导出就能在一台没有 GPU 的机器上写出同样的文件，某个文件不同时则失败。
+用途：CI 和镜像构建很少有 GPU。[lock](glossary.md#lock) 记录导出时只有在设备上才能得到的信息（已 pin 的 GEMM 算法、融合区域的检查结果），以及每个文件的哈希；之后按 lock 导出，就能在没有 GPU 的机器上写出同样的文件，某个文件不同时则失败。
 
 ```python title="lock.py"
 import tilefish
@@ -504,7 +548,7 @@ p = tilefish.runtime.export(block, "build-cpu/", lock="block.lock.json")  # no G
 print("same plan digest as the GPU export:", p.digest == pathlib.Path("plan.pin").read_text().strip())
 ```
 
-在 GPU 上运行 `lock.py`，然后在一台没有 GPU 的机器上、用同样的 tilefish、Triton 和 `ptxas` 运行 `cpu_export.py`（这里只是用 `CUDA_VISIBLE_DEVICES=` 把 GPU 隐藏起来）：
+在 GPU 上运行 `lock.py`。在一台没有 GPU 的 Linux 机器上运行 `cpu_export.py`，这台机器要装有 tilefish，以及和 GPU 机器相同的 Triton 和 `ptxas`：锁定导出仍然要用 Triton 编译每个 cubin（它不需要 torch，但要拿到同一个 Triton，最简单的办法就是照第 1 步安装，也就是 torch 2.9.1 带的那个 Triton）。macOS 不行：Triton 装不上，导出会停在 `TilefishLockError: ... Triton is not installed here`。要在 GPU 机器上试，用 `CUDA_VISIBLE_DEVICES=` 把 GPU 隐藏起来：
 
 ```sh
 python lock.py
@@ -518,16 +562,158 @@ same plan digest as the GPU export: True
 no differences
 ```
 
-lock 还说明了是什么选择了每个算子的实现（`selections`：这里对 `proj` 是 torch 姿态（posture）下的 cuBLASLt 启发式，对生成的 kernel 是 tilefish 的一条规则）。它的格式、什么在哪里检查，以及何时重新锁定，见 [`locked-export.md`](locked-export.md)。
+lock 还记录了每个算子的实现是由什么选出来的，见 [selections](glossary.md#selections)：对 `proj`，是 cuBLASLt 的启发式，按 torch 的方式询问（`heuristic:torch`）；对生成的 kernel，是 tilefish 的一条规则（`rule:row.warps`：一个行 kernel 分到多少个 warp）。它的格式、什么在哪里检查，以及什么时候需要重新锁定，见 [`locked-export.md`](locked-export.md)。
+
+## 13. 一个 attention block：视图、融合的 norm 与 tap
+
+用途：在本页的 block 和一个完整模型之间加一级台阶。一个 transformer 里常见的 attention 层：一个 GEMM 算出 q、k 和 v；因果 attention 是一个 Triton kernel，以视图的方式读取它们；然后是输出投影，最后是残差加和 layer norm，融合把这两者合成一个 kernel。这一步还展示怎样用 [tap](glossary.md#tap)（观测点）查看一次运行的内部。attention kernel 是一个简短的 flash attention：
+
+```python title="attention_kernel.py"
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def causal_attention(q, k, v, o, s_head, s_tok, n, H: tl.constexpr, HD: tl.constexpr, BLOCK: tl.constexpr, SCALE: tl.constexpr):
+    # one program per BLOCK queries of one head: an online softmax over the keys up to the diagonal
+    m = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    h = tl.program_id(1)
+    d = tl.arange(0, HD)
+    qv = tl.load(q + h * s_head + m[:, None] * s_tok + d[None, :], mask=m[:, None] < n, other=0.0)
+    best = tl.full([BLOCK], float("-inf"), tl.float32)
+    total = tl.zeros([BLOCK], tl.float32)
+    acc = tl.zeros([BLOCK, HD], tl.float32)
+    for start in range(0, tl.minimum((tl.program_id(0) + 1) * BLOCK, n), BLOCK):
+        j = start + tl.arange(0, BLOCK)
+        kt = tl.load(k + h * s_head + j[None, :] * s_tok + d[:, None], mask=j[None, :] < n, other=0.0)
+        s = tl.where((j[None, :] < n) & (m[:, None] >= j[None, :]), tl.dot(qv, kt) * SCALE, float("-inf"))
+        new = tl.maximum(best, tl.max(s, 1))
+        p = tl.exp(s - new[:, None])
+        alpha = tl.exp(best - new)
+        total = total * alpha + tl.sum(p, 1)
+        vv = tl.load(v + h * s_head + j[:, None] * s_tok + d[None, :], mask=j[:, None] < n, other=0.0)
+        acc = acc * alpha[:, None] + tl.dot(p.to(vv.dtype), vv)
+        best = new
+    tl.store(o + m[:, None] * (H * HD) + h * HD + d[None, :], (acc / total[:, None]).to(tl.bfloat16), mask=m[:, None] < n)
+```
+
+下面是这个 block。`qkv(...).reshape(T, 3, H, HD)` 和 `select`/`permute` 都是[视图](glossary.md#view)：q、k 和 v 是 GEMM 结果上的窗口，不拷贝任何东西。extern 能接受它们，是因为它的参数写的是 `Strided[...]`，它们共用的步长作为 `StrideOf` 标量（`s_head`、`s_tok`）传入。layer norm 是用[有序求和](glossary.md#ordered-sum)（`order=`）写在 graph 函数体里的代码，所以融合能把它和它前面的残差加放进同一个 kernel：
+
+```python title="attention_block.py"
+import tilefish
+from tilefish import Dim, Out, StrideOf, Strided, Tensor, bf16, const, f32
+
+T = Dim("T", buckets=[16, 64, 256])  # the same T as model.py
+D, H, HD = 256, 4, 64                # width, heads, size of a head
+
+
+@tilefish.library("qkv", acc=f32, impl="cublaslt.gemm_bias", heuristic="torch", allow_bf16_reduction=True)
+def qkv(a: Tensor[T, D, bf16], w: Tensor[3 * D, D, bf16], bias: Tensor[3 * D, bf16]) -> Tensor[T, 3 * D, bf16]: ...
+
+
+@tilefish.library("out_proj", acc=f32, impl="cublaslt.gemm_bias", heuristic="torch", allow_bf16_reduction=True)
+def out_proj(a: Tensor[T, D, bf16], w: Tensor[D, D, bf16], bias: Tensor[D, bf16]) -> Tensor[T, D, bf16]: ...
+
+
+head = Strided[Tensor[H, T, HD, bf16], 16]  # a view: the [H, T, HD] heads of q, k or v inside the qkv result, read where they are
+
+
+@tilefish.extern(triton="attention_kernel:causal_attention", num_warps=4, grid=lambda T, BLOCK, H: (tilefish.cdiv(T, BLOCK), H))
+def attention(
+    q: head, k: head, v: head, o: Out[Tensor[T, D, bf16]],
+    s_head: StrideOf(("q", "k", "v"), 0), s_tok: StrideOf(("q", "k", "v"), 1), n: T,
+    H: const = H, HD: const = HD, BLOCK: const = 64, SCALE: const[f32] = HD**-0.5,
+): ...
+
+
+def layer_norm(x, w, b):
+    v = x.to(f32)
+    mu = tilefish.mean(v, -1, keepdims=True, order=tilefish.tree(256))  # order=: a fixed order of adds, so it can fuse
+    xc = v - mu
+    var = tilefish.mean(xc * xc, -1, keepdims=True, order=tilefish.tree(256))
+    return (xc * tilefish.rsqrt(var + 1e-5) * w.to(f32) + b.to(f32)).to(bf16)
+
+
+@tilefish.graph(inputs=("x",))
+def attn_block(x: Tensor[T, D, bf16], w_qkv: Tensor[3 * D, D, bf16], b_qkv: Tensor[3 * D, bf16],
+               w_o: Tensor[D, D, bf16], b_o: Tensor[D, bf16], ln_w: Tensor[D, bf16], ln_b: Tensor[D, bf16]):
+    heads = qkv(x, w_qkv, b_qkv).reshape(T, 3, H, HD)                  # views: nothing is copied
+    q, k, v = (heads.select(1, i).permute(1, 0, 2) for i in range(3))  # each [H, T, HD]
+    h = x + out_proj(attention(q, k, v), w_o, b_o)                     # the residual add...
+    return layer_norm(h, ln_w, ln_b)                                    # ...and the norm: one fused kernel
+```
+
+`run_attention.py` 把它和 torch 写的同一个 block 对照运行，并比较每个算子的输出。plan 缓冲区的名字都不由你来起：中间值按产生的顺序叫 `t0`、`t1`……。从 `plan.steps(T=64)` 读出每个算子写哪个缓冲区：算子的步骤绑定它的输出参数，库 GEMM 的是 `out`，这个 extern 的是 `o`。然后把这些缓冲区作为 tap 请求出来，运行中会拷贝它们，plan 保持不变：
+
+```python title="run_attention.py"
+import torch
+import torch.nn.functional as F
+
+import tilefish
+from attention_block import attn_block, out_proj
+
+g = torch.Generator(device="cuda").manual_seed(0)
+
+
+def randn(*shape, scale=1.0):
+    return scale * torch.randn(*shape, generator=g, device="cuda", dtype=torch.bfloat16)
+
+
+x = randn(64, 256)
+w = {"w_qkv": randn(768, 256, scale=256**-0.5), "b_qkv": randn(768, scale=0.1), "w_o": randn(256, 256, scale=256**-0.5),
+     "b_o": randn(256, scale=0.1), "ln_w": 1 + randn(256, scale=0.1), "ln_b": randn(256, scale=0.1)}
+
+# the block in torch, keeping the output of each op
+ref = {"qkv": F.linear(x, w["w_qkv"], w["b_qkv"])}
+q, k, v = ref["qkv"].view(64, 3, 4, 64).permute(1, 2, 0, 3)  # each [H, T, HD]
+ref["attention"] = F.scaled_dot_product_attention(q, k, v, is_causal=True).permute(1, 0, 2).reshape(64, 256)
+ref["out_proj"] = F.linear(ref["attention"], w["w_o"], w["b_o"])
+ref["block"] = F.layer_norm(x + ref["out_proj"], (256,), w["ln_w"], w["ln_b"], eps=1e-5)
+
+# which buffer of the plan each op writes, read off the plan's steps at T = 64
+plan = tilefish.plan(attn_block)
+steps = {s["entry"].split(".")[0]: {a["name"]: a["binding"] for a in s["args"]} for s in plan.steps(T=64)}
+for op, args in steps.items():
+    print(f"{op:<18} {args}")
+buffer = {"qkv": steps["qkv"]["out"], "attention": steps["attention"]["o"], "out_proj": steps["out_proj"]["out"]}
+taps = {b: torch.empty(plan.shape_of(b, T=64), dtype=torch.bfloat16, device="cuda") for b in buffer.values()}
+
+y = tilefish.run(attn_block, x, **w, taps=taps)  # taps: copies of those buffers, made during the run
+got = {name: taps[b] for name, b in buffer.items()} | {"block": y}
+for name in ("qkv", "attention", "out_proj", "block"):
+    diff = (got[name].float() - ref[name].float()).abs().max().item()
+    print(f"{name:<9} {buffer.get(name, 'out0'):<4} elements equal {(got[name] == ref[name]).float().mean().item():.4f}, max |diff| {diff:.4f}")
+print("out_proj alone on torch's input, equal to F.linear:",
+      torch.equal(tilefish.run(out_proj, ref["attention"], w["w_o"], w["b_o"]), ref["out_proj"]))
+```
+
+```sh
+python run_attention.py
+```
+
+```text
+qkv                {'a': 'x', 'w': 'w_qkv', 'bias': 'b_qkv', 'out': 't0'}
+attention          {'q': 't0', 'k': 't0', 'v': 't0', 'o': 't1'}
+out_proj           {'a': 't1', 'w': 'w_o', 'bias': 'b_o', 'out': 't2'}
+fused_902c5cf0efad {'a0': 'x', 'a1': 't2', 'a2': 'ln_w', 'a3': 'ln_b', 'out': 'out0'}
+qkv       t0   elements equal 1.0000, max |diff| 0.0000
+attention t1   elements equal 0.6939, max |diff| 0.0078
+out_proj  t2   elements equal 0.5626, max |diff| 0.0078
+block     out0 elements equal 0.8036, max |diff| 0.0156
+out_proj alone on torch's input, equal to F.linear: True
+```
+
+一共四个步骤：q、k、v 的 GEMM 写 `t0`；attention 读 `t0` 的三个视图，写 `t1`；输出投影写 `t2`；残差加和 layer norm 是一个融合 kernel，写出结果。从上往下读比较结果：GEMM 与 torch 的结果逐位相同；attention 不是 torch 的 kernel，所以大约三分之一的元素不同，最多差一个 bf16 步长，在接近 1 的值上是 0.0078；输出投影也有差异，但在 torch 的输入上单独运行时，它与 torch 的结果逐位相同，所以差异来自它的输入。从第一个出现差异的输出往回找，直到找到产生差异的算子，[`migrate.md`](migrate.md) 就是这样验证整个模型的。
 
 ## 接下来读什么
 
 * [`migrate.md`](migrate.md)：把你已有的模型迁移到 tilefish，以 GPT-2 为完整示例。
+* [`glossary.md`](glossary.md)：这些页面用到的所有术语。
 * [`build.md`](build.md)：构建，三种模式（`jit`、`replay`、`reference`），pin 与可复现的导出。
 * [`operators.md`](operators.md)：带步长的视图、设备标量、预构建的 PTX 和 cubin、每个架构一个 kernel、cuBLASLt 和 cuDNN。
 * [`lowering.md`](lowering.md)：`@tilefish.kernel` 的函数体能做什么，以及它的数值语义。
-* [`plans.md`](plans.md)：plan、CUDA graph、只绑定一次的权重、plan set、carried buffer（携带缓冲区）、调试 tap（观测点）。
-* [`fusion.md`](fusion.md)：graph 函数体中的算术如何变成 kernel，以及 epilogue（尾部）。
-* [`rust.md`](rust.md) 和 [`cpp.md`](cpp.md)：各个 host。
+* [`plans.md`](plans.md)：plan、CUDA graph、只绑定一次的权重、plan set、carried buffer（携带缓冲区）、调试 tap。
+* [`fusion.md`](fusion.md)：graph 函数体中的算术怎样变成 kernel，以及 epilogue（尾部）。
+* [`rust.md`](rust.md) 和 [`cpp.md`](cpp.md)：两种宿主程序。
 * [`../advise.md`](../advise.md)、[`../explain.md`](../explain.md)、[`../instrument.md`](../instrument.md)：时间花在哪里、每一行的 SASS、kernel 内部的 probe（探针）。
 * [`../scope.md`](../scope.md)：tilefish 是什么、不是什么。

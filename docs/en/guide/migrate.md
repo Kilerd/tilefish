@@ -6,7 +6,8 @@ You have a model that works: a PyTorch module, or an engine written by hand in C
 tilefish without losing what it computes. It is a checklist of six steps, then the pitfalls that catch most ports, then the two usual
 starting points: a torch model, with GPT-2 as a worked example whose code is in
 [`python/examples/gpt2/`](https://github.com/Kilerd/tilefish/tree/main/python/examples/gpt2), and a hand-written engine. Read
-[`tutorial.md`](tutorial.md) first: it shows every piece used here on a small block.
+[`tutorial.md`](tutorial.md) first: it shows every piece used here on a small block, and its step 13 on an attention layer. There is no importer
+from torch: you write the forward again by hand, following the original. Words in links are explained in the [glossary](glossary.md).
 
 ## The method
 
@@ -18,8 +19,8 @@ starting points: a torch model, with GPT-2 as a worked example whose code is in
 - **Write down one forward step**: every op in order, the shapes and dtypes of its inputs and outputs, and which sizes change at run time
   (tokens, batch, sequence length) and over which range.
 - **Each size becomes a `Dim`.** A size that never changes is static (`Dim("D", 768)`) and is compiled in. A size that changes is bucketed
-  (`Dim("T", buckets=[64, 256, 1024])`): there is one plan per bucket, a run must be exactly a bucket, and a library GEMM pins one algorithm per
-  bucket. Pick the buckets from the sizes the product sees.
+  (`Dim("T", buckets=[64, 256, 1024])`): the [plan](glossary.md#plan) has a list of launches per [bucket](glossary.md#bucket), a run must be exactly a bucket, and a library GEMM
+  pins one algorithm per bucket. Pick the buckets from the sizes the product sees.
 - **Record a reference**: a fixed input, and the output of every module for it (forward hooks in torch, a debug dump in an engine). Step 4
   compares against it.
 
@@ -28,26 +29,29 @@ starting points: a torch model, with GPT-2 as a worked example whose code is in
 | in the original | in tilefish | declared with | bytes against the original |
 |---|---|---|---|
 | a linear layer, `addmm`, `mm` with a weight | a pinned cuBLASLt GEMM | `@tilefish.library(impl="cublaslt.gemm"` or `"cublaslt.gemm_bias", heuristic="torch")` and torch's split-K opt-in (`allow_bf16_reduction=True`, ...); `layout=` from how the weight is stored | torch's, in bf16, f16 and f32 (TF32 off) |
-| a GEMM whose cuBLASLt algorithm an engine pins | that algorithm | `algos=[tilefish.AlgoTable(arch, sm_count, cublaslt_version, {(m, n, k, bias): config})]` | the engine's |
+| a GEMM whose cuBLASLt algorithm an engine [pins](glossary.md#pin) | that algorithm | `algos=[tilefish.AlgoTable(arch, sm_count, cublaslt_version, {(m, n, k, bias): config})]` | the engine's |
 | a convolution | a pinned cuDNN convolution | `@tilefish.library(impl="cudnn.conv_fwd")`, torch's choice by default; an engine's with `algos=tilefish.CudnnTable(...)` | torch's, or the engine's |
-| a kernel you have: Triton, Gluon, CuTe DSL, or CUDA C++ built to PTX or a cubin | that kernel | `@tilefish.extern(triton=...)`, `gluon=`, `cute=`, `ptx=` or `cubin=` with `symbol=` and `block=` | the kernel's own (a cubin runs as it is; PTX is assembled with tilefish's fixed `ptxas` flags) |
+| a kernel you have: Triton, Gluon, CuTe DSL, or CUDA C++ built to PTX or a cubin | that kernel, as an [extern](glossary.md#operator) | `@tilefish.extern(triton=...)`, `gluon=`, `cute=`, `ptx=` or `cubin=` with `symbol=` and `block=` | the kernel's own (a cubin runs as it is; PTX is assembled with tilefish's fixed `ptxas` flags) |
 | a fused kernel you have no source for (torch's SDPA, a vendor's attention) | a Triton kernel you write or adapt | `@tilefish.extern(triton=...)` | within a tolerance |
-| elementwise ops, casts, activations, residual adds, a bias | generated, and fused into one kernel per region | arithmetic in the graph body, op for op; `tilefish.fusion(math="ieee", intermediates="opmath")` for torch's eager arithmetic | torch's, when written op for op |
-| a norm, a softmax, a reduction | generated | the graph body with `order=` (fused into a row region), or a `@tilefish.kernel` | the original's only with its order of adds (`order=`, `tilefish.tree(...)`); otherwise within a tolerance |
+| elementwise ops, casts, activations, residual adds, a bias | generated, and fused into one kernel per [region](glossary.md#fused-region) | arithmetic in the graph body, op for op; `tilefish.fusion(math="ieee", intermediates="opmath")` for torch's eager arithmetic ([opmath](glossary.md#opmath-and-contraction)) | torch's, when written op for op |
+| a norm, a softmax, a reduction | generated | the graph body with `order=` (fused into a row region), or a `@tilefish.kernel` | the original's only with its order of adds ([`order=`, `tilefish.tree(...)`](glossary.md#ordered-sum)); otherwise within a tolerance |
 | an embedding, a gather, a scatter | generated | `tilefish.gather_rows`, `tilefish.scatter_rows` | the bits, copied |
-| reshape, transpose, split, a layer's weight in a stack | a view: nothing is copied | `.reshape`, `.permute`, `.split`, `.select`, `x[i]` | none |
+| reshape, transpose, split, a layer's weight in a stack | a [view](glossary.md#view): nothing is copied | `.reshape`, `.permute`, `.split`, `.select`, `x[i]` | none |
 
-Prefer what keeps the original's bytes: it makes step 4 a comparison of bits wherever it can be one. The details of each row are in
+Prefer what keeps the original's bytes: it makes step 4 a comparison of bits wherever it can be one. Between a graph-body op and a
+`@tilefish.kernel`, prefer the graph body: fusion can join it with its neighbours, and never crosses a kernel call (the tutorial's
+["Which declaration for which op"](tutorial.md#which-declaration-for-which-op)). The details of each row are in
 [`operators.md`](operators.md), [`lowering.md`](lowering.md) and [`fusion.md`](fusion.md).
 
 ### 3. Write the graph in the original order, and bind the weights
 
-- **One graph per forward step** (or per stage: a prefill and a decode step are two graphs of one plan set, [`plans.md`](plans.md)).
+- **One graph per forward step** (or per stage: a prefill and a decode step are two graphs of one [plan set](glossary.md#plan-set-and-shared-arena),
+  [`plans.md`](plans.md)).
 - **The original's ops in the original's order, in its dtypes, with its rounding points.** Every op of a torch model on a 16-bit tensor rounds
   its result; write that op, and the graph rounds there too. Computing a chain in f32 and rounding once is more accurate, but it is not the
   original's bytes (see the pitfalls).
 - **Views for the layout ops**: a `reshape` of a dense value, `permute`, `split`, `select` copy nothing. An extern that reads a view declares the
-  parameter `Strided[...]` with its strides as `StrideOf` scalars.
+  parameter `Strided[...]` with its strides as `StrideOf` scalars ([view](glossary.md#view); the tutorial's step 13 does it).
 - **Weights.** `@tilefish.graph(inputs=("idx",))` says which parameters change at every call; the others are weights, which every host binds
   once (`tilefish.runtime.bind_weights`; Rust `PlanRun::bind_weights`). Stack per-layer weights into one tensor (`attn_w: Tensor[L, D, 3 * D]`)
   and take `attn_w[i]`, a view: the signature then does not grow with the depth. Name the outputs (`outputs=("logits",)`).
@@ -61,8 +65,9 @@ Make three comparisons, on the reference of step 1:
    `tilefish.run(op, ...)` runs one operator; a graph-body function (a layer norm) runs as a small graph of its own. This tells which ops give the
    original's bytes and which are within a tolerance, without any drift from the ops before.
 2. **Each layer inside the plan.** `tilefish.run(graph, ..., taps={"t12": tensor})` copies buffers of the plan into your tensors after the step that
-   writes them: the intermediates of the very plan you will ship, with the plan unchanged. `plan.steps(T=...)` says which buffer each step reads and
-   writes. Compare each with the original's output of that op: this is the drift of a whole forward.
+   writes them ([taps](glossary.md#tap)): the intermediates of the very plan you will ship, with the plan unchanged. You do not name the buffers (they are
+   `t0`, `t1`, ... in the order they are made): read which buffer an op writes off `plan.steps(T=...)`, as the tutorial's step 13 shows, and
+   `verify.py`'s `plan_taps` does for a whole model. Compare each with the original's output of that op: this is the drift of a whole forward.
 3. **The outputs**, with the measure the product cares about (here: the logits, and how often the greedy next token agrees).
 
 **Byte identity, or a tolerance.** Expect the original's bytes where the port runs the same arithmetic in the same order: GEMMs under
@@ -71,18 +76,18 @@ Expect a tolerance where the order of adds differs (a layer norm, a softmax, an 
 tolerance from the original against itself**: run it twice in two of its own configurations (torch's eager attention against its SDPA, an engine
 built with two compilers) and use that distance; a port within it is as close as the original is to itself.
 
-**Bisecting a mismatch.** The taps give the first op where the drift jumps. Run that op alone on the original's input: if it differs alone, the op is
-not the original's (a rounding point, an order of adds, a constant rounded to bf16, `a * b + c` contracted on one side, `math="fast"`); if it agrees
+**Walking back from a mismatch.** The taps give the first op where the drift jumps. Run that op alone on the original's input: if it differs alone,
+the op is not the original's (a rounding point, an order of adds, a constant rounded to bf16, `a * b + c` contracted on one side, `math="fast"`); if it agrees
 alone, its input drifted earlier, so move up one op. Inside a fused region, `tilefish.fusion(grouping="none")` makes every op a kernel of its own and
-`tilefish.barrier(x)` gives one value a buffer (fusion never changes a byte, so either shows the same values).
+`tilefish.barrier(x)` gives one value a buffer (fusion never changes a byte, so either shows the same values; [fused region](glossary.md#fused-region)).
 `tilefish.runtime.run_step(graph, i, buffers, mode="replay", plan=..., pin=...)` replays one step of the exported plan on your tensors under the
 production pin.
 
 ### 5. Deploy
 
-- **Export** once per target GPU, `p = tilefish.runtime.export(graph, "build/")` (a list of graphs exports a plan set), and pin `p.digest` in the host
+- **Export** once per target GPU, `p = tilefish.runtime.export(graph, "build/")` (a list of graphs exports a plan set), and [pin](glossary.md#pin) `p.digest` in the host
   (in its code or its configuration): a host refuses a directory whose files are not the ones the digest covers. Ship the directory, or commit a
-  **lock** and export in CI or the image build without a GPU ([`locked-export.md`](locked-export.md)).
+  [lock](glossary.md#lock) and export in CI or the image build, on a Linux machine without a GPU ([`locked-export.md`](locked-export.md)).
 - **Integrate the host**: Python `bind_weights(...).run(x)` and `capture(...)` for a CUDA graph; Rust `LaunchPlan::load`, `instantiate_all`,
   `bind_weights`, `launch`, `capture` ([`rust.md`](rust.md)); C++ the same calls ([`cpp.md`](cpp.md)).
 - **Roll out behind a switch, with a shadow run**:
@@ -101,9 +106,10 @@ Measure before changing anything, then change one thing, and verify again (step 
 - **Where the time goes**: `tilefish.profile_plan(graph, "build/", pin=..., bucket={...}, out="timing.json")` times every step of the plan, and
   `tilefish-explain build/ --graph G --advise --timing timing.json` ranks the steps by time and lists what could become one kernel, why it is not one
   today and what to do ([`../advise.md`](../advise.md)).
-- **Fusion** is on by default (`tilefish.fusion()`, version 2): the arithmetic between calls becomes generated kernels, a layer norm with the add
-  before it one kernel, exactly. A cuBLASLt GEMM's bias, ReLU or residual can run in the library (`epilogues="library"`), and an extern can take its
-  epilogue in its own kernel (`tilefish.hook`): [`fusion.md`](fusion.md).
+- **Fusion** is on by default (`tilefish.fusion()`, version 2): the arithmetic between calls becomes generated kernels; a layer norm and the
+  residual add before it become one kernel, which writes exactly the bytes the ops would write one by one. A cuBLASLt GEMM's bias, ReLU or residual
+  can run in the library (`epilogues="library"`), and an extern can take its [epilogue](glossary.md#epilogue-and-hook) in its own kernel (`tilefish.hook`):
+  [`fusion.md`](fusion.md).
 - **Hand-written kernels** for the ops that dominate, as externs; probes time the phases inside one ([`../instrument.md`](../instrument.md)).
 - **Memory and launches**: `export(..., reuse=True)` lets intermediates share bytes; `capture` puts a plan in a CUDA graph.
 
@@ -116,11 +122,11 @@ change without one.
 tokens runs in the 256 bucket only after you pad it, and padding is harmless only where no op mixes the padded rows into the real ones. Per-row ops
 (GEMMs, a norm over the features, elementwise code) and a causal attention (a query never reads a later key) are safe for right padding: the GPT-2
 example checks that the logits of the real positions do not depend on what pads them. A mean over the tokens, a non-causal attention, a softmax
-over the padded axis or batch statistics are not: mask them with the real count, a device scalar (`n: DevScalar[i32]`,
+over the padded axis or batch statistics are not: mask them with the real count, a [device scalar](glossary.md#device-scalar) (`n: DevScalar[i32]`,
 `tilefish.iota(x, axis) < tilefish.load(n)`; [`operators.md`](operators.md), [`lowering.md`](lowering.md)). The padded rows' results are garbage;
 do not read them. A bucket also picks the GEMM algorithm: the rows a 256-row GEMM computes are not always the bytes torch computes for 100 rows.
 
-**Views are not every operator's tensors.** A reshape, permute, split or select is a view. Generated code reads a view where it is; a declared
+**Not every operator takes a view.** A reshape, permute, split or select is a [view](glossary.md#view). Generated code reads a view where it is; a declared
 operator takes one only where its parameter says so (`Strided[...]` on an extern); a library GEMM takes a contiguous tensor (a layer's weight in a
 stack is one). Passing a strided view anywhere else is refused at the call, with what to do:
 
@@ -136,10 +142,10 @@ GPT-2 attention reads q, k and v.
 says, and each op rounds to its own dtype. Write the original's ops one for one in its dtypes and the bytes follow. Three details decide them:
 
 - a Python scalar: torch applies `0.044715 * x` of a bf16 `x` in f32 and rounds once; tilefish's default rounds the scalar to bf16 first, and
-  `tilefish.fusion(intermediates="opmath")` does it torch's way;
+  `tilefish.fusion(intermediates="opmath")` does it torch's way ([opmath](glossary.md#opmath-and-contraction));
 - f32 math: torch's kernels are built without fast math; `math="ieee"` (per graph, kernel or op) gives CUDA's `expf`, `tanhf`, `rsqrtf`, IEEE division;
-- contraction: a graph body contracts nothing (`a * b + c` rounds twice) unless `tilefish.fma` or `fp_contract="mul-add"` says so, while a fused
-  kernel of the original (a layer norm) may contract.
+- contraction, computing `a * b + c` as one FMA with one rounding ([contraction](glossary.md#opmath-and-contraction)): a graph body never does it
+  (`a * b + c` rounds twice) unless `tilefish.fma` or `fp_contract="mul-add"` says so, while a fused kernel of the original (a layer norm) may.
 
 Integer powers are a classic: `torch.pow(x, 3.0)` on CUDA computes `x * x * x` in the tensor's type, which rounds twice in bf16.
 
@@ -154,9 +160,10 @@ between runs of plans (a decode loop, sampling); make a variable count a buckete
 in one plan set.
 
 **Decode and the KV cache.** A decode step updates state in place and reads a position that moves every step. A cache the caller owns is an
-`InOut[...]` parameter, written by an extern or a kernel that stores the new rows into it; state only the plans use can be a carried buffer
-(`@tilefish.graph(carried=("h",))`) that the arena keeps between the plans of a set; the position and the valid length are device scalars
-(`DevScalar[i32]`), so one plan, and one CUDA graph, serves every step. Prefill and decode are two graphs of one plan set on one shared arena
+[`InOut[...]`](glossary.md#out-and-inout) parameter, written by an extern or a kernel that stores the new rows into it; state only the plans use can be a
+[carried buffer](glossary.md#carried-buffer) (`@tilefish.graph(carried=("h",))`) that the arena keeps between the plans of a set; the position and the valid
+length are device scalars (`DevScalar[i32]`), so one plan, and one CUDA graph, serves every step. Prefill and decode are two graphs of one plan set
+on one [shared arena](glossary.md#plan-set-and-shared-arena)
 ([`plans.md`](plans.md): plan sets, shared arenas, carried buffers; [`operators.md`](operators.md): device scalars). The GPT-2 example ports the
 prefill (a whole prompt) only.
 
@@ -175,6 +182,14 @@ experiment; nothing of it is copied):
 | [`runner/`](https://github.com/Kilerd/tilefish/tree/main/python/examples/gpt2/runner) | the Rust host: the plan, the weights bound once, each case against Python's replay |
 
 `python/tests/test_example_gpt2.py` plans the full model without a GPU and, on one, holds a small random `GPT2LMHeadModel` to the port in bf16 and f32.
+
+To run it you need a clone of the repository (the Rust runner depends on the crate by path), the install of the tutorial's step 1, and
+transformers at the tested version:
+
+```sh
+git clone https://github.com/Kilerd/tilefish && cd tilefish/python/examples
+pip install "transformers==5.24.1"
+```
 
 ### The op map
 
@@ -216,7 +231,7 @@ fused regions (the embedding with the first layer norm, then per layer the GELU 
 
 ### Verify
 
-From `python/examples` (with `tilefish[gpu]` and `transformers`; the weights download from Hugging Face):
+From `python/examples` (the weights download from Hugging Face on the first run):
 
 ```sh
 python -m gpt2.verify --dtype bf16 --tokens 256
@@ -301,6 +316,7 @@ what the Rust host reads to `build/weights/`, `build/cases/` and `build/cases.js
 
 ```sh
 python -m gpt2.export build/ --dtype bf16 --bench
+export LD_LIBRARY_PATH=$(python -c "import nvidia.cublas as m; print(m.__path__[0])")/lib:$LD_LIBRARY_PATH   # cuBLASLt, as in the tutorial
 cargo run --release --manifest-path gpt2/runner/Cargo.toml -- build/ $(cat build/plan.pin)
 ```
 
@@ -325,7 +341,8 @@ and from a CUDA graph. In f32 the same holds; a forward takes 2.9, 7.7 and 31.0 
 ### Performance, only now
 
 The timings above are for the port as verified: a B300 MIG slice (sm_103), batch 1, every logit of every position (as `GPT2LMHeadModel`
-returns them), against torch eager (not `torch.compile`). Ask where the time goes, at T = 1024:
+returns them), against torch eager (not `torch.compile`). Ask where the time goes, at T = 1024 (the profile replays the plan; the advisor
+reads its timing; the output below is the head of the report, the time by class and by op):
 
 ```sh
 python -c "import tilefish; from gpt2.model import Config, build; tilefish.profile_plan(build(Config(), tilefish.bf16).gpt2, 'build/plan', pin=open('build/plan.pin').read().strip(), bucket={'T': 1024}, out='timing.json')"
@@ -391,8 +408,9 @@ its elements equal at T = 256, 89% at T = 1024, within one bf16 step), while the
 111 MiB instead of 26. In f32 `lm_head` stays torch's bytes and the change makes every bucket slower. Keep it for bf16 prompts of 256 tokens or
 more; leave it out of f32.
 
-The next ones are the attention kernel (14%), whose speed is the kernel's own, and the GELU after `c_fc`, which the advisor lists as an epilogue
-for a GEMM that takes one (an extern with `tilefish.hook`, [`fusion.md`](fusion.md)).
+The next ones are the attention kernel (14%), whose speed is the kernel's own, and the GELU after `c_fc`. The rest of the report (not shown) lists
+it as an [epilogue](glossary.md#epilogue-and-hook) that could run inside the GEMM, if the GEMM were an extern of your own with a `tilefish.hook`; a pinned
+cuBLASLt GEMM takes no GELU epilogue today ([`fusion.md`](fusion.md), [`../advise.md`](../advise.md)).
 
 ### What the example does not do
 
@@ -409,13 +427,13 @@ take over the typing, the checks, the launch plan and the hosts.
    cuBLASLt `cublasLtMatmulAlgo_t` attributes, cuDNN engine configurations).
 2. **Take the kernels as they are.** CUDA C++: take the engine's cubin, or build its PTX with the engine's flags, and declare
    `@tilefish.extern(cubin={"sm_103": "k.cubin"}, symbol=..., block=..., grid=...)` (or `ptx=`), its C parameters in order: pointers, `Dim` scalars,
-   `const[i32]` fixed arguments, `DevScalar` for a counter it reads from device memory, `Null` for a pointer it does not use
+   `const[i32]` fixed arguments, `DevScalar` for a counter it reads from device memory, `Null` for a pointer it does not use ([MayAlias and Null](glossary.md#mayalias-and-null))
    ([`operators.md`](operators.md), prebuilt binaries). Triton or CuTe DSL kernels: `triton=`, `cute=`. A cubin is the same machine code, so the same
    bytes.
 3. **Import the library pins**: cuBLASLt algorithms as an `AlgoTable` (the nine configuration attributes, or the 64 bytes of the pin as hex), cuDNN
    as a `CudnnTable`. A device the table is not for is refused, never handed to a heuristic.
 4. **Write the graph as the engine's launch list.** A buffer the engine updates in place is an `InOut` (or an `Out` that `MayAlias` its input); state
-   between stages is a carried buffer; scalars the kernels read from device memory are device scalars. What the engine computes between its kernels
+   between stages is a [carried buffer](glossary.md#carried-buffer); scalars the kernels read from device memory are device scalars. What the engine computes between its kernels
    can stay an extern or become generated code (reproduce the engine's order of adds with `order=`, `tilefish.fma` and `math="ieee"`, or accept a
    tolerance).
 5. **Verify against dumps of the engine**: a debug switch in the engine writes every buffer after each launch for a fixed input; load them into torch
@@ -425,7 +443,8 @@ take over the typing, the checks, the launch plan and the hosts.
 
 ## Where to go next
 
-- [`tutorial.md`](tutorial.md): every piece of this page on a small block, from the install to Rust and C++.
+- [`tutorial.md`](tutorial.md): every piece of this page on a small block, from the install to Rust and C++, and an attention layer.
+- [`glossary.md`](glossary.md): every term of this page.
 - [`operators.md`](operators.md), [`lowering.md`](lowering.md), [`fusion.md`](fusion.md), [`rewrites.md`](rewrites.md): what each op can be, and its
   numerics.
 - [`plans.md`](plans.md): taps, plan sets, shared arenas, carried buffers, one step alone.
