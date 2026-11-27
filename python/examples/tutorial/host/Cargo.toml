@@ -1,0 +1,9 @@
+# The Rust host of the tutorial (docs/en/guide/tutorial.md). In your own project: `cargo new host && cargo add tilefish@0.0.11`.
+[package]
+name = "tutorial-host"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+tilefish = { path = "../../../../crates/tilefish" }
