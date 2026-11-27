@@ -2,14 +2,23 @@
 
 **English** | [简体中文](../zh-CN/README.md)
 
+* [`guide/tutorial.md`](guide/tutorial.md): **start here**: getting started, from the install to a small model running from Python, Rust and C++,
+  step by step.
+* [`guide/migrate.md`](guide/migrate.md): migrating an existing model (a torch model, or a hand-written CUDA, C++ or Rust engine), with GPT-2 as
+  a worked example.
 * [`scope.md`](scope.md): what tilefish is and is not, and how features are added.
 * [`../../README.md`](../../README.md): the overview, the install and a quick start for each host.
 * [`../zh-CN/README.md`](../zh-CN/README.md): this index in Simplified Chinese, which lists the Chinese pages.
 
 ## Guide
 
-The reference of each stage, from a declaration to a launch from a host:
+The tutorial and the migration guide, then the reference of each stage, from a declaration to a launch from a host:
 
+* [`guide/tutorial.md`](guide/tutorial.md): getting started: types and type errors, a generated kernel, a Triton extern, a pinned cuBLASLt GEMM, a
+  graph, a run against torch, an export with buckets and its replay, the same plan from Rust and C++, a lock and an export without a GPU.
+* [`guide/migrate.md`](guide/migrate.md): migrating an existing model: the method as a checklist (the original's ops, an implementation per op,
+  the graph, verifying layer by layer, deploying with a shadow run, performance last), the common pitfalls, GPT-2 from transformers as a worked
+  example (`python/examples/gpt2/`), and a hand-written engine.
 * [`guide/build.md`](guide/build.md): how a build works: its steps, the `jit`, `reference` and `replay` modes, pins and reproducible exports,
   what identifies a binary (its Triton IR), the build cache, what `replay` refuses, the TF32 guard, trust, and what CI checks on a GPU.
 * [`guide/operators.md`](guide/operators.md): views, device scalars, prebuilt binaries and pinned library calls: strided views and shared strides,

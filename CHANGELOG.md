@@ -5,6 +5,31 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
+## Unreleased
+
+### Documentation
+
+- **A tutorial, `docs/en/guide/tutorial.md` ("Getting started").** From the install to a small model running from Rust, in twelve steps, each
+  with its code, its command and what it prints: `Dim` and `Tensor` and what a type error looks like, a generated `@tilefish.kernel`, a Triton
+  `@tilefish.extern`, a pinned cuBLASLt `@tilefish.library` GEMM, a `@tilefish.graph` and its plan, a run against torch, an export with buckets
+  and its replay with the weights bound once, the same plan from Rust and from C++, and a lock with an export without a GPU. Its files are
+  `python/examples/tutorial/` (the Rust host is a workspace member); `python/tests/test_tutorial.py` holds the page's code blocks to those files,
+  runs the steps that need no GPU and compares their output with the page's, and runs the Python steps on a GPU.
+- **A migration guide, `docs/en/guide/migrate.md` ("Migrating an existing model").** The method as a checklist (start from the original's
+  ops, shapes and dynamic sizes; an implementation per op, as a decision table; the graph in the original order with its weights bound once;
+  verifying op by op and layer by layer, byte identity against a tolerance set from the original against itself, bisecting a mismatch; deploying
+  with a shadow run; performance last), the common pitfalls (exact buckets and padding, views into operators, rounding points, autocast,
+  data-dependent control flow, decode and the KV cache), and two starting points: a torch model and a hand-written CUDA, C++ or Rust engine.
+- **A worked example: GPT-2 hand-ported to tilefish, `python/examples/gpt2/`.** transformers' `GPT2LMHeadModel` (eval) module for module: the
+  Conv1D projections and `lm_head` as cuBLASLt GEMMs under `heuristic="torch"`, layer norms, GELU and residual adds in the graph body, the
+  embeddings as `gather_rows`, causal attention as a Triton flash-attention extern reading three views of the fused projection. `verify.py`
+  compares each op on torch's inputs, each layer through taps, the logits (with torch's eager attention against its SDPA as the baseline) and
+  right padding; `export.py` exports the buckets 64, 256 and 1024 and replays them; `runner/` is a Rust host (a workspace member) that holds the
+  logits to Python's replay byte for byte. On a B300 MIG slice with the Hugging Face weights, the GEMMs, the embedding, the GELU and the residual
+  adds are torch's bytes in bf16 and f32, and the logits agree with torch's at a relative 1e-5 in f32. `python/tests/test_example_gpt2.py` plans the
+  full model without a GPU and, on one, runs a small random model against transformers in bf16 and f32.
+- The README's quick start and both documentation indexes point to the two pages; both are in the site's navigation, first in the Guide.
+
 ## tilefish 0.0.15 (2026-11-27)
 
 A Python release: a lock says which implementation every operator runs and what chose it. The crates are unchanged (`tilefish` 0.0.11,

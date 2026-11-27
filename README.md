@@ -120,6 +120,10 @@ naming it.
 
 ## Quick start
 
+New to tilefish? [`docs/en/guide/tutorial.md`](docs/en/guide/tutorial.md) goes from the install to a small model running from Python, Rust and
+C++, step by step, and [`docs/en/guide/migrate.md`](docs/en/guide/migrate.md) is the method for moving a model you already have, with GPT-2 from
+transformers as the worked example. The snippets below are the short form.
+
 ### The Python host
 
 ```python

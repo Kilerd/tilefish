@@ -95,6 +95,8 @@ cmake -S crates/tilefish-capi -B build && cmake --build build   # the C/C++ host
 
 ## 快速上手
 
+第一次用 tilefish？[`docs/zh-CN/guide/tutorial.md`](docs/zh-CN/guide/tutorial.md) 从安装开始，一步一步把一个小模型跑在 Python、Rust 和 C++ 里；[`docs/zh-CN/guide/migrate.md`](docs/zh-CN/guide/migrate.md) 讲怎样把已有的模型迁移过来，以 transformers 的 GPT-2 为完整示例。下面的代码片段是简写版本。
+
 ### Python host
 
 ```python
