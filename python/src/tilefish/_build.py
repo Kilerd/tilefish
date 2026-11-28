@@ -626,12 +626,15 @@ def _launch_attributes(md: Any) -> LaunchAttributes:
         return v
 
     scratch = int(need("global_scratch_size"))
+    num_ctas = int(need("num_ctas"))
+    raw_cluster = getattr(md, "cluster_dims", _MISSING)
+    cluster_dims = (num_ctas, 1, 1) if raw_cluster is _MISSING else tuple(int(c) for c in raw_cluster)  # type: ignore[arg-type]
     return LaunchAttributes(
         global_scratch_size=scratch,
         profile_scratch_size=int(need("profile_scratch_size")),
         launch_pdl=bool(need("launch_pdl")),
-        cluster_dims=tuple(int(c) for c in need("cluster_dims")),  # type: ignore[arg-type]
-        num_ctas=int(need("num_ctas")),
+        cluster_dims=cluster_dims,
+        num_ctas=num_ctas,
         cooperative=bool(need("launch_cooperative_grid")),
         global_scratch_align=int(need("global_scratch_align")) if scratch else 0,  # (the alignment of no scratch is nothing a manifest records)
     )

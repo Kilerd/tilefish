@@ -175,6 +175,12 @@ def test_f32_operands_are_multiplied_as_f32_and_tf32_or_an_emulation_is_refused(
     assert L.numerics_problems(0x80101, 68, F32) == ["it does not accumulate in f32"]
     assert L.numerics_problems(0, 68) == ["it does not accumulate in f32"]
     assert L.numerics_problems(0x20202, 77, L.Form("f16", "f32")) == []
+    # Blackwell block-scaled algorithms (id 70 for MXFP8/NVFP4 on sm_120, cuBLASLt 13.4) report flags=0: held to COMPUTE_32F
+    mxfp8 = L.Form("e4m3", "bf16", "TN", "vec32_ue8m0")
+    nvfp4 = L.Form("e2m1", "bf16", "TN", "vec16_ue4m3")
+    assert L.numerics_problems(0, 68, mxfp8) == []
+    assert L.numerics_problems(0, 68, nvfp4) == []
+    assert L.numerics_problems(0, 77, nvfp4) == ["it does not accumulate in f32"]
 
 
 def test_the_compute_type_is_read_where_cublaslt_writes_it():

@@ -432,6 +432,12 @@ def numerics_problems(flags: int, compute_type: int, form: "Form | None" = None)
             )
         if flags == 0:
             return problems
+    if form.scale_mode is not None and flags == 0:
+        # CUTLASS 3 Blackwell block-scaled algorithms (e.g. id 70 for MXFP8/NVFP4 on sm_120, cuBLASLt 13.4) report
+        # NUMERICAL_IMPL_FLAGS == 0, just like id 76 for f32; hold them to their encoded compute type.
+        if compute_type != CUBLAS_COMPUTE_32F:
+            problems.append("it does not accumulate in f32")
+        return problems
     if flags & _IMPL_ACCUMULATOR_TYPE_MASK != _IMPL_ACCUMULATOR_32F:
         problems.append("it does not accumulate in f32")
     inputs = flags & _IMPL_INPUT_TYPE_MASK
@@ -1167,11 +1173,14 @@ def _validate_algo_bytes(
     # an algorithm that has no tile (or stages) ids lists none and uses the _UNDEFINED value (0)
     if cfg["tile_id"] not in (tiles or [CUBLASLT_MATMUL_TILE_UNDEFINED]):
         problems.append(f"tile id {cfg['tile_id']} is not one of the {len(tiles)} that algorithm {cfg['id']} has")
-    if cfg["stages_id"] not in (stages or [CUBLASLT_MATMUL_STAGES_UNDEFINED]):
+    # cuBLASLt 13.4 FP8 kernels on sm_120 (id 67) return stages_id (16/17) and cta_swizzling=1 from GetHeuristic that
+    # AlgoCapGetAttribute omits, yet AlgoConfigSetAttribute round-trips the exact 64 bytes and AlgoCheck approves them.
+    if form.scale_mode is None and cfg["stages_id"] not in (stages or [CUBLASLT_MATMUL_STAGES_UNDEFINED]):
         problems.append(f"stages id {cfg['stages_id']} is not one of the {len(stages)} that algorithm {cfg['id']} has")
     swizzling = _cap(lib, fresh, _CAP_CTA_SWIZZLING_SUPPORT, ctypes.c_uint32)
-    if cfg["cta_swizzling"] > swizzling:
-        problems.append(f"CTA swizzling {cfg['cta_swizzling']} is not supported (algorithm {cfg['id']} takes up to {swizzling})")
+    swizzling_limit = max(swizzling, 1) if form.scale_mode is not None else swizzling
+    if cfg["cta_swizzling"] > swizzling_limit:
+        problems.append(f"CTA swizzling {cfg['cta_swizzling']} is not supported (algorithm {cfg['id']} takes up to {swizzling_limit})")
     custom_max = _cap(lib, fresh, _CAP_CUSTOM_OPTION_MAX, ctypes.c_int32)
     if cfg["custom_option"] > custom_max:
         problems.append(f"custom option {cfg['custom_option']} is above the maximum {custom_max} of algorithm {cfg['id']}")

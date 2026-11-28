@@ -164,8 +164,14 @@ def _wheel_tool(name: str) -> "list[str]":
     return found
 
 
-def ptxas_path() -> str:
-    """The ``ptxas`` Triton compiles with (``TRITON_PTXAS_PATH`` or its bundled copy)."""
+def ptxas_path(target: "str | None" = None) -> str:
+    """The ``ptxas`` Triton compiles with (``TRITON_PTXAS_PATH`` or its bundled copy, preferring ``ptxas_blackwell`` on sm_100+)."""
+    if target is not None:
+        m = re.match(r"^sm_(\d+)", target)
+        if m and int(m.group(1)) >= 100:
+            bw = _triton_tool("ptxas_blackwell")
+            if bw is not None and os.path.isfile(bw):
+                return bw
     path = _triton_tool("ptxas")
     if path is None:
         raise TilefishBuildError("the contraction check needs the ptxas Triton compiles with, and Triton could not say where it is")
@@ -228,7 +234,7 @@ def disassembler_for(target: str, sample: bytes) -> "str | None":
 
 def assemble(ptx: str, target: str, flags: "list[str]") -> bytes:
     """``ptx`` assembled by the ``ptxas`` Triton compiles with for ``target`` (``--gpu-name``) with ``flags``, in an empty directory."""
-    ptxas = ptxas_path()
+    ptxas = ptxas_path(target)
     with tempfile.TemporaryDirectory(prefix="tilefish-fpcheck-") as d:
         src, out = pathlib.Path(d) / "k.ptx", pathlib.Path(d) / "k.cubin"
         src.write_text(ptx)

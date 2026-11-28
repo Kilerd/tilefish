@@ -187,7 +187,9 @@ fn vet(
             config.id
         ));
     }
-    if !listed(&caps.stages_ids, config.stages_id) {
+    // cuBLASLt 13.4 FP8 kernels on sm_120 (id 67) return stages_id (16/17) and cta_swizzling=1 from GetHeuristic that
+    // AlgoCapGetAttribute omits, yet AlgoConfigSetAttribute round-trips the exact 64 bytes and AlgoCheck approves them.
+    if form.scale_mode.is_none() && !listed(&caps.stages_ids, config.stages_id) {
         problems.push(format!(
             "stages id {} is not one of the {} that algorithm {} has",
             config.stages_id,
@@ -195,10 +197,11 @@ fn vet(
             config.id
         ));
     }
-    if config.cta_swizzling > caps.cta_swizzling {
+    let swizzling_limit = if form.scale_mode.is_some() { caps.cta_swizzling.max(1) } else { caps.cta_swizzling };
+    if config.cta_swizzling > swizzling_limit {
         problems.push(format!(
             "CTA swizzling {} is not supported (algorithm {} takes up to {})",
-            config.cta_swizzling, config.id, caps.cta_swizzling
+            config.cta_swizzling, config.id, swizzling_limit
         ));
     }
     if i64::from(config.custom_option) > i64::from(caps.custom_option_max) {
@@ -263,6 +266,14 @@ pub(crate) fn numerics_problems(flags: u64, compute_type: u32, form: &GemmForm) 
         if flags == 0 {
             return problems;
         }
+    }
+    if form.scale_mode.is_some() && flags == 0 {
+        // CUTLASS 3 Blackwell block-scaled algorithms (e.g. id 70 for MXFP8/NVFP4 on sm_120, cuBLASLt 13.4) report
+        // NUMERICAL_IMPL_FLAGS == 0, just like id 76 for f32; hold them to their encoded compute type.
+        if compute_type != COMPUTE_32F {
+            problems.push("it does not accumulate in f32".to_owned());
+        }
+        return problems;
     }
     if flags & ACCUMULATOR_TYPE_MASK != ACCUMULATOR_32F {
         problems.push("it does not accumulate in f32".to_owned());
@@ -1736,6 +1747,24 @@ mod tests {
         assert_eq!(numerics_problems(0x80101, COMPUTE_32F, &f32_tn), ["it does not accumulate in f32"]);
         assert_eq!(numerics_problems(0, COMPUTE_32F, &GemmForm::DEFAULT), ["it does not accumulate in f32"]);
         assert!(numerics_problems(0x20202, 77, &GemmForm::DEFAULT).is_empty());
+        // Blackwell block-scaled algorithms (id 70 for MXFP8/NVFP4 on sm_120, cuBLASLt 13.4) report flags=0: held to COMPUTE_32F
+        let mxfp8 = GemmForm {
+            dtype: DType::E4m3,
+            elem: ScalarFormat::E4M3,
+            out: DType::Bf16,
+            layout: GemmLayout::Tn,
+            scale_mode: Some(ScaleMode::Vec32Ue8m0),
+        };
+        let nvfp4 = GemmForm {
+            dtype: DType::U8,
+            elem: ScalarFormat::E2M1,
+            out: DType::Bf16,
+            layout: GemmLayout::Tn,
+            scale_mode: Some(ScaleMode::Vec16Ue4m3),
+        };
+        assert!(numerics_problems(0, COMPUTE_32F, &mxfp8).is_empty());
+        assert!(numerics_problems(0, COMPUTE_32F, &nvfp4).is_empty());
+        assert_eq!(numerics_problems(0, 77, &nvfp4), ["it does not accumulate in f32"]);
         // the compute type of the bytes: CUBLAS_COMPUTE_32F as cuBLASLt 12.8.4 and 13.1.0 write it
         let mut bytes = [0u8; 64];
         bytes[52] = 0x44;
