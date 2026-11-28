@@ -1060,6 +1060,17 @@ def resolve_step(
             dims = bind_infos(op.name, op.signature, public)
             check_dim_constraints(dims)
             spec = select_spec(op.name, callee.specs, dims)
+            for p in op.signature.params:
+                if p.kind == "tensor" and p.type is not None and isinstance(p.type.dtype, BlockScaled):
+                    fmt = p.type.dtype
+                    logical = tuple(int(eval_dim(d, dims)) for d in p.type.shape)  # type: ignore[arg-type]
+                    want_scale = fmt.scale_storage_shape(logical)
+                    sname = f"{p.name}__scale"
+                    if infos[sname].shape != want_scale:
+                        raise TilefishPlanError(
+                            f"{where}: parameter '{sname}' of '{op.name}' has scale storage shape {list(want_scale)}, "
+                            f"but the buffer it is bound to has {list(infos[sname].shape)}"
+                        )
             want = tuple(eval_dim(d, dims) for d in op.signature.returns[0].shape)
             if infos["out"].shape != want:
                 raise TilefishPlanError(f"{where}: the result of '{op.name}' has shape {list(want)}, but the buffer it is bound to has {list(infos['out'].shape)}")

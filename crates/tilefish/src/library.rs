@@ -24,6 +24,7 @@ use crate::manifest::{
     ALIGNMENT, Access, DimInfo, MAX_ELEMENTS, Param, ParamKind, Precondition, ShapeDim, by_name, is_arch, is_digest,
     is_ident, is_stem, parse_dims, parse_shape, precondition_of, want_ident, want_int,
 };
+use crate::quant::ScalarFormat;
 use crate::tensor::DType;
 
 /// The `cublasComputeType_t` every entry says (`CUBLAS_COMPUTE_32F`: an f32 accumulator).
@@ -31,6 +32,74 @@ pub(crate) const COMPUTE_TYPE: &str = "CUBLAS_COMPUTE_32F";
 /// The scale type every entry says (`CUDA_R_32F`: `alpha` and `beta` are f32).
 pub(crate) const SCALE_TYPE: &str = "CUDA_R_32F";
 const MAX_WORKSPACE_BYTES: u64 = 1 << 40;
+
+/// Scaling mode of a `cublaslt.scaled_gemm` entry (`cublasLtMatmulMatrixScale_t`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScaleMode {
+    /// Per-tensor `f32` scale factors (`CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F = 0`, FP8 `e4m3`/`e5m2`).
+    Scalar32f,
+    /// Blackwell NVFP4 16-element block scales in `e4m3` with 128x4 layout (`CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 = 1`).
+    Vec16Ue4m3,
+    /// OCP Microscaling MXFP8/MXFP4 32-element block scales in `ue8m0` (`u8`) with 128x4 layout (`CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0 = 2`).
+    Vec32Ue8m0,
+}
+
+impl ScaleMode {
+    /// All supported cuBLASLt scaling modes.
+    pub const ALL: [Self; 3] = [Self::Scalar32f, Self::Vec16Ue4m3, Self::Vec32Ue8m0];
+
+    /// Canonical manifest string name (`"scalar_32f"`, `"vec16_ue4m3"`, `"vec32_ue8m0"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scalar32f => "scalar_32f",
+            Self::Vec16Ue4m3 => "vec16_ue4m3",
+            Self::Vec32Ue8m0 => "vec32_ue8m0",
+        }
+    }
+
+    /// Parse from canonical manifest string name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str() == name)
+    }
+
+    /// Raw `cublasLtMatmulMatrixScale_t` enum value.
+    pub const fn cublaslt_value(self) -> u32 {
+        match self {
+            Self::Scalar32f => 0,
+            Self::Vec16Ue4m3 => 1,
+            Self::Vec32Ue8m0 => 2,
+        }
+    }
+
+    /// Physical buffer [`DType`] of `a__scale` and `b__scale`.
+    pub const fn scale_dtype(self) -> DType {
+        match self {
+            Self::Scalar32f => DType::F32,
+            Self::Vec16Ue4m3 => DType::E4m3,
+            Self::Vec32Ue8m0 => DType::U8,
+        }
+    }
+
+    /// Logical block size along `K` (`None` for per-tensor `Scalar32f`, `Some(16)` for `Vec16Ue4m3`, `Some(32)` for `Vec32Ue8m0`).
+    pub const fn block_size(self) -> Option<u64> {
+        match self {
+            Self::Scalar32f => None,
+            Self::Vec16Ue4m3 => Some(16),
+            Self::Vec32Ue8m0 => Some(32),
+        }
+    }
+
+    /// Exact physical shape of one scale buffer for a matrix with `rows` rows and logical `k` columns.
+    pub fn scale_shape(self, rows: u64, k: u64) -> Vec<u64> {
+        match self.block_size() {
+            None => vec![1],
+            Some(block) => {
+                let k_blocks = k / block;
+                vec![rows.div_ceil(128) * 128, k_blocks.div_ceil(4) * 4]
+            }
+        }
+    }
+}
 
 /// Which routine runs an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +112,9 @@ pub enum LibraryImpl {
     /// `cublaslt.matmul`: the same with a cuBLASLt epilogue ([`LibraryEntry::epilogue`]) on the f32 accumulator, and `c[M, N]` added to it first
     /// when [`LibraryEntry::beta`] is 1, before the one rounding (`docs/en/manifest-schema-3.md`, section 9.5).
     Matmul,
+    /// `cublaslt.scaled_gemm`: FP8 (`e4m3`/`e5m2`), MXFP8 (`e4m3` + `vec32_ue8m0`), MXFP4 (`e2m1` + `vec32_ue8m0`), or NVFP4 (`e2m1` +
+    /// `vec16_ue4m3`) scaled matrix multiplication through cuBLASLt with `a__scale` and `b__scale` pointers.
+    ScaledGemm,
 }
 
 /// What cuBLASLt does to the f32 accumulator of a GEMM before the one rounding to the result's type (`epilogue` of an entry; Python's
@@ -253,20 +325,37 @@ impl GemmLayout {
 /// library is called (the layout).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct GemmForm {
-    /// The type of `a` and `b` (bf16, f16 or f32).
+    /// Logical scalar encoding of `a` and `b` (`BF16`, `F16`, `F32`, `E4M3`, `E5M2`, or `E2M1`).
+    pub elem: ScalarFormat,
+    /// Physical storage buffer dtype of `a` and `b` (`elem.storage_dtype`: `U8` for packed 4-bit `E2M1`).
     pub dtype: DType,
-    /// The type of the result and of a bias (`dtype`, or f32; f32 for f32 operands).
+    /// The type of the result and of a bias (`dtype`, `F32`, or `Bf16`/`F16`/`E4m3` for scaled GEMM).
     pub out: DType,
     pub layout: GemmLayout,
+    /// Scaling mode for `cublaslt.scaled_gemm` (`None` for plain `gemm`/`gemm_bias`/`matmul`).
+    pub scale_mode: Option<ScaleMode>,
 }
 
 impl GemmForm {
     /// tilefish 0.0.5's only GEMM: bf16 in and out, TN.
     #[cfg(test)]
-    pub const DEFAULT: Self = Self { dtype: DType::Bf16, out: DType::Bf16, layout: GemmLayout::Tn };
+    pub const DEFAULT: Self = Self::plain(DType::Bf16, DType::Bf16, GemmLayout::Tn);
+
+    /// Standard unscaled GEMM form (`bf16`, `f16`, or `f32`).
+    pub const fn plain(dtype: DType, out: DType, layout: GemmLayout) -> Self {
+        Self { elem: dtype.format(), dtype, out, layout, scale_mode: None }
+    }
+
+    /// Scaled FP8 / MXFP8 / MXFP4 / NVFP4 GEMM form.
+    pub const fn scaled(elem: ScalarFormat, out: DType, layout: GemmLayout, scale_mode: ScaleMode) -> Self {
+        Self { elem, dtype: elem.storage_dtype, out, layout, scale_mode: Some(scale_mode) }
+    }
 
     /// The types, as a message says them: `"bf16"`, `"f16"`, `"f16 operands and an f32 result"` (Python's `Form.what`).
     pub fn what(&self) -> String {
+        if let Some(mode) = self.scale_mode {
+            return format!("{} ({}) operands and an {} result", self.elem.name, mode.as_str(), self.out.name());
+        }
         if self.out == self.dtype {
             self.dtype.name().to_owned()
         } else {
@@ -301,12 +390,13 @@ pub enum AlgoSource {
 }
 
 impl LibraryImpl {
-    /// The word a manifest uses (`"cublaslt.gemm"`, `"cublaslt.gemm_bias"`, `"cublaslt.matmul"`).
+    /// The word a manifest uses (`"cublaslt.gemm"`, `"cublaslt.gemm_bias"`, `"cublaslt.matmul"`, `"cublaslt.scaled_gemm"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Gemm => "cublaslt.gemm",
             Self::GemmBias => "cublaslt.gemm_bias",
             Self::Matmul => "cublaslt.matmul",
+            Self::ScaledGemm => "cublaslt.scaled_gemm",
         }
     }
 
@@ -393,6 +483,10 @@ pub struct LibraryEntry {
     pub verification: Option<MatmulVerification>,
     /// The canary of a `cublaslt.matmul` (`canary`), which [`crate::Manifest::gemm`] runs before the pin is used; `None` without one.
     pub canary: Option<MatmulCanary>,
+    /// Logical scalar encoding of `a` and `b` (`ScalarFormat::E2M1` for MXFP4/NVFP4; `dtype.format()` for standard dtypes).
+    pub elem_format: ScalarFormat,
+    /// Scaling mode of a `cublaslt.scaled_gemm` entry (`None` for `gemm`, `gemm_bias`, and `matmul`).
+    pub scale_mode: Option<ScaleMode>,
 }
 
 impl LibraryEntry {
@@ -436,7 +530,10 @@ impl LibraryEntry {
     }
 
     pub(crate) fn form(&self) -> GemmForm {
-        GemmForm { dtype: self.dtype, out: self.out_dtype, layout: self.layout }
+        match self.scale_mode {
+            Some(mode) => GemmForm::scaled(self.elem_format, self.out_dtype, self.layout, mode),
+            None => GemmForm::plain(self.dtype, self.out_dtype, self.layout),
+        }
     }
 }
 
@@ -493,6 +590,9 @@ pub(crate) struct RawLibrary {
     verification: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     canary: Option<Value>,
+    // required on `cublaslt.scaled_gemm`, refused on the other impls
+    #[serde(default, deserialize_with = "present")]
+    scale_mode: Option<Value>,
 }
 
 /// The fields every `cublaslt.gemm` and `cublaslt.gemm_bias` entry has (Python's `ENTRY_KEYS`), in its order.
@@ -526,6 +626,8 @@ const ENTRY_KEYS: [&str; 26] = [
 ];
 /// The fields of a `cublaslt.matmul` entry besides those of [`ENTRY_KEYS`] (Python's `MATMUL_ENTRY_KEYS`).
 const MATMUL_KEYS: [&str; 3] = ["beta", "contract", "verification"];
+/// The extra required field of a `cublaslt.scaled_gemm` entry.
+const SCALED_GEMM_KEYS: [&str; 1] = ["scale_mode"];
 /// The optional fields of a `gemm` or `gemm_bias` entry (Python's `OPTIONAL_ENTRY_FIELDS` and `OPTIONAL_COUNT_FIELDS`).
 const OPTIONAL_KEYS: [&str; 6] = [
     "heuristic",
@@ -535,6 +637,8 @@ const OPTIONAL_KEYS: [&str; 6] = [
     "allow_f32_reduction",
     "sm_count_target",
 ];
+/// The optional fields of a `cublaslt.scaled_gemm` entry.
+const SCALED_GEMM_OPTIONAL_KEYS: [&str; 3] = ["heuristic", "algo_source", "sm_count_target"];
 /// The optional fields of a `cublaslt.matmul` entry (Python's `MATMUL_OPTIONAL_FIELDS`): not `algo_source` (it imports no algorithm), and a canary.
 const MATMUL_OPTIONAL_KEYS: [&str; 6] =
     ["heuristic", "allow_bf16_reduction", "allow_f16_reduction", "allow_f32_reduction", "sm_count_target", "canary"];
@@ -628,15 +732,17 @@ impl LibraryEntry {
             "cublaslt.gemm" => LibraryImpl::Gemm,
             "cublaslt.gemm_bias" => LibraryImpl::GemmBias,
             "cublaslt.matmul" => LibraryImpl::Matmul,
+            "cublaslt.scaled_gemm" => LibraryImpl::ScaledGemm,
             other => {
                 return Err(format!(
-                    "impl must be one of [\"cublaslt.gemm\", \"cublaslt.gemm_bias\", \"cublaslt.matmul\"], got {other:?}"
+                    "impl must be one of [\"cublaslt.gemm\", \"cublaslt.gemm_bias\", \"cublaslt.matmul\", \"cublaslt.scaled_gemm\"], got {other:?}"
                 ));
             }
         };
         let matmul = implementation == LibraryImpl::Matmul;
-        fields_of(&raw, matmul)?;
-        // the epilogue: the impl's for gemm and gemm_bias, any of the four for a cublaslt.matmul, with its beta, contract, verification and canary
+        let scaled = implementation == LibraryImpl::ScaledGemm;
+        fields_of(&raw, implementation)?;
+        // the epilogue: the impl's for gemm, gemm_bias and scaled_gemm; any of the four for a cublaslt.matmul
         let (epilogue, beta, contract, verification, canary) = if matmul {
             matmul_fields(&raw)?
         } else {
@@ -650,6 +756,19 @@ impl LibraryEntry {
                 ));
             }
             (want, 0, None, None, None)
+        };
+        let scale_mode = if scaled {
+            let raw_mode = raw.scale_mode.as_ref().expect("checked by fields_of");
+            match raw_mode.as_str().and_then(ScaleMode::from_name) {
+                Some(m) => Some(m),
+                None => {
+                    return Err(format!(
+                        "scale_mode must be one of [\"scalar_32f\", \"vec16_ue4m3\", \"vec32_ue8m0\"], got {raw_mode}"
+                    ));
+                }
+            }
+        } else {
+            None
         };
         let bias = epilogue.has_bias();
         let with_c = beta == 1;
@@ -673,45 +792,99 @@ impl LibraryEntry {
                 ));
             }
         };
+        if let Some(mode) = scale_mode
+            && let Some(block) = mode.block_size()
+        {
+            if layout != GemmLayout::Tn {
+                return Err(format!(
+                    "block-scaled cublaslt.scaled_gemm ({}) requires TN layout, got {}",
+                    mode.as_str(),
+                    layout.as_str()
+                ));
+            }
+            if !k.is_multiple_of(block) {
+                return Err(format!(
+                    "block-scaled cublaslt.scaled_gemm ({}) requires k ({k}) divisible by {block}",
+                    mode.as_str()
+                ));
+            }
+        }
         if ld != [layout.lda(n, k), layout.ldb(m, k), n, n] {
             return Err(layout.leading_dimensions_rule());
         }
         if raw.compute_type != COMPUTE_TYPE || raw.scale_type != SCALE_TYPE {
             return Err(format!("compute_type and scale_type must be {COMPUTE_TYPE:?} and {SCALE_TYPE:?}"));
         }
-        // a and b of one type, bf16, f16 or f32; the result (and a bias) of theirs or f32; anything else is held to the default form in the message.
-        // A cublaslt.matmul: bf16 or f16, and the result, a bias and c of their type.
-        let named = |key: &str| raw.dtypes.get(key).and_then(Value::as_str).and_then(DType::from_name);
-        let (dtype, out_dtype) = match (named("a"), named("out")) {
-            (Some(a @ (DType::Bf16 | DType::F16)), Some(out)) if matmul && out == a => (a, out),
-            (Some(a @ (DType::Bf16 | DType::F16 | DType::F32)), Some(out))
-                if !matmul && (out == a || out == DType::F32) =>
-            {
-                (a, out)
-            }
-            _ => (DType::Bf16, DType::Bf16),
-        };
-        let mut want_dtypes = Map::new();
-        for (name, dt) in [("a", dtype), ("b", dtype)]
-            .into_iter()
-            .chain(bias.then_some(("bias", out_dtype)))
-            .chain(with_c.then_some(("c", out_dtype)))
-            .chain([("out", out_dtype)])
-        {
-            want_dtypes.insert(name.to_owned(), Value::String(dt.name().to_owned()));
-        }
-        if raw.dtypes != want_dtypes {
-            let why = if matmul {
-                "a and b are both bf16 or both f16, the result, a bias and c are of their type"
-            } else {
-                "a and b are both bf16, both f16 or both f32, the result is of their type or f32, a bias of the result's type"
+        let (elem_format, dtype, out_dtype) = if let Some(mode) = scale_mode {
+            let a_fmt = raw.dtypes.get("a").and_then(Value::as_str).and_then(ScalarFormat::from_name);
+            let out_dt = raw.dtypes.get("out").and_then(Value::as_str).and_then(DType::from_name);
+            let valid_elem = |fmt: ScalarFormat| match mode {
+                ScaleMode::Scalar32f => fmt == ScalarFormat::E4M3 || fmt == ScalarFormat::E5M2,
+                ScaleMode::Vec16Ue4m3 => fmt == ScalarFormat::E2M1,
+                ScaleMode::Vec32Ue8m0 => {
+                    fmt == ScalarFormat::E4M3 || fmt == ScalarFormat::E5M2 || fmt == ScalarFormat::E2M1
+                }
             };
-            return Err(format!(
-                "dtypes must be {}, got {} ({why})",
-                Value::Object(want_dtypes),
-                Value::Object(raw.dtypes)
-            ));
-        }
+            let valid_out = |dt: DType| matches!(dt, DType::Bf16 | DType::F16 | DType::F32 | DType::E4m3);
+            let (ef, od) = match (a_fmt, out_dt) {
+                (Some(ef), Some(od)) if valid_elem(ef) && valid_out(od) => (ef, od),
+                _ => {
+                    let default_ef =
+                        if mode == ScaleMode::Vec16Ue4m3 { ScalarFormat::E2M1 } else { ScalarFormat::E4M3 };
+                    (default_ef, DType::Bf16)
+                }
+            };
+            let mut want_dtypes = Map::new();
+            want_dtypes.insert("a".to_owned(), Value::String(ef.name.to_owned()));
+            want_dtypes.insert("a__scale".to_owned(), Value::String(mode.scale_dtype().name().to_owned()));
+            want_dtypes.insert("b".to_owned(), Value::String(ef.name.to_owned()));
+            want_dtypes.insert("b__scale".to_owned(), Value::String(mode.scale_dtype().name().to_owned()));
+            want_dtypes.insert("out".to_owned(), Value::String(od.name().to_owned()));
+            if raw.dtypes != want_dtypes {
+                return Err(format!(
+                    "dtypes must be {}, got {} (cublaslt.scaled_gemm with scale_mode={})",
+                    Value::Object(want_dtypes),
+                    Value::Object(raw.dtypes),
+                    mode.as_str()
+                ));
+            }
+            (ef, ef.storage_dtype, od)
+        } else {
+            // a and b of one type, bf16, f16 or f32; the result (and a bias) of theirs or f32; anything else is held to the default form in the message.
+            // A cublaslt.matmul: bf16 or f16, and the result, a bias and c of their type.
+            let named = |key: &str| raw.dtypes.get(key).and_then(Value::as_str).and_then(DType::from_name);
+            let (dtype, out_dtype) = match (named("a"), named("out")) {
+                (Some(a @ (DType::Bf16 | DType::F16)), Some(out)) if matmul && out == a => (a, out),
+                (Some(a @ (DType::Bf16 | DType::F16 | DType::F32)), Some(out))
+                    if !matmul && (out == a || out == DType::F32) =>
+                {
+                    (a, out)
+                }
+                _ => (DType::Bf16, DType::Bf16),
+            };
+            let mut want_dtypes = Map::new();
+            for (name, dt) in [("a", dtype), ("b", dtype)]
+                .into_iter()
+                .chain(bias.then_some(("bias", out_dtype)))
+                .chain(with_c.then_some(("c", out_dtype)))
+                .chain([("out", out_dtype)])
+            {
+                want_dtypes.insert(name.to_owned(), Value::String(dt.name().to_owned()));
+            }
+            if raw.dtypes != want_dtypes {
+                let why = if matmul {
+                    "a and b are both bf16 or both f16, the result, a bias and c are of their type"
+                } else {
+                    "a and b are both bf16, both f16 or both f32, the result is of their type or f32, a bias of the result's type"
+                };
+                return Err(format!(
+                    "dtypes must be {}, got {} ({why})",
+                    Value::Object(want_dtypes),
+                    Value::Object(raw.dtypes)
+                ));
+            }
+            (dtype.format(), dtype, out_dtype)
+        };
         let workspace_bytes = match raw.workspace_bytes.as_u64() {
             Some(w) if (1..=MAX_WORKSPACE_BYTES).contains(&w) => w,
             _ => return Err(format!("workspace_bytes must be an int from 1 to 2**40, got {}", raw.workspace_bytes)),
@@ -785,23 +958,43 @@ impl LibraryEntry {
             stem.push_str(&format!(".{name}{v}"));
             buckets.push((name.clone(), v));
         }
-        // the operands: a [M, K] (TN, NN) or [K, M] (TT, NT), b [N, K] (TN, TT) or [K, N] (NN, NT), [bias [N]], [c [M, N]], out [M, N], in this
-        // order, each of its type in dtypes
-        let expected: Vec<(Vec<u64>, DType)> =
+        // the operands: for scaled_gemm -> a, a__scale, b, b__scale, out; else -> a, b, [bias], [c], out
+        let expected: Vec<(Vec<u64>, DType)> = if let Some(mode) = scale_mode {
+            let epb = elem_format.elems_per_byte() as u64;
+            let mut a_sh = layout.a_shape(m, k).to_vec();
+            let mut b_sh = layout.b_shape(n, k).to_vec();
+            if epb > 1 {
+                *a_sh.last_mut().unwrap() /= epb;
+                *b_sh.last_mut().unwrap() /= epb;
+            }
+            let s_dt = mode.scale_dtype();
+            vec![
+                (a_sh, dtype),
+                (mode.scale_shape(m, k), s_dt),
+                (b_sh, dtype),
+                (mode.scale_shape(n, k), s_dt),
+                (vec![m, n], out_dtype),
+            ]
+        } else {
             [(layout.a_shape(m, k).to_vec(), dtype), (layout.b_shape(n, k).to_vec(), dtype)]
                 .into_iter()
                 .chain(bias.then(|| (vec![n], out_dtype)))
                 .chain(with_c.then(|| (vec![m, n], out_dtype)))
                 .chain([(vec![m, n], out_dtype)])
-                .collect();
+                .collect()
+        };
         let params_raw = &raw.abi.params;
         if params_raw.len() != expected.len() {
-            let names: Vec<&str> = ["a", "b"]
-                .into_iter()
-                .chain(bias.then_some("bias"))
-                .chain(with_c.then_some("c"))
-                .chain(["out"])
-                .collect();
+            let names: Vec<&str> = if scale_mode.is_some() {
+                vec!["a", "a__scale", "b", "b__scale", "out"]
+            } else {
+                ["a", "b"]
+                    .into_iter()
+                    .chain(bias.then_some("bias"))
+                    .chain(with_c.then_some("c"))
+                    .chain(["out"])
+                    .collect()
+            };
             return Err(format!(
                 "abi.params must list {} pointers ({} in this order)",
                 expected.len(),
@@ -942,34 +1135,57 @@ impl LibraryEntry {
             contract,
             verification,
             canary,
+            elem_format,
+            scale_mode,
         })
     }
 }
 
-/// Hold an entry to the field list of its impl (Python's `ENTRY_KEYS` and `OPTIONAL_ENTRY_FIELDS` for `gemm` and `gemm_bias`, `MATMUL_ENTRY_KEYS` and
-/// `MATMUL_OPTIONAL_FIELDS` for `cublaslt.matmul`), in the words of Python's refusal: serde has refused a missing field of [`ENTRY_KEYS`] and any field
-/// of no list, and this refuses the fields of a `cublaslt.matmul` on the others, theirs missing on it, and `algo_source` on it.
-fn fields_of(raw: &RawLibrary, matmul: bool) -> std::result::Result<(), String> {
+/// Hold an entry to the field list of its impl.
+fn fields_of(raw: &RawLibrary, implementation: LibraryImpl) -> std::result::Result<(), String> {
     let matmul_only = [
         ("beta", &raw.beta),
         ("contract", &raw.contract),
         ("verification", &raw.verification),
         ("canary", &raw.canary),
     ];
-    let (missing, unknown): (Vec<&str>, Vec<&str>) = if matmul {
-        let missing = matmul_only[..3].iter().filter(|(_, v)| v.is_none()).map(|(k, _)| *k).collect();
-        let unknown = raw.algo_source.is_some().then_some("algo_source").into_iter().collect();
-        (missing, unknown)
-    } else {
-        (Vec::new(), matmul_only.iter().filter(|(_, v)| v.is_some()).map(|(k, _)| *k).collect())
+    let reduction_only = [
+        ("allow_bf16_reduction", &raw.allow_bf16_reduction),
+        ("allow_f16_reduction", &raw.allow_f16_reduction),
+        ("allow_f32_reduction", &raw.allow_f32_reduction),
+    ];
+    let (missing, unknown): (Vec<&str>, Vec<&str>) = match implementation {
+        LibraryImpl::Matmul => {
+            let missing = matmul_only[..3].iter().filter(|(_, v)| v.is_none()).map(|(k, _)| *k).collect();
+            let mut unknown: Vec<&str> = raw.algo_source.is_some().then_some("algo_source").into_iter().collect();
+            if raw.scale_mode.is_some() {
+                unknown.push("scale_mode");
+            }
+            (missing, unknown)
+        }
+        LibraryImpl::ScaledGemm => {
+            let missing = raw.scale_mode.is_none().then_some("scale_mode").into_iter().collect();
+            let unknown =
+                matmul_only.iter().chain(&reduction_only).filter(|(_, v)| v.is_some()).map(|(k, _)| *k).collect();
+            (missing, unknown)
+        }
+        LibraryImpl::Gemm | LibraryImpl::GemmBias => {
+            let mut unknown: Vec<&str> = matmul_only.iter().filter(|(_, v)| v.is_some()).map(|(k, _)| *k).collect();
+            if raw.scale_mode.is_some() {
+                unknown.push("scale_mode");
+            }
+            (Vec::new(), unknown)
+        }
     };
     if missing.is_empty() && unknown.is_empty() {
         return Ok(());
     }
-    let (keys, optional): (Vec<&str>, &[&str]) = if matmul {
-        (ENTRY_KEYS.iter().chain(&MATMUL_KEYS).copied().collect(), &MATMUL_OPTIONAL_KEYS)
-    } else {
-        (ENTRY_KEYS.to_vec(), &OPTIONAL_KEYS)
+    let (keys, optional): (Vec<&str>, &[&str]) = match implementation {
+        LibraryImpl::Matmul => (ENTRY_KEYS.iter().chain(&MATMUL_KEYS).copied().collect(), &MATMUL_OPTIONAL_KEYS),
+        LibraryImpl::ScaledGemm => {
+            (ENTRY_KEYS.iter().chain(&SCALED_GEMM_KEYS).copied().collect(), &SCALED_GEMM_OPTIONAL_KEYS)
+        }
+        LibraryImpl::Gemm | LibraryImpl::GemmBias => (ENTRY_KEYS.to_vec(), &OPTIONAL_KEYS),
     };
     let mut why = format!("must have exactly the fields {keys:?} and may have {optional:?}");
     if !missing.is_empty() {

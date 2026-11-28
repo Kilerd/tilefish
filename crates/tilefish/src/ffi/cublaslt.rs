@@ -17,19 +17,49 @@ use cudarc::cublaslt::sys;
 use cudarc::driver::CudaContext;
 
 use crate::error::{Error, Result};
+#[cfg(feature = "cuda-12040")]
+use crate::library::ScaleMode;
 use crate::library::{GemmEpilogue, GemmForm};
+use crate::quant::ScalarFormat;
 use crate::tensor::DType;
 
 const COMPUTE_32F: sys::cublasComputeType_t = sys::cublasComputeType_t::CUBLAS_COMPUTE_32F;
 const R_32F: sys::cudaDataType = sys::cudaDataType::CUDA_R_32F;
 
-/// The `cudaDataType_t` of a type a GEMM has (bf16, f16 and f32 operands, and an f32 result); the reader of an entry has refused every other.
+/// The `cudaDataType_t` of a physical output/bias buffer type (`bf16`, `f16`, `f32`, `e4m3`, `e5m2`).
 fn data_type(dtype: DType) -> sys::cudaDataType {
     match dtype {
         DType::F16 => sys::cudaDataType::CUDA_R_16F,
         DType::F32 => sys::cudaDataType::CUDA_R_32F,
+        DType::E4m3 => sys::cudaDataType::CUDA_R_8F_E4M3,
+        DType::E5m2 => sys::cudaDataType::CUDA_R_8F_E5M2,
         _ => sys::cudaDataType::CUDA_R_16BF,
     }
+}
+
+/// The `cudaDataType_t` of a logical operand [`ScalarFormat`] (including FP8 `e4m3`/`e5m2` and CUDA 12.8+ FP4 `e2m1`).
+fn format_data_type(fmt: ScalarFormat) -> Result<sys::cudaDataType> {
+    if fmt == ScalarFormat::E2M1 {
+        #[cfg(not(feature = "cuda-12040"))]
+        {
+            return Ok(sys::cudaDataType::CUDA_R_4F_E2M1);
+        }
+        #[cfg(feature = "cuda-12040")]
+        {
+            return Err(Error::Launch(
+                "FP4 (e2m1) cuBLASLt GEMM requires CUDA >= 12.8 (enable feature `cuda-12080` or newer)".to_owned(),
+            ));
+        }
+    }
+    Ok(data_type(fmt.storage_dtype))
+}
+
+/// Device scale factor addresses for a `cublaslt.scaled_gemm` call (in tilefish operand naming: `a_scale` is tilefish's `a`,
+/// `b_scale` is tilefish's `b`; cuBLASLt swaps A/B internally).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScalePointers {
+    pub a_scale: u64,
+    pub b_scale: u64,
 }
 /// `cublasOperation_t`: `CUBLAS_OP_N` and `CUBLAS_OP_T`.
 const OP_N: i32 = 0;
@@ -67,6 +97,7 @@ unsafe impl Sync for Handle {}
 
 impl Handle {
     /// A handle for the device of `ctx`, made with that context current on this thread.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(ctx: &CudaContext) -> Result<Self> {
         ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
         let raw = result::create_handle().map_err(Error::cublas("cublasLtCreate"))?;
@@ -113,7 +144,7 @@ impl Algo {
     #[allow(unsafe_code)]
     pub(crate) fn init(handle: &Handle, id: i32, form: &GemmForm) -> Result<Self> {
         let mut algo = sys::cublasLtMatmulAlgo_t { data: [0; 8] };
-        let (ab, cd) = (data_type(form.dtype), data_type(form.out));
+        let (ab, cd) = (format_data_type(form.elem)?, data_type(form.out));
         // SAFETY: `handle` is live; `algo` is a live local struct the library fills.
         let status =
             unsafe { sys::cublasLtMatmulAlgoInit(handle.raw, COMPUTE_32F, R_32F, ab, ab, cd, cd, id, &mut algo) };
@@ -289,6 +320,14 @@ impl Layout {
                 .map_err(Error::cublas("cublasLtMatrixLayoutCreate"))?,
         ))
     }
+
+    /// A column-major matrix of logical [`ScalarFormat`] (including FP8 and 4-bit FP4 `E2M1`), `rows` x `cols` in logical elements.
+    fn new_format(fmt: ScalarFormat, rows: u64, cols: u64, ld: i64) -> Result<Self> {
+        Ok(Self(
+            result::create_matrix_layout(format_data_type(fmt)?, rows, cols, ld)
+                .map_err(Error::cublas("cublasLtMatrixLayoutCreate"))?,
+        ))
+    }
 }
 
 impl Drop for Layout {
@@ -339,6 +378,7 @@ fn desc_set<T: Copy>(
 impl Problem {
     /// The problem of sizes `m`, `n`, `k` (tilefish's) of `form` with `epilogue`, `bias` the address of the bias vector of an epilogue that has
     /// one (and only of one), for `sm_count_target` SMs (`CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET`; `None`: unset, the device's count).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         m: u64,
         n: u64,
@@ -347,6 +387,7 @@ impl Problem {
         bias: Option<u64>,
         form: &GemmForm,
         sm_count_target: Option<u64>,
+        scales: Option<ScalePointers>,
     ) -> Result<Self> {
         use sys::cublasLtMatmulDescAttributes_t as D;
         let ld = |v: u64| {
@@ -380,6 +421,36 @@ impl Problem {
                 return Err(Error::Launch(format!("the {epilogue} epilogue has no bias, and one is given")));
             }
         }
+        match (form.scale_mode, scales) {
+            (Some(mode), Some(s)) => {
+                // cuBLAS A operand = tilefish b; cuBLAS B operand = tilefish a.
+                desc_set(desc, D::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, s.b_scale as *const c_void)?;
+                desc_set(desc, D::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, s.a_scale as *const c_void)?;
+                #[cfg(not(feature = "cuda-12040"))]
+                {
+                    let raw_mode = mode.cublaslt_value();
+                    desc_set(desc, D::CUBLASLT_MATMUL_DESC_A_SCALE_MODE, raw_mode)?;
+                    desc_set(desc, D::CUBLASLT_MATMUL_DESC_B_SCALE_MODE, raw_mode)?;
+                }
+                #[cfg(feature = "cuda-12040")]
+                if mode != ScaleMode::Scalar32f {
+                    return Err(Error::Launch(format!(
+                        "block-scaled cuBLASLt GEMM ({}) requires CUDA >= 12.8 (enable feature `cuda-12080` or newer)",
+                        mode.as_str()
+                    )));
+                }
+            }
+            (None, None) => {}
+            (Some(mode), None) => {
+                return Err(Error::Launch(format!(
+                    "scaled GEMM ({}) requires a__scale and b__scale pointers",
+                    mode.as_str()
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(Error::Launch("unscaled GEMM cannot be given scale pointers".to_owned()));
+            }
+        }
         if let Some(target) = sm_count_target {
             let target = i32::try_from(target)
                 .map_err(|_| Error::Launch("the SM count target does not fit an int32".to_owned()))?;
@@ -387,17 +458,17 @@ impl Problem {
         }
         problem.a = if form.layout.b_transposed() {
             // TN, TT: the "A operand" is tilefish's b[n, k]: stored k x n column-major, lda = k, used transposed (n x k)
-            Layout::new(form.dtype, k, n, ld(k)?)?
+            Layout::new_format(form.elem, k, n, ld(k)?)?
         } else {
             // NN, NT: the "A operand" is tilefish's b[k, n]: stored n x k column-major, lda = n, used as it is
-            Layout::new(form.dtype, n, k, ld(n)?)?
+            Layout::new_format(form.elem, n, k, ld(n)?)?
         };
         problem.b = if form.layout.a_transposed() {
             // TT, NT: the "B operand" is tilefish's a[k, m]: stored m x k column-major, ldb = m, used transposed (k x m)
-            Layout::new(form.dtype, m, k, ld(m)?)?
+            Layout::new_format(form.elem, m, k, ld(m)?)?
         } else {
             // TN, NN: the "B operand" is tilefish's a[m, k]: stored k x m column-major, ldb = k, used as it is
-            Layout::new(form.dtype, k, m, ld(k)?)?
+            Layout::new_format(form.elem, k, m, ld(k)?)?
         };
         // out[m, n] row-major is n x m column-major, ldd = n; C has the layout (and the type) of D
         problem.d = Layout::new(form.out, n, m, ld(n)?)?;
