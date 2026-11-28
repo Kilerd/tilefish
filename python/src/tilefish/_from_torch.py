@@ -808,7 +808,12 @@ def main(argv: "Sequence[str] | None" = None) -> int:
             if not args.shape:
                 raise TilefishImportTorchError("--load requires at least one --shape (e.g. --shape 64x256:bf16)")
             dtype_lookup = {"f16": torch.float16, "bf16": torch.bfloat16, "f32": torch.float32, "i32": torch.int32, "i64": torch.int64}
-            ex = [torch.zeros(shape, dtype=dtype_lookup[dt]) for shape, dt in (_parse_shape_spec(s) for s in args.shape)]
+            device = None
+            if hasattr(obj, "parameters"):
+                first_param = next(obj.parameters(), None)
+                if first_param is not None:
+                    device = first_param.device
+            ex = [torch.zeros(shape, dtype=dtype_lookup[dt], device=device) for shape, dt in (_parse_shape_spec(s) for s in args.shape)]
             res = from_torch(obj, ex, name=args.name, dynamic_dim=args.dynamic_dim, buckets=buckets)
 
         if args.out:

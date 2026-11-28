@@ -351,7 +351,8 @@ def _run_frontend(jit: Any, inputs: "AstSourceInputs", *, arch: int, options: "M
                     release_module(module)
                     del module
             finally:
-                context.disable_multithreading()
+                if hasattr(context, "disable_multithreading"):
+                    context.disable_multithreading()
     except TilefishBuildError:
         raise
     except Exception as e:  # noqa: BLE001 - whatever the frontend raises for a kernel it cannot build: a build error, with its message
@@ -373,15 +374,33 @@ def _naming_hook(original: Any) -> Any:
     return get_jit_fn_file_line
 
 
+def _codegen_init_hook(original: Any) -> Any:
+    """``CodeGenerator.__init__`` of Triton 3.9+, wrapped: in a thread inside :func:`host_independent_paths` the ``file_name`` argument
+    is rewritten by :func:`tilefish._source.source_name`; anywhere else it is passed unchanged."""
+
+    def __init__(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(_naming, "depth", 0) > 0:
+            file_name = kwargs.get("file_name")
+            jit_fn = kwargs.get("jit_fn")
+            if isinstance(file_name, str) and jit_fn is not None:
+                kwargs["file_name"] = _source.source_name(file_name, _source.module_of(jit_fn))
+        return original(self, *args, **kwargs)
+
+    __init__.__wrapped__ = original  # type: ignore[attr-defined]
+    __init__._tilefish_source_names = True  # type: ignore[attr-defined]
+    return __init__
+
+
 @contextlib.contextmanager
 def host_independent_paths() -> "Iterator[None]":
     """Within the block, the frontend run by this thread names every source file by a path that does not depend on the host.
 
     Triton's code generator takes the file of a jit function (the kernel, and each jit function it calls) from
-    ``triton.compiler.code_generator.get_jit_fn_file_line``, which returns ``fn.__code__.co_filename``, and builds every location of the IR from
-    it; nothing else of the IR comes from the path. That function is wrapped once per process, under :data:`LOCK`, and the wrapper changes the
-    name only in a thread inside this block (another thread's frontend, a Triton JIT launch of the program's own, gets Triton's name). Line and
-    column numbers are kept. Raises :class:`~tilefish.errors.TilefishBuildError` when this Triton has no such function (it is in 3.5.1).
+    ``triton.compiler.code_generator.get_jit_fn_file_line`` (Triton 3.5–3.8) or ``CodeGenerator(..., jit_fn=fn, file_name=fn.file_name)``
+    (Triton 3.9+), and builds every location of the IR from it; nothing else of the IR comes from the path. That entry point is wrapped once
+    per process, under :data:`LOCK`, and the wrapper changes the name only in a thread inside this block (another thread's frontend, a Triton
+    JIT launch of the program's own, gets Triton's name). Line and column numbers are kept. Raises :class:`~tilefish.errors.TilefishBuildError`
+    when this Triton has neither hook.
     """
     try:
         from triton.compiler import code_generator
@@ -389,13 +408,18 @@ def host_independent_paths() -> "Iterator[None]":
         raise TilefishBuildError(f"the frontend of a compile is Triton's code generator, which this Triton does not have ({e})") from e
     with LOCK:
         current = getattr(code_generator, "get_jit_fn_file_line", None)
-        if current is None:
-            raise TilefishBuildError(
-                "this Triton's code generator has no get_jit_fn_file_line, through which a build names the source files in a binary's debug "
-                "information by paths that do not depend on the host (Triton 3.5.1 has it)"
-            )
-        if not getattr(current, "_tilefish_source_names", False):
-            code_generator.get_jit_fn_file_line = _naming_hook(current)
+        if current is not None:
+            if not getattr(current, "_tilefish_source_names", False):
+                code_generator.get_jit_fn_file_line = _naming_hook(current)
+        else:
+            codegen_cls = getattr(code_generator, "CodeGenerator", None)
+            if codegen_cls is None:
+                raise TilefishBuildError(
+                    "this Triton's code generator has neither get_jit_fn_file_line nor CodeGenerator, through which a build names the source "
+                    "files in a binary's debug information by paths that do not depend on the host"
+                )
+            if not getattr(codegen_cls.__init__, "_tilefish_source_names", False):
+                codegen_cls.__init__ = _codegen_init_hook(codegen_cls.__init__)
         _naming.depth = getattr(_naming, "depth", 0) + 1
         try:
             yield

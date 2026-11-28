@@ -118,12 +118,13 @@ impl WeightArenaBuilder {
         self.push(name, dtype, shape, data)
     }
 
-    /// Append one block-scaled quantized weight (`MXFP8`, `MXFP4`, `NVFP4`, etc.) as paired 256-byte aligned entries:
+    /// Append one block-scaled quantized weight (`MXFP8`, `MXFP4`, `NVFP4`, etc.) from logical row-major scales as paired 256-byte aligned entries:
     ///
     /// * `name`: packed element buffer (`e4m3` / `e5m2` / packed `u8` for `e2m1`) with physical shape `format.data_storage_shape(logical_shape)`;
-    /// * `"{name}__scale"`: block scale tensor (`u8` for `ue8m0`, `e4m3` for `NVFP4`). When `format.scale_layout` is
-    ///   [`ScaleLayout::CublasLt128x4`], `scales` may be passed either in unpadded row-major `[rows, k_blocks]` form (automatically swizzled
-    ///   & padded via [`swizzle_scales_128x4`]) or already pre-swizzled to `format.scale_storage_shape(logical_shape)`;
+    /// * `"{name}__scale"`: block scale tensor (`u8` for `ue8m0`, `e4m3` for `NVFP4`). `scales` must always be in logical row-major
+    ///   `[rows, k_blocks]` order; when `format.scale_layout` is [`ScaleLayout::CublasLt128x4`], this method always swizzles & pads them via
+    ///   [`swizzle_scales_128x4`] (even when `rows % 128 == 0 && k_blocks % 4 == 0`, where raw and swizzled byte lengths coincide). Use
+    ///   [`WeightArenaBuilder::push_block_scaled_preswizzled`] if your scales are already in `cublaslt_128x4` layout;
     /// * `"{name}__global_scale"`: scalar `f32` tensor (`shape = [1]`) when `format.global_scale` is `Some` (e.g. `NVFP4`).
     pub fn push_block_scaled(
         &mut self,
@@ -135,29 +136,53 @@ impl WeightArenaBuilder {
         global_scale: Option<f32>,
     ) -> Result<&mut Self> {
         let name = name.into();
+        let (rows, k_blocks) = format.logical_scale_dims(logical_shape)?;
+        let logical_bytes = rows.checked_mul(k_blocks).ok_or_else(|| Error::Launch("scale length overflow".to_owned()))?;
+        if scales.len() != logical_bytes {
+            return Err(Error::Launch(format!(
+                "block-scaled weight '{name}' logical row-major scales expected {logical_bytes} bytes ({rows}x{k_blocks}), got {}",
+                scales.len()
+            )));
+        }
+        let scale_bytes: std::borrow::Cow<'_, [u8]> = match format.scale_layout {
+            ScaleLayout::RowMajor => std::borrow::Cow::Borrowed(scales),
+            ScaleLayout::CublasLt128x4 => std::borrow::Cow::Owned(swizzle_scales_128x4(scales, rows, k_blocks)?),
+        };
+        self.push_block_scaled_inner(name, format, logical_shape, data, &scale_bytes, global_scale)
+    }
+
+    /// Like [`WeightArenaBuilder::push_block_scaled`], except `scales` are already stored in `format`'s physical storage layout
+    /// (for example, pre-swizzled `cublaslt_128x4` tiles loaded from disk) and are copied verbatim without re-swizzling.
+    pub fn push_block_scaled_preswizzled(
+        &mut self,
+        name: impl Into<String>,
+        format: BlockScaledFormat,
+        logical_shape: &[usize],
+        data: &[u8],
+        scales: &[u8],
+        global_scale: Option<f32>,
+    ) -> Result<&mut Self> {
+        self.push_block_scaled_inner(name.into(), format, logical_shape, data, scales, global_scale)
+    }
+
+    fn push_block_scaled_inner(
+        &mut self,
+        name: String,
+        format: BlockScaledFormat,
+        logical_shape: &[usize],
+        data: &[u8],
+        scale_bytes: &[u8],
+        global_scale: Option<f32>,
+    ) -> Result<&mut Self> {
         let data_shape = format.data_storage_shape(logical_shape)?;
         let scale_shape = format.scale_storage_shape(logical_shape)?;
         let scale_expected = expected_bytes(&scale_buffer_name(&name), format.scale_storage_dtype(), &scale_shape)?;
-
-        let scale_bytes: std::borrow::Cow<'_, [u8]> = if scales.len() as u64 == scale_expected {
-            std::borrow::Cow::Borrowed(scales)
-        } else if format.scale_layout == ScaleLayout::CublasLt128x4 {
-            let (rows, k_blocks) = format.logical_scale_dims(logical_shape)?;
-            if scales.len() == rows * k_blocks {
-                std::borrow::Cow::Owned(swizzle_scales_128x4(scales, rows, k_blocks)?)
-            } else {
-                return Err(Error::Launch(format!(
-                    "block-scaled weight '{name}' scales length {} matches neither row-major ({}) nor swizzled cublaslt_128x4 ({scale_expected})",
-                    scales.len(),
-                    rows * k_blocks
-                )));
-            }
-        } else {
+        if scale_bytes.len() as u64 != scale_expected {
             return Err(Error::Launch(format!(
                 "block-scaled weight '{name}' scales expected {scale_expected} bytes for shape {scale_shape:?}, got {}",
-                scales.len()
+                scale_bytes.len()
             )));
-        };
+        }
 
         match (format.global_scale, global_scale) {
             (Some(gs_fmt), Some(gs)) => {
@@ -169,7 +194,7 @@ impl WeightArenaBuilder {
                     )));
                 }
                 self.push(name.clone(), format.data_storage_dtype(), data_shape, data)?;
-                self.push(scale_buffer_name(&name), format.scale_storage_dtype(), scale_shape, &scale_bytes)?;
+                self.push(scale_buffer_name(&name), format.scale_storage_dtype(), scale_shape, scale_bytes)?;
                 self.push(global_scale_buffer_name(&name), gs_fmt.storage_dtype, vec![1], &gs.to_le_bytes())?;
             }
             (Some(_), None) => {
@@ -184,7 +209,7 @@ impl WeightArenaBuilder {
             }
             (None, None) => {
                 self.push(name.clone(), format.data_storage_dtype(), data_shape, data)?;
-                self.push(scale_buffer_name(&name), format.scale_storage_dtype(), scale_shape, &scale_bytes)?;
+                self.push(scale_buffer_name(&name), format.scale_storage_dtype(), scale_shape, scale_bytes)?;
             }
         }
         Ok(self)
@@ -645,6 +670,24 @@ mod tests {
         // Verify stored swizzled scales roundtrip back to raw_scales!
         let stored_scales = &packed[e_scale.offset as usize..(e_scale.offset + e_scale.bytes) as usize];
         assert_eq!(crate::quant::unswizzle_scales_128x4(stored_scales, 135, 4).unwrap(), raw_scales);
+
+        // Exact multiple of 128x4 (rows=256, k_blocks=8): push_block_scaled MUST still swizzle, while
+        // push_block_scaled_preswizzled stores verbatim.
+        let mxfp8 = BlockScaledFormat::MXFP8.with_layout(ScaleLayout::CublasLt128x4);
+        let mx_data = vec![0x3Cu8; 256 * 256];
+        let mx_raw: Vec<u8> = (0..256 * 8).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let mx_swiz = swizzle_scales_128x4(&mx_raw, 256, 8).unwrap();
+        assert_ne!(mx_swiz, mx_raw);
+        let mut b2 = WeightArenaBuilder::new();
+        b2.push_block_scaled("w_mx", mxfp8, &[256, 256], &mx_data, &mx_raw, None).unwrap();
+        b2.push_block_scaled_preswizzled("w_mx_pre", mxfp8, &[256, 256], &mx_data, &mx_swiz, None).unwrap();
+        let e1 = b2.entry("w_mx__scale").unwrap().clone();
+        let e2 = b2.entry("w_mx_pre__scale").unwrap().clone();
+        let (p2, _) = b2.finish_packed();
+        let s1 = &p2[e1.offset as usize..(e1.offset + e1.bytes) as usize];
+        let s2 = &p2[e2.offset as usize..(e2.offset + e2.bytes) as usize];
+        assert_eq!(s1, mx_swiz.as_slice());
+        assert_eq!(s2, mx_swiz.as_slice());
 
         // Missing global_scale on NVFP4 is refused.
         let mut bad = WeightArenaBuilder::new();

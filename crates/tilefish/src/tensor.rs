@@ -469,8 +469,10 @@ impl<'a> TensorArg<'a> {
         self.ptr
     }
 
-    /// The same tensor, borrowing this one: for a call that hands it to a launch and keeps it (a written slice is reborrowed exclusively).
-    pub(crate) fn reborrow(&mut self) -> TensorArg<'_> {
+    /// The same tensor, borrowing this one: for a call that hands it to a launch and keeps it (a written slice is reborrowed exclusively),
+    /// or to shorten a `'static` read-only tensor (such as one from [`crate::WeightArena::tensor`]) to match local [`TensorMut`] arguments
+    /// in the same `&mut [TensorArg<'_>]` slice.
+    pub fn reborrow(&mut self) -> TensorArg<'_> {
         TensorArg {
             ptr: self.ptr,
             shape: Cow::Borrowed(&self.shape),
