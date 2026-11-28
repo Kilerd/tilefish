@@ -98,6 +98,7 @@ from ._sass import SassChecks, sass
 from ._probe import Instrument, instrument, probe
 from ._probes import ProbeTrace, Probes, TilefishProbeError
 from ._perf import NumericsReq, PerfDB, TargetEnv, TilefishPerfError
+from ._tune import BackendRace, BucketTuneResult, Candidate, CandidateOutcome, TilefishTuneError, TuneMeasurement, TuneResult, race, tune
 from ._copyops import col2im1d, contiguous, im2col, im2col1d
 from .ops import reduce_mean as mean
 from .runtime import capture, run
@@ -157,8 +158,12 @@ max = _ops.reduce_max  # noqa: A001
 # the builtins. They stay reachable as tilefish.sum and tilefish.max.
 __all__ = [
     "AlgoTable",
+    "BackendRace",
     "BlockScaled",
     "BucketRequirement",
+    "BucketTuneResult",
+    "Candidate",
+    "CandidateOutcome",
     "CapturedPlan",
     "Config",
     "Const",
@@ -216,7 +221,10 @@ __all__ = [
     "TilefishProbeError",
     "TilefishRuntimeError",
     "TilefishSpecError",
+    "TilefishTuneError",
     "TilefishTypeError",
+    "TuneMeasurement",
+    "TuneResult",
     "TilefishFusionError",
     "TilefishFusionWarning",
     "Value",
@@ -268,6 +276,7 @@ __all__ = [
     "probe",
     "profile_plan",
     "persistent",
+    "race",
     "rcp",
     "rsqrt",
     "run",
@@ -279,6 +288,7 @@ __all__ = [
     "sqrt",
     "tanh",
     "tree",
+    "tune",
     "u8",
     "ue8m0",
     "verify_fusion",

@@ -57,7 +57,7 @@ def _cmd_version(argv: "Sequence[str]") -> int:
         "compiler_recipe": recipe,
         "native_runtime": native_available,
         "perf_db": perf_available,
-        "commands": ["version", "verify", "lock", "advise", "profile", "explain", "perf"],
+        "commands": ["version", "verify", "lock", "tune", "advise", "profile", "explain", "perf"],
     }
     text = (
         f"tilefish {__version__} (lock={_lock.LOCK_SCHEMA}, recipe={recipe}, "
@@ -347,6 +347,12 @@ def _cmd_explain(argv: "Sequence[str]") -> int:
     return explain.main(argv)
 
 
+def _cmd_tune(argv: "Sequence[str]") -> int:
+    from . import _tune
+
+    return _tune.main(argv)
+
+
 def _cmd_perf(argv: "Sequence[str]") -> int:
     try:
         mod = importlib.import_module("tilefish._perf")
@@ -360,6 +366,7 @@ _COMMANDS = {
     "version": (_cmd_version, "Show tilefish version, schemas, and runtime capabilities."),
     "verify": (_cmd_verify, "Verify an export directory (manifest, plan/plan-set, optional pin & lock) on CPU."),
     "lock": (_cmd_lock, "Write, inspect, or diff tilefish.lock.v3 lock files."),
+    "tune": (_cmd_tune, "Race heterogeneous backends per bucket with PerfDB pruning and numerical gates."),
     "advise": (_cmd_advise, "Rank fusion candidates and estimate time/bandwidth savings."),
     "profile": (_cmd_profile, "Measure per-step GPU timings of a plan."),
     "explain": (_cmd_explain, "Inspect kernel SASS, diffs, and intra-kernel probe traces."),
