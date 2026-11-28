@@ -37,7 +37,8 @@
 * 工具：
   * [`explain.md`](explain.md)：trace、`tilefish-explain` 与 SASS 断言；
   * [`instrument.md`](instrument.md)：probe 与插桩变体；
-  * [`advise.md`](advise.md)：融合 advisor。
+  * [`advise.md`](advise.md)：融合 advisor；
+  * [`perf.md`](perf.md)：性能先验数据库（`tilefish-perf`）与 `--perf-db`。
 * Rust crate 自己的页面：[`../../crates/tilefish/README.zh-CN.md`](../../crates/tilefish/README.zh-CN.md)。
 
 ## 设计记录与历史

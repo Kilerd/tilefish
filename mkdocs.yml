@@ -97,6 +97,7 @@ plugins:
             SASS traceability: SASS 溯源
             Instrumentation: kernel 内插桩
             Fusion advisor: 融合 advisor
+            Performance database: 性能先验数据库
             RFCs: RFC
             "0001: Plan fusion": "0001：plan 融合"
             "0002: A C++ host": "0002：C++ host"
@@ -128,6 +129,7 @@ nav:
           - SASS traceability: explain.md
           - Instrumentation: instrument.md
           - Fusion advisor: advise.md
+          - Performance database: perf.md
   - RFCs:
       - "0001: Plan fusion": rfcs/0001-plan-fusion.md
       - "0002: A C++ host": rfcs/0002-cpp-host.md

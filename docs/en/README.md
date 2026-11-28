@@ -53,7 +53,8 @@ The tutorial and the migration guide, then the reference of each stage, from a d
 * Tools:
   * [`explain.md`](explain.md): traces, `tilefish-explain` and SASS assertions;
   * [`instrument.md`](instrument.md): probes and the instrumented variant;
-  * [`advise.md`](advise.md): the fusion advisor.
+  * [`advise.md`](advise.md): the fusion advisor;
+  * [`perf.md`](perf.md): performance prior database (`tilefish-perf`) and `--perf-db`.
 * The Rust crate's own page: [`../../crates/tilefish/README.md`](../../crates/tilefish/README.md).
 
 ## Design records and history

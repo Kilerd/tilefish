@@ -12,6 +12,7 @@ classifiers = ["Development Status :: 2 - Pre-Alpha"]
 [project.scripts]
 tilefish-explain = "tilefish.explain:main"
 tilefish-lock = "tilefish._lock:main"
+tilefish-perf = "tilefish._perf:main"
 
 [project.urls]
 Repository = "https://github.com/Kilerd/tilefish"

@@ -810,6 +810,7 @@ def analyse(
     gdoc: "Mapping[str, Any] | None" = None,
     boundaries: "Sequence[Mapping[str, Any]] | None" = None,
     timing: "Mapping[str, Any] | None" = None,
+    perf_db: Any = None,
     bucket: "str | Mapping[str, int] | None" = None,
     machine: "Machine | str | None" = None,
     bandwidth: "float | None" = None,
@@ -866,6 +867,31 @@ def analyse(
     if rank_bucket is not buckets[0]:  # the labels and entries of the bucket it is ranked at (a bucketed GEMM has an entry per bucket)
         infos = [_step_info(k, st, ex) for k, st in enumerate(rank_bucket["steps"])]
     measured = _timing_steps(timing, doc, rank_bucket["values"]) if timing is not None else None
+    priors: "dict[int, dict[str, Any]] | None" = None
+    if perf_db is not None and measured is None:
+        from ._perf import NumericsReq, PerfDB, TargetEnv, _problem_and_impl_for_entry
+
+        db = perf_db if isinstance(perf_db, PerfDB) else PerfDB.load(perf_db)
+        tgt = TargetEnv(arch=m.arch, sm_count=m.sms, copy_GBps=m.bandwidth)
+        rk_key = _key(rank_bucket)
+        priors = {}
+        for info, c in zip(infos, costs[rk_key]):
+            entry = ex.library.get(info.entry) if info.kind == "library" else ex.kernels.get(info.entry)
+            problem, impl_doc, numerics = _problem_and_impl_for_entry(info, c, entry, None)
+            req = NumericsReq(
+                contract=numerics.get("contract") if numerics.get("contract") in ("exact", "measured-exact") else None,
+                allow_reduced_reduction=bool(numerics.get("allow_reduced_reduction")),
+                tf32=bool(numerics.get("tf32")),
+                workspace_bytes=impl_doc.get("workspace_bytes") if isinstance(impl_doc.get("workspace_bytes"), int) else None,
+            )
+            res = db.query_problem(problem, tgt, numerics=req, top_k=1)
+            if res.confidence != "roofline" and res.est_us is not None:
+                c.est_us = res.est_us
+                priors[info.index] = {
+                    "us": round(res.est_us, 3),
+                    "confidence": res.confidence,
+                    "backend": res.candidates[0].backend if res.candidates else None,
+                }
     if measured is not None:  # a hand-written kernel far slower than its bytes is bound by its arithmetic (an attention of FMAs, a search), not glue
         floor = _launch_floor(infos, measured)
         rc = costs[_key(rank_bucket)]
@@ -877,7 +903,7 @@ def analyse(
     edges, fanouts, kept = _classify_values(doc, infos, keep)
     for e in edges:
         _edge_blockers(e, infos, ex, shapes0)
-    return Advice(doc, infos, costs, analysed, rank_bucket, m, edges, fanouts, kept, measured, ex, timing)
+    return Advice(doc, infos, costs, analysed, rank_bucket, m, edges, fanouts, kept, measured, ex, timing, priors=priors)
 
 
 def _launch_floor(infos: "Sequence[StepInfo]", measured: "Mapping[int, float] | None") -> float:
@@ -896,10 +922,10 @@ class Advice:
     """The advice for one plan: its steps, the candidates ranked, the time by class, the unfused arithmetic of the graph body. ``doc`` is the JSON."""
 
     def __init__(self, plan: Any, infos: Any, costs: Any, analysed: Any, rank_bucket: Any, machine: Machine, edges: "list[Edge]", fanouts: Any, kept: Any,
-                 measured: "dict[int, float] | None", ex: _Export, timing: Any) -> None:
+                 measured: "dict[int, float] | None", ex: _Export, timing: Any, *, priors: "dict[int, dict[str, Any]] | None" = None) -> None:
         self.plan, self.infos, self.costs, self.analysed = plan, infos, costs, analysed
         self.rank_bucket, self.machine, self.edges, self.fanouts, self.kept = rank_bucket, machine, edges, fanouts, kept
-        self.measured, self.ex, self.timing = measured, ex, timing
+        self.measured, self.ex, self.timing, self.priors = measured, ex, timing, priors
         self.floor = _launch_floor(self.infos, self.measured)
         self.candidates = self._candidates()
         self.doc = self._doc()
@@ -1156,6 +1182,8 @@ class Advice:
                 item["achieved_GBps"] = round(c.nbytes / busy / 1e3, 1) if busy >= 0.1 else None
                 if info.cls == "opaque":
                     item["bound"] = "compute (measured)" if info.arith_bound else "memory (measured)"
+            elif self.priors is not None and info.index in self.priors:
+                item["prior"] = self.priors[info.index]
             steps.append(item)
         by_class: "dict[str, dict[str, Any]]" = {}
         for info, c in zip(self.infos, costs):
@@ -1215,7 +1243,7 @@ class Advice:
             r["saved_us"] = round(r["saved_us"], 3)
         unfused = self._unfused()
         m = self.machine
-        return {
+        out = {
             "schema": ADVICE_SCHEMA,
             "graph": self.plan.get("graph"),
             "arch": self.plan.get("arch"),
@@ -1224,7 +1252,7 @@ class Advice:
             "buckets": [dict(b.get("values") or {}) for b in self.analysed],
             "machine": {"arch": m.arch, "example": m.example, "bandwidth_GBps": m.bandwidth, "tensor16_TFLOPS": round(m.tensor16, 1), "sms": m.sms, "balance": round(m.balance, 1)},
             "timing": None if self.timing is None else {"method": self.timing.get("method"), "reps": self.timing.get("reps"), "floor_us": round(self.floor, 3)},
-            "estimate": "measured" if self.measured is not None else "bytes / bandwidth",
+            "estimate": "measured" if self.measured is not None else ("perf_db" if self.priors else "bytes / bandwidth"),
             "steps": steps,
             "by_class": dict(sorted(by_class.items(), key=lambda kv: CLASSES.index(kv[0]) if kv[0] in CLASSES else 99)),
             "by_op": sorted(by_op.values(), key=lambda o: (-(o["us"] if o["us"] is not None else o["est_us"]), o["op"])),
@@ -1238,6 +1266,12 @@ class Advice:
             "kept": self.kept,
             "unfused_arithmetic": unfused,
         }
+        if self.priors is not None:
+            by_conf: "dict[str, int]" = {}
+            for p in self.priors.values():
+                by_conf[p["confidence"]] = by_conf.get(p["confidence"], 0) + 1
+            out["perf_db"] = {"matched_steps": len(self.priors), "total_steps": len(self.infos), "by_confidence": dict(sorted(by_conf.items()))}
+        return out
 
     def _unfused(self) -> "list[dict[str, Any]]":
         """The boundaries of the graph body's regions (from the trace or the graph), each with the steps it maps to."""
@@ -1278,7 +1312,15 @@ class Advice:
         nb = len(self.analysed)
         which = f"bucket {d['bucket']}" + (f" (the largest of the {nb} analysed; --bucket to choose)" if nb > 1 else "")
         lines.append(f"tilefish advise: the plan of '{d['graph']}' on {d['arch'] or 'no architecture'}, {len(self.infos)} steps, ranked at {which}")
-        est = "measured per step, net of the events around it (" + f"{d['timing']['method']}, {d['timing']['reps']} reps; launch floor {d['timing']['floor_us']} us)" if self.measured is not None else "estimated (bytes / bandwidth; --timing FILE for measured times)"
+        est = (
+            "measured per step, net of the events around it (" + f"{d['timing']['method']}, {d['timing']['reps']} reps; launch floor {d['timing']['floor_us']} us)"
+            if self.measured is not None
+            else (
+                f"perf-db priors ({len(self.priors)}/{len(self.infos)} steps matched) + roofline fallback"
+                if self.priors
+                else "estimated (bytes / bandwidth; --timing FILE for measured times)"
+            )
+        )
         lines.append(f"  machine {m['arch']} ({m['example']}): {m['bandwidth_GBps']:.0f} GB/s, {m['tensor16_TFLOPS']:.0f} TFLOPS f16/bf16, balance {m['balance']} FLOP/B; times {est}")
         lines.append("")
         lines.append("time by class" + (" (measured | roofline estimate)" if self.measured is not None else " (roofline estimate)") + ":")
@@ -1389,6 +1431,7 @@ def advise(
     *,
     bucket: "str | Mapping[str, int] | None" = None,
     timing: "str | pathlib.Path | Mapping[str, Any] | None" = None,
+    perf_db: Any = None,
     machine: "Machine | str | None" = None,
     bandwidth: "float | None" = None,
     keep: "Iterable[str]" = (),
@@ -1432,7 +1475,7 @@ def advise(
                 report = _fusion.report(gop)
     if isinstance(timing, (str, pathlib.Path)):
         timing = _read_json(pathlib.Path(timing), "the timing file")
-    return analyse(doc, manifest, report=report, gdoc=gdoc, boundaries=bounds, timing=timing, bucket=bucket, machine=machine, bandwidth=bandwidth,
+    return analyse(doc, manifest, report=report, gdoc=gdoc, boundaries=bounds, timing=timing, perf_db=perf_db, bucket=bucket, machine=machine, bandwidth=bandwidth,
                    keep=keep, trace=trace)
 
 

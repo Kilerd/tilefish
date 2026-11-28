@@ -556,6 +556,7 @@ def _parser() -> argparse.ArgumentParser:
     a = p.add_argument_group("fusion advice (docs/en/advise.md)")
     a.add_argument("--advise", action="store_true", help="rank the fusion candidates of the plan of --graph: the steps, bytes and time saved, what to do")
     a.add_argument("--timing", metavar="FILE", help="--advise with the measured times of one bucket (what --profile or tilefish.profile_plan writes)")
+    a.add_argument("--perf-db", action="append", default=[], metavar="PATH_OR_URL", help="--advise with offline performance priors from a tilefish.perf.v1 JSONL database (repeatable)")
     a.add_argument("--machine", metavar="ARCH", help="--advise with the roofline of this architecture (default: the plan's; sm_90, sm_100, sm_103, sm_120)")
     a.add_argument("--bandwidth", type=float, metavar="GBPS", help="--advise with this memory bandwidth (GB/s: a partition's, a measured one)")
     a.add_argument("--keep", action="append", default=[], metavar="BUFFER", help="--advise: a buffer the caller taps, which stays stored (repeatable)")
@@ -674,7 +675,7 @@ def _advise_main(args: Any) -> int:
                 print(f"{args.profile}: {len(timing['steps'])} steps of '{timing['graph']}' at {timing['bucket']}, {timing['method']}, {timing['reps']} reps: "
                       f"sum of the steps {timing['sum_us']} us, the plan alone {timing['plan_us']['median']} us (events {100 * (timing['overhead'] or 0):+.1f}%)")
             return 0
-    adv = _advise.advise(args.directory, graph, bucket=args.bucket, timing=timing, machine=args.machine, bandwidth=args.bandwidth, keep=args.keep, gop=gop)
+    adv = _advise.advise(args.directory, graph, bucket=args.bucket, timing=timing, perf_db=args.perf_db or None, machine=args.machine, bandwidth=args.bandwidth, keep=args.keep, gop=gop)
     if args.json:
         print(json.dumps(adv.doc, indent=1, default=str))
     else:
