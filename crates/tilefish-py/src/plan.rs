@@ -645,9 +645,7 @@ impl NativeWeightedRun {
         // SAFETY: `_weighted` and `_externals` are stored after `plan` in `Captured`.
         let args = unsafe { owned.as_static_args(py)? };
         let stream = unsafe { self.inner.ctx.borrow_stream(stream_ptr) };
-        let run_ref: &'static WeightedRun<'static> =
-            unsafe { &*(&self.inner.run as *const WeightedRun<'static>) };
-        let plan = run_ref.capture(&stream, args, &s_refs).map_err(|e| to_py_err(py, e))?;
+        let plan = self.inner.run.capture(&stream, args, &s_refs).map_err(|e| to_py_err(py, e))?;
         Ok(NativeCapturedPlan {
             inner: Mutex::new(Captured {
                 plan,

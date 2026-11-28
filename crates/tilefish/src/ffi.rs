@@ -29,6 +29,7 @@ use crate::tensor::{Backing, TensorArg};
 
 pub(crate) mod cublaslt;
 pub(crate) mod cudnn;
+pub(crate) mod green;
 pub(crate) mod plan;
 
 #[cfg(target_endian = "big")]
@@ -66,7 +67,7 @@ pub(crate) fn driver_version() -> Result<i32> {
 
 /// Refuse a driver older than [`OLDEST_DRIVER`]: cudarc loads a function of the driver when it is first called, and **panics** when the driver
 /// does not have it, so the functions that came with 12.4 are not called on an older one.
-fn require_driver(version: i32) -> Result<()> {
+pub(crate) fn require_driver(version: i32) -> Result<()> {
     if version < OLDEST_DRIVER {
         return Err(Error::Unsupported(format!(
             "the CUDA driver of this machine is {}.{}, but this host needs 12.4 or newer (cuFuncGetParamInfo, with which a loaded binary's \
@@ -404,6 +405,7 @@ pub(crate) fn enqueue(
                 match &mut tensor.backing {
                     Backing::Raw => {}
                     Backing::Read(memory) => guards.push(memory.sync_read(stream)),
+                    Backing::Shared(slice) => guards.push(sealed::Read::sync_read(&**slice, stream)),
                     Backing::Write(memory) => guards.push(memory.sync_write(stream)),
                 }
             }
@@ -437,6 +439,7 @@ pub(crate) fn enqueue(
                 holders.push(match &mut tensor.backing {
                     Backing::Raw => Holder::Value,
                     Backing::Read(memory) => Holder::Guard(memory.sync_read(stream)),
+                    Backing::Shared(slice) => Holder::Guard(sealed::Read::sync_read(&**slice, stream)),
                     Backing::Write(memory) => Holder::Guard(memory.sync_write(stream)),
                 });
                 continue;
@@ -448,6 +451,13 @@ pub(crate) fn enqueue(
                         Holder::Read(*memory)
                     } else {
                         Holder::ReadView(memory.bytes_from(offset).ok_or_else(missing)?)
+                    }
+                }
+                Backing::Shared(slice) => {
+                    if offset == 0 {
+                        Holder::Read(&**slice)
+                    } else {
+                        Holder::ReadView(sealed::Read::bytes_from(&**slice, offset).ok_or_else(missing)?)
                     }
                 }
                 Backing::Write(memory) => {
@@ -797,6 +807,7 @@ pub(crate) fn enqueue_gemm(gemm: &Gemm, stream: &CudaStream, call: &Call, tensor
             match &mut tensor.backing {
                 Backing::Raw => {}
                 Backing::Read(memory) => guards.push(memory.sync_read(stream)),
+                Backing::Shared(slice) => guards.push(sealed::Read::sync_read(&**slice, stream)),
                 Backing::Write(memory) => guards.push(memory.sync_write(stream)),
             }
         }
@@ -834,6 +845,7 @@ pub(crate) fn enqueue_conv(
             match &mut tensor.backing {
                 Backing::Raw => {}
                 Backing::Read(memory) => guards.push(memory.sync_read(stream)),
+                Backing::Shared(slice) => guards.push(sealed::Read::sync_read(&**slice, stream)),
                 Backing::Write(memory) => guards.push(memory.sync_write(stream)),
             }
         }

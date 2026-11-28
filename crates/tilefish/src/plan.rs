@@ -749,47 +749,48 @@ impl Plan {
         }
         if t.device_scalar {
             // one element of device memory: a tensor of shape [] or [1]
-            if !(a.shape.is_empty() || a.shape == [1]) {
+            if !(a.shape().is_empty() || a.shape() == [1]) {
                 return Err(Error::precondition(
                     PreconditionKind::Shape,
                     Some(&t.name),
                     format!(
                         "argument '{}' has shape {:?}, but the signature requires {}: one element in device memory (a tensor of shape [] or [1])",
                         t.name,
-                        a.shape,
+                        a.shape(),
                         self.describe_tensor(i)
                     ),
                 ));
             }
             return Ok(());
         }
-        if a.shape.len() != t.shape.len() {
+        if a.shape().len() != t.shape.len() {
             return Err(Error::precondition(
                 PreconditionKind::Rank,
                 Some(&t.name),
                 format!(
                     "argument '{}' has rank {} (shape {:?}), but the signature requires {} (rank {})",
                     t.name,
-                    a.shape.len(),
-                    a.shape,
+                    a.shape().len(),
+                    a.shape(),
                     self.describe_tensor(i),
                     t.shape.len()
                 ),
             ));
         }
-        if a.shape.contains(&0) {
+        if a.shape().contains(&0) {
             return Err(Error::precondition(
                 PreconditionKind::Shape,
                 Some(&t.name),
                 format!(
                     "argument '{}' is empty (shape {:?}); a binary needs every dimension to be at least 1",
-                    t.name, a.shape
+                    t.name,
+                    a.shape()
                 ),
             ));
         }
         if t.strides.is_none()
-            && let Some(strides) = a.strides
-            && !is_contiguous(a.shape, strides)
+            && let Some(strides) = a.strides()
+            && !is_contiguous(a.shape(), strides)
         {
             return Err(Error::precondition(
                 PreconditionKind::Contiguous,
@@ -797,7 +798,9 @@ impl Plan {
                 format!(
                     "argument '{}' is not contiguous (row-major, no gaps; shape {:?}, strides {:?}); this parameter takes a contiguous \
                      tensor: pass it contiguous, or have the binary declare it Strided[...]",
-                    t.name, a.shape, strides
+                    t.name,
+                    a.shape(),
+                    strides
                 ),
             ));
         }
@@ -814,7 +817,7 @@ impl Plan {
         out: &mut Vec<Equation<'p>>,
     ) -> Result<()> {
         let plan = &self.tensors[t];
-        for (axis, (pattern, size)) in plan.shape.iter().zip(a.shape).enumerate() {
+        for (axis, (pattern, size)) in plan.shape.iter().zip(a.shape()).enumerate() {
             out.push(Equation { pattern, actual: *size as i128, origin: Origin::Tensor { t, axis }, minimum: 1 });
         }
         if let Some(strides) = &plan.strides {
@@ -939,7 +942,7 @@ impl Plan {
             .tensors
             .iter()
             .zip(tensors)
-            .map(|(t, a)| if t.strides.is_some() { canonical_strides(a.shape, a.strides) } else { Vec::new() })
+            .map(|(t, a)| if t.strides.is_some() { canonical_strides(a.shape(), a.strides()) } else { Vec::new() })
             .collect();
 
         // -- the dimensions, bound from the sizes of those tensors and the canonical strides of their views (Python's `solve_dims`)
@@ -1063,7 +1066,7 @@ impl Plan {
             let value = scalar.dim.eval(&dims).map_err(|e| Error::Launch(format!("'{stem}': {e}")))?;
             scalar_values[s] = match scalar.count_of {
                 Some(t) => {
-                    let count = reach(tensors[t].shape, None);
+                    let count = reach(tensors[t].shape(), None);
                     if let Some(v) = value
                         && u128::try_from(v).ok() != Some(count)
                     {
@@ -1194,21 +1197,22 @@ impl Plan {
                 }
                 Check::MaxElements(i, limit) => {
                     let (t, a) = (&self.tensors[i], &tensors[i]);
-                    let count = reach(a.shape, None);
+                    let count = reach(a.shape(), None);
                     if count > limit as u128 {
                         return Err(Error::precondition(
                             PreconditionKind::MaxElements,
                             Some(&t.name),
                             format!(
                                 "argument '{}' has {count} elements (shape {:?}), more than the {limit} that the i32 offsets of '{stem}' reach",
-                                t.name, a.shape
+                                t.name,
+                                a.shape()
                             ),
                         ));
                     }
                 }
                 Check::MaxExtent(i, limit) => {
                     let (t, a) = (&self.tensors[i], &tensors[i]);
-                    let spans = reach_canonical(a.shape, &canonical[i]);
+                    let spans = reach_canonical(a.shape(), &canonical[i]);
                     if spans > limit as u128 {
                         return Err(Error::precondition(
                             PreconditionKind::MaxExtent,
@@ -1216,7 +1220,9 @@ impl Plan {
                             format!(
                                 "argument '{}' (shape {:?}, strides {:?}) spans {spans} elements, more than the {limit} that the i32 offsets of \
                                  '{stem}' reach",
-                                t.name, a.shape, canonical[i]
+                                t.name,
+                                a.shape(),
+                                canonical[i]
                             ),
                         ));
                     }
@@ -1246,8 +1252,8 @@ impl Plan {
                 continue;
             }
             let a = &tensors[t];
-            let strides = canonical_strides(a.shape, a.strides);
-            check_tensor_map(stem, &plan.name, plan.dtype.size(), a.shape, &strides)?;
+            let strides = canonical_strides(a.shape(), a.strides());
+            check_tensor_map(stem, &plan.name, plan.dtype.size(), a.shape(), &strides)?;
             map_strides[t] = strides;
         }
 
@@ -1412,8 +1418,8 @@ impl Plan {
                 ),
             ));
         }
-        if let Some(strides) = s.strides
-            && !is_contiguous(s.shape, strides)
+        if let Some(strides) = s.strides()
+            && !is_contiguous(s.shape(), strides)
         {
             return Err(Error::precondition(
                 PreconditionKind::Contiguous,
@@ -1421,7 +1427,7 @@ impl Plan {
                 format!("the global scratch of '{stem}' is one run of bytes: give it a contiguous tensor"),
             ));
         }
-        let bytes = reach(s.shape, None).saturating_mul(s.dtype.size() as u128);
+        let bytes = reach(s.shape(), None).saturating_mul(s.dtype.size() as u128);
         if bytes < u128::from(need) {
             return Err(Error::precondition(
                 PreconditionKind::Shape,
@@ -1662,13 +1668,13 @@ fn is_contiguous(shape: &[usize], strides: &[usize]) -> bool {
 fn same_tensor(a: &TensorArg<'_>, b: &TensorArg<'_>) -> bool {
     a.ptr == b.ptr
         && a.dtype == b.dtype
-        && a.shape == b.shape
-        && canonical_strides(a.shape, a.strides) == canonical_strides(b.shape, b.strides)
+        && a.shape() == b.shape()
+        && canonical_strides(a.shape(), a.strides()) == canonical_strides(b.shape(), b.strides())
 }
 
 /// The bytes a tensor covers, `[start, end)`: the elements it reaches (a dense tensor's, a view's extent) from its first one.
 fn extent(a: &TensorArg<'_>) -> (u128, u128) {
-    let bytes = reach(a.shape, a.strides).saturating_mul(a.dtype.size() as u128);
+    let bytes = reach(a.shape(), a.strides()).saturating_mul(a.dtype.size() as u128);
     (u128::from(a.ptr), u128::from(a.ptr).saturating_add(bytes))
 }
 

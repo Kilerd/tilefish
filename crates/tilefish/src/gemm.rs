@@ -862,13 +862,17 @@ impl Checks<'_> {
         }
         wanted.push(vec![m, n]);
         for (arg, want) in operand_args.iter().zip(&wanted) {
-            if arg.shape != want.as_slice() {
+            if arg.shape() != want.as_slice() {
                 return Err(Error::precondition(
                     PreconditionKind::Shape,
                     None,
                     format!(
                         "'{stem}': an operand has shape {:?}, but the problem is a [{}, {}] by [{}, {}] GEMM",
-                        arg.shape, a_shape[0], a_shape[1], b_shape[0], b_shape[1]
+                        arg.shape(),
+                        a_shape[0],
+                        a_shape[1],
+                        b_shape[0],
+                        b_shape[1]
                     ),
                 ));
             }
@@ -941,24 +945,25 @@ pub(crate) fn check_workspace(
                 format!("the workspace has dtype {}, but it is bytes (u8)", workspace.dtype.name()),
             ));
         }
-        let contiguous = workspace.strides.is_none_or(|s| s == [1] || workspace.shape == [1]);
-        if workspace.shape.len() != 1 || !contiguous {
+        let contiguous = workspace.strides().is_none_or(|s| s == [1] || workspace.shape() == [1]);
+        if workspace.shape().len() != 1 || !contiguous {
             return Err(Error::precondition(
                 PreconditionKind::Rank,
                 name,
                 format!(
                     "the workspace is a contiguous tensor of rank 1 (shape [bytes]), got shape {:?} and strides {:?}",
-                    workspace.shape, workspace.strides
+                    workspace.shape(),
+                    workspace.strides()
                 ),
             ));
         }
-        if (workspace.shape[0] as u64) < required {
+        if (workspace.shape()[0] as u64) < required {
             return Err(Error::precondition(
                 PreconditionKind::Shape,
                 name,
                 format!(
                     "the workspace has {} bytes, but {who} needs {required} (the entry's limit is {workspace_bytes})",
-                    workspace.shape[0]
+                    workspace.shape()[0]
                 ),
             ));
         }
@@ -972,9 +977,9 @@ pub(crate) fn check_workspace(
                 ),
             ));
         }
-        let (start, end) = (u128::from(workspace.ptr), u128::from(workspace.ptr) + workspace.shape[0] as u128);
+        let (start, end) = (u128::from(workspace.ptr), u128::from(workspace.ptr) + workspace.shape()[0] as u128);
         for (arg, plan_name) in operands.iter().zip(plan.tensor_names()) {
-            let bytes = crate::tensor::reach(arg.shape, arg.strides).saturating_mul(arg.dtype.size() as u128);
+            let bytes = crate::tensor::reach(arg.shape(), arg.strides()).saturating_mul(arg.dtype.size() as u128);
             let (a_start, a_end) = (u128::from(arg.ptr), u128::from(arg.ptr).saturating_add(bytes));
             if start < a_end && a_start < end {
                 return Err(Error::precondition(
