@@ -27,11 +27,13 @@ def test_snippet_runs_and_defines_everything(ns):
 
 def test_readme_mlp(ns):
     g = ns["mlp"].graph
-    M, H, F = ns["M"], ns["H"], ns["F"]
+    T, H, F = ns["T"], ns["H"], ns["F"]
     assert g.ops() == ["gemm", "split", "cast", "silu", "cast", "mul", "cast", "gemm"]
-    assert g.outputs[0].type == Tensor[M, H, bf16]
-    assert g.nodes[1].output_types == (Tensor[M, F, bf16].as_view(),) * 2
+    assert g.outputs[0].type == Tensor[T, H, bf16]
+    assert g.nodes[1].output_types == (Tensor[T, F, bf16].as_view(),) * 2
     assert len(g.rounding_points()) == 1
+    p = tilefish.plan(ns["mlp"])
+    assert len(p.buckets()) == 2 and len(p.steps(T=64)) == 3
 
 
 def test_readme_kernel(ns):
@@ -56,9 +58,9 @@ def test_readme_gelu_extern_produces_a_spec(ns):
 
 def test_readme_dims_and_formats(ns):
     assert ns["D"] == 2560 and ns["F"] == 3072
+    assert ns["T"].buckets == (64, 256)
     assert ns["K"].divisible_by == 32 and ns["N"].divisible_by == 128
-    assert ns["mxfp8"].block == 32 and ns["nvfp4"].global_scale is f32
-    assert ns["mxfp4"] != ns["mxfp8"]
+    assert ns["gemm"].impl == "cublaslt.gemm"
     assert isinstance(ns["M"], Dim) and ns["M"].is_dynamic
 
 
