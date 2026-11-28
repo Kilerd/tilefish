@@ -46,10 +46,10 @@ What `tilefish` **does NOT do**:
 - [x] **Unified `tilefish` CLI + runtime cleanup** (PR #17): Single `tilefish` entrypoint (`lock`, `perf`, `explain`, `advise`, `profile`, `verify`) with consistent `--json` output for AI agents (keeping legacy `tilefish-*` aliases); audited `_planrun.py` (`mode="replay"` runs exclusively via Rust `tilefish._native`).
 
 ### Stage 2 (`0.0.20`) — Multi-Backend Racing & PyTorch Onboarding
-- [ ] **Cross-backend auto-racing (`tilefish tune`)**: Race heterogeneous backends (`cuBLASLt` / `cuDNN` / `Triton` / `Gluon` / `CuTe` / prebuilt) per logical operator using `PerfDB` pruning + GPU measurement + numerical contract checks, writing winners back to `PerfDB` and `lock.v3`.
-- [ ] **PyTorch -> `tilefish` onboarding (Path 1 + Path 2)**:
-  - Path 1 (fast drop-in): Lightweight `tilefish.from_torch(model, example_inputs)` via `torch.export` / `fx` emitting a runnable `@tilefish.graph` skeleton so users get `tilefish advise` reports in minutes.
-  - Path 2 (AI-assisted optimization): Agent skill/workflow pairing the skeleton + `tilefish advise --json` + numerical gates to iteratively discover/implement fused kernels `C` and lock the result.
+- [x] **Cross-backend auto-racing (`tilefish tune`)** (PR #18): Race heterogeneous backends (`cuBLASLt` / `cuDNN` / `Triton` / `Gluon` / `CuTe` / prebuilt) per logical operator using `PerfDB` pruning + GPU measurement + numerical contract checks, writing winners back to `PerfDB` and `tilefish.tune.v1`.
+- [x] **PyTorch -> `tilefish` onboarding (Path 1 + Path 2)** (PR #19):
+  - Path 1 (fast drop-in): Lightweight `tilefish.from_torch(model, example_inputs)` via `torch.fx` / pure-Python IR emitting a runnable `@tilefish.graph` skeleton + static `A + B -> C` fusion opportunities.
+  - Path 2 (AI-assisted optimization): `tilefish from-torch --json` + `docs/en/guide/from-torch.md` playbook driving the `from-torch -> profile -> advise -> tune -> lock -> verify` loop.
 - [ ] **Second seed workload validation**: Validate the full workflow across `vocoder` and `aligner` (and push downstream boilerplate like multi-profile bundle selection into `tilefish` where general).
 
 ### Stage 3 (`0.1.0`) — Quantization End-to-End & Public Ecosystem Launch
