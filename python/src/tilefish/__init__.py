@@ -99,6 +99,15 @@ from ._probe import Instrument, instrument, probe
 from ._probes import ProbeTrace, Probes, TilefishProbeError
 from ._perf import NumericsReq, PerfDB, TargetEnv, TilefishPerfError
 from ._tune import BackendRace, BucketTuneResult, Candidate, CandidateOutcome, TilefishTuneError, TuneMeasurement, TuneResult, race, tune
+from ._from_torch import (
+    FusionOpportunity,
+    TilefishImportTorchError,
+    TorchGraphIR,
+    TorchImportResult,
+    TorchOpNode,
+    TorchTensorSpec,
+    from_torch,
+)
 from ._copyops import col2im1d, contiguous, im2col, im2col1d
 from .ops import reduce_mean as mean
 from .runtime import capture, run
@@ -174,6 +183,7 @@ __all__ = [
     "DimExpr",
     "ExternOp",
     "Fusion",
+    "FusionOpportunity",
     "Hook",
     "Graph",
     "Implementation",
@@ -204,12 +214,17 @@ __all__ = [
     "Tensor",
     "TensorDesc",
     "TensorType",
+    "TorchGraphIR",
+    "TorchImportResult",
+    "TorchOpNode",
+    "TorchTensorSpec",
     "TilefishAttributeError",
     "TilefishBuildError",
     "TilefishCacheWarning",
     "TilefishCudaMathWarning",
     "TilefishDeclarationError",
     "TilefishError",
+    "TilefishImportTorchError",
     "TilefishLockError",
     "TilefishLoweringError",
     "TilefishManifestError",
@@ -252,6 +267,7 @@ __all__ = [
     "f16",
     "f32",
     "fma",
+    "from_torch",
     "fused",
     "fusion",
     "fusion_report",
