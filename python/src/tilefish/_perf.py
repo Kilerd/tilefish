@@ -663,7 +663,13 @@ def _exact_shape_match(query: "Mapping[str, Any]", rec_prob: "Mapping[str, Any]"
         return all(rec_prob.get(k) == query.get(k) for k in ("m", "n", "k"))
     if op_class == "conv_fwd":
         keys = ("n", "c", "k", "groups", "input", "filter", "stride", "padding", "dilation")
-        return all(rec_prob.get(k) == query.get(k) for k in keys if k in query)
+        present = [k for k in keys if k in query]
+        if present:
+            return all(rec_prob.get(k) == query.get(k) for k in present)
+    if "shape" in query and rec_prob.get("shape") != query["shape"]:
+        return False
+    if "dims" in query and rec_prob.get("dims") != query["dims"]:
+        return False
     if query.get("bytes") is not None and rec_prob.get("bytes") is not None:
         return int(query["bytes"]) == int(rec_prob["bytes"])
     return True
