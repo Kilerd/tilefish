@@ -942,6 +942,9 @@ def _note_thread(arena: _Arena, graph: str, caller_graph: bool = False) -> None:
         arena.warned = True
 
 
+_PRUNED = object()  # sentinel for weights omitted from a plan by prune_weights=True
+
+
 class PlanRunner:
     """Runs one plan (:class:`~tilefish._plan.Plan`) with binaries from a provider, on a backend. See the module docstring.
 
@@ -975,6 +978,12 @@ class PlanRunner:
             raise TilefishRuntimeError(f"the arena of {self._arena_bytes} bytes was not laid out for the plan of graph '{plan.name}'")
         sig = plan.graph.signature
         carried = set(plan.carried)
+        # weights pruned from the plan (prune_weights=True): omitted from buffers, so WeightedRun and keyword calls need not pass them
+        self._pruned: "frozenset[str]" = frozenset(
+            p.name
+            for p in sig.params
+            if p.kind == "tensor" and p.access == "in" and not p.is_devscalar and p.name not in self._buffers and p.name not in carried
+        )
         # what a call takes: the parameters but the carried ones, which the arena holds
         self._call_signature = sig.call_signature.replace(parameters=[q for q in sig.call_signature.parameters.values() if q.name not in carried])
         self._carried_uses = carried_uses(plan)
@@ -1360,6 +1369,15 @@ class PlanRunner:
         sig = graph.signature
         doc = self._doc
         carried = self.plan.carried
+        if self._pruned:
+            param_names = list(self._call_signature.parameters)
+            extra = {
+                n: _PRUNED
+                for i, n in enumerate(param_names)
+                if n in self._pruned and i >= len(args) and n not in kwargs
+            }
+            if extra:
+                kwargs = {**kwargs, **extra}
         try:
             bound = self._call_signature.bind(*args, **kwargs)
         except TypeError as e:
@@ -1373,18 +1391,20 @@ class PlanRunner:
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 bound.arguments[p.name] = v = be.devscalar_tensor(devscalar_number(p, v), p.type.dtype.name)  # type: ignore[union-attr]
             sources[p.name] = v
-        if not carried:
+        has_pruned = any(v is _PRUNED for v in bound.arguments.values())
+        if not carried and not has_pruned:
             call = bind_call(graph.name, sig, bound.args, bound.kwargs)
         else:  # the tensors of the other parameters, then the dimensions from them and from the carried buffers the plan reads (their shapes)
             call, equations = self._bind_given(bound.arguments)
-            index = self._device_index(call, sources)
-            arena = self.arena_of(index)
-            params = {p.name: p for p in sig.params}
-            for name in self._carried_uses[0]:
-                have = arena.shapes.get(name) if arena is not None else None
-                p = params[name]
-                if have is not None and len(have) == len(p.type.shape):  # (otherwise the read is refused under the arena's lock)
-                    equations.extend((name, axis, pattern, actual, f"{p.type} (the carried buffer)", "dimension") for axis, (pattern, actual) in enumerate(zip(p.type.shape, have)))
+            if carried:
+                index = self._device_index(call, sources)
+                arena = self.arena_of(index)
+                params = {p.name: p for p in sig.params}
+                for name in self._carried_uses[0]:
+                    have = arena.shapes.get(name) if arena is not None else None
+                    p = params[name]
+                    if have is not None and len(have) == len(p.type.shape):  # (otherwise the read is refused under the arena's lock)
+                        equations.extend((name, axis, pattern, actual, f"{p.type} (the carried buffer)", "dimension") for axis, (pattern, actual) in enumerate(zip(p.type.shape, have)))
             call.dims = solve_dims(graph.name, equations)
         check_dim_constraints(call.dims, buckets=False)
         by_name = dims_by_name(call.dims)
@@ -1400,6 +1420,12 @@ class PlanRunner:
                     arg=n,
                 )
             values[n] = by_name[n]
+        if not any(b["values"] == values for b in doc["buckets"]):
+            raise TilefishPreconditionError(
+                f"the combination {values} is not one of the buckets {self.plan.buckets()} of the plan of graph '{graph.name}'",
+                kind="bucket",
+                arg=next(iter(values), None),
+            )
         if not carried:  # (with carried buffers the device was found first: their shapes are the arena's on that device)
             index = self._device_index(call, sources)
         arch = self.plan.arch
@@ -1436,7 +1462,7 @@ class PlanRunner:
         infos: "dict[str, Any]" = {}
         equations: "list[tuple[Any, ...]]" = []
         for p in sig.params:
-            if p.kind != "tensor" or p.access == "out" or p.name in carried:
+            if p.kind != "tensor" or p.access == "out" or p.name in carried or arguments[p.name] is _PRUNED:
                 continue
             t = arguments[p.name]
             info = tensor_info(p.name, t)
@@ -1675,7 +1701,7 @@ class PlanRunner:
         be = self.backend
         sig = self.plan.graph.signature
         scalar_names = [p.name for p in sig.params if p.kind == "tensor" and p.is_devscalar]
-        others = [n for n in self._call_signature.parameters if n not in scalar_names]  # (not the carried parameters: the arena holds them)
+        others = [n for n in self._call_signature.parameters if n not in scalar_names and n not in self._pruned]  # (not carried or pruned weights)
         if len(externals) > len(others):
             raise TilefishPreconditionError(
                 f"tilefish.capture of graph '{self.plan.name}' takes at most {len(others)} externals ({', '.join(others)}): the device scalars "
@@ -2186,10 +2212,10 @@ class WeightedRun:
         self._runner = runner
         self._weights = weights
         sig = runner.plan.graph.signature
-        call = runner._call_signature  # the parameters a call gives (not the carried ones, which the arena holds)
-        self._names = [n for n in call.parameters if n not in weights]  # what a run takes, in the order of the signature
+        call = runner._call_signature  # the parameters a call gives (not the carried ones, which the arena holds, nor pruned weights)
+        self._names = [n for n in call.parameters if n not in weights and n not in runner._pruned]  # what a run takes, in the order of the signature
         scalars = {p.name for p in sig.params if p.kind == "tensor" and p.is_devscalar}
-        self._others = [n for n in call.parameters if n not in scalars]  # the externals of a capture, weights included
+        self._others = [n for n in call.parameters if n not in scalars and n not in runner._pruned]  # the externals of a capture, weights included
 
     def __repr__(self) -> str:
         return f"WeightedRun(graph={self.plan.name!r}, weights={list(self._weights)}, takes={self._names})"
@@ -2666,7 +2692,7 @@ def _verify_fusion(graph: GraphOp, p: Plan, cap: int, verify: "bool | None") -> 
 
     if verify is not None and not isinstance(verify, bool):
         raise TilefishRuntimeError(f"verify= is True, False or None (the graph's tilefish.fusion(verify=...)), got {verify!r}")
-    return _fusion.verify_for_export(graph, _plan.bucket_combinations(p.dims), cap, verify)
+    return _fusion.verify_for_export(graph, p.buckets(), cap, verify)
 
 
 def _write_fusion_report(graph: GraphOp, directory: Any, checked: "dict[int, Any] | None") -> None:

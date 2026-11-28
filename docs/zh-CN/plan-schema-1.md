@@ -44,6 +44,7 @@ Python 包写入并读取本文档（`tilefish.plan`、`tilefish.runtime.export`
 | `buckets` | 每个 bucket 组合对应一项的列表（第 5 节），每项为 `{"values": {...}, "steps": [...]}`（第 7 节）。 |
 | `plan_digest` | 64 个小写十六进制数字（第 3 节）。 |
 | `roles`（可选） | 字符串 `"declared"`，当且仅当 graph 声明了哪些参数是输入、哪些是权重时出现（`@tilefish.graph(inputs=..., weights=...)`，第 6 节）。任何其他值都被拒绝。不作任何声明的 graph 的 plan 没有 `roles`，它和它的 digest 都与以往完全相同；早于该键的读取方（已发布的 crate 0.0.2、tilefish 0.0.4）拒绝带有它的 plan。 |
+| `bucket_mode`（可选） | 字符串 `"explicit"`，当且仅当 `buckets` 列出的是 `dims` 笛卡尔积的一个显式真子集时出现（耦合多维 bucket，第 5 节）。任何其他值都被拒绝。笛卡尔积 plan 省略 `bucket_mode`，它和它的 digest 都与以往完全相同；早于该键的读取方拒绝带有它的 plan。 |
 
 **整数是 JSON 整数**：在需要整数的位置，读取方拒绝 `2.0`、`1e3` 和 `true`（Python：`type(v) is int`）。
 
@@ -76,9 +77,10 @@ sha256( b"tilefish.plan-digest.v1\0" + canonical_json(body) ),   body = doc with
 
 ## 5. 维度、bucket 与形状表达式
 
-* `dims` 指定出现在任何形状中的每个维度。**bucket 组合** 是这些列表的笛卡尔积，名字排序（码点顺序），**第一个名字变化最慢**，每个列表升序：对 `{"B": [1, 2], "M": [32, 64]}`，组合依次为 `B1 M32`、`B1 M64`、`B2 M32`、`B2 M64`。`buckets` 中每个组合恰好有一项，按此顺序排列，`buckets[i].values` 是第 i 个组合的对象 `{name: size}`。
+* `dims` 指定出现在任何形状中的每个维度。没有 `bucket_mode` 时，**bucket 组合** 是这些列表的笛卡尔积，名字排序（码点顺序），**第一个名字变化最慢**，每个列表升序：对 `{"B": [1, 2], "M": [32, 64]}`，组合依次为 `B1 M32`、`B1 M64`、`B2 M32`、`B2 M64`。`buckets` 中每个组合恰好有一项，按此顺序排列，`buckets[i].values` 是第 i 个组合的对象 `{name: size}`。
+* **显式（耦合）bucket（`"bucket_mode": "explicit"`）。** 当 `bucket_mode` 为 `"explicit"` 时，`buckets` 列出的是 `dims` 笛卡尔积的一个非空真子集（至多 4096 项；`dims` 必须非空且 `len(buckets) < product(len(dims[k]))`）。每项的 `values` 将 `dims` 中的每个维度名映射到 `dims[k]` 中的整数；各项互不相同且按排序后的维度名字典序严格递增；且每个 `dims[k]` 中的每个值至少在某一项中出现过。当显式列表恰好等于 `dims` 的完整笛卡尔积时，写入方省略 `bucket_mode`。
 * （缓冲区的）**形状项** 是一个 >= 1 的 JSON 整数或一个字符串：一个 *维度表达式*，采用 manifest 形状的语法：整数、名字、`+`、`-`、`*`、`//`（精确整除）、一元 `-`、括号和 `cdiv(a, b)`，至多 512 个字符。Python 只写仿射形式（`"M"`、`"3*M"`、`"2*M + 3"`）。它必须只引用 `dims` 中的名字，并在每个组合下求值为 >= 1 的整数；不是“在该组合的取值下折叠为整数的仿射形式”的表达式被拒绝。
-* **调用时选择 bucket。** host 根据传给它的外部张量的尺寸绑定维度（每个外部张量的 `shape` 表达式都是方程；`3*M` 对上 192 得到 `M = 64`，不是整倍数的尺寸会被拒绝），与它绑定单次启动的维度完全相同。`dims` 中的每个名字都必须被绑定，且其值必须在它的列表中；否则调用以 kind `bucket` 被拒绝，什么都不运行。两个以不同方式绑定同一名字的外部张量被拒绝。
+* **调用时选择 bucket。** host 根据传给它的外部张量的尺寸绑定维度（每个外部张量的 `shape` 表达式都是方程；`3*M` 对上 192 得到 `M = 64`，不是整倍数的尺寸会被拒绝），与它绑定单次启动的维度完全相同。`dims` 中的每个名字都必须被绑定，且绑定得到的组合必须是 plan 的 `buckets` 之一；否则调用以 kind `bucket` 被拒绝，什么都不运行。两个以不同方式绑定同一名字的外部张量被拒绝。
 * **只有算子的 `Out` 参数提到的维度。** extern（外部 kernel）可以写一个张量，其某个维度在调用的任何参数中都没有（由设备标量生成的 `[B]` 掩码：manifest schema 3，第 7 节）。在 graph 中，这样的调用把它绑定到 graph 中作为同一个 `Dim` 的维度（名字、`divisible_by` 和 `buckets` 都相同）：plan 是按 graph 维度的每个 bucket 生成的，所以该步骤的 `Out` 缓冲区具有该 bucket 的尺寸，步骤从这个缓冲区绑定条目的维度，就像任何拿到其 `Out` 张量的启动一样（第 7.2 节）。没有这样维度的 graph 不能进行该调用（在调用处报 `TilefishTypeError`）。
 
 ## 6. 缓冲区与 arena

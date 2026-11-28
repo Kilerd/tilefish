@@ -65,10 +65,14 @@ const TOP_KEYS: [&str; 13] = [
     "buckets",
     "plan_digest",
 ];
-/// `"roles": "declared"` when the graph declares which parameters are inputs and which weights; absent, the roles were chosen from the shapes.
-const OPTIONAL_TOP_KEYS: [&str; 1] = ["roles"];
+/// Optional top-level keys:
+/// - `"roles": "declared"` when the graph declares which parameters are inputs and which weights; absent, the roles were chosen from the shapes.
+/// - `"bucket_mode": "explicit"` when `buckets` lists an explicit strict subset of the Cartesian product of `dims` (coupled multi-dim buckets).
+const OPTIONAL_TOP_KEYS: [&str; 2] = ["roles", "bucket_mode"];
 /// The one value of `roles`.
 const ROLES_DECLARED: &str = "declared";
+/// The one value of `bucket_mode`.
+const BUCKET_MODE_EXPLICIT: &str = "explicit";
 const BUFFER_KEYS: [&str; 6] = ["name", "role", "dtype", "shape", "offset", "bytes"];
 const STEP_KEYS: [&str; 3] = ["entry", "kind", "args"];
 /// A copy step has no entry (it launches no binary) and no workspace.
@@ -263,6 +267,7 @@ pub(crate) struct Inner {
     pub(crate) digest: String,
     pub(crate) reuse: bool,
     pub(crate) roles_declared: bool,
+    pub(crate) explicit_buckets: bool,
     pub(crate) arena_bytes: u64,
     pub(crate) dims: Vec<(String, Vec<u64>)>,
     pub(crate) buffers: Vec<PlanBuffer>,
@@ -444,6 +449,7 @@ fn combinations(dims: &[(String, Vec<u64>)]) -> Vec<Vec<(String, u64)>> {
 }
 
 /// What `validate` reads out of a valid document.
+#[derive(Debug)]
 struct Validated {
     version: String,
     graph: String,
@@ -451,6 +457,7 @@ struct Validated {
     manifest_digest: String,
     reuse: bool,
     roles_declared: bool,
+    explicit_buckets: bool,
     arena_bytes: u64,
     dims: Vec<(String, Vec<u64>)>,
     buffers: Vec<PlanBuffer>,
@@ -484,6 +491,16 @@ fn validate(doc: &Value, order: &KeyOrder) -> Check<Validated> {
         Some(other) => {
             return refuse(format!(
                 "roles is the string {ROLES_DECLARED:?} when present (the graph declares which parameters are inputs and which weights), got {}",
+                brief(other)
+            ));
+        }
+    };
+    let explicit_buckets = match top.get("bucket_mode") {
+        None => false,
+        Some(Value::String(s)) if s == BUCKET_MODE_EXPLICIT => true,
+        Some(other) => {
+            return refuse(format!(
+                "bucket_mode is the string {BUCKET_MODE_EXPLICIT:?} when present (buckets lists an explicit subset of the combinations of dims), got {}",
                 brief(other)
             ));
         }
@@ -645,16 +662,88 @@ fn validate(doc: &Value, order: &KeyOrder) -> Check<Validated> {
 
     // -- buckets (counted before they are listed: a document must not make a reader build a list of 10**30 combinations)
     let n_combos = dims.iter().try_fold(1u128, |acc, (_, v)| acc.checked_mul(v.len() as u128)).unwrap_or(u128::MAX);
-    if n_combos > MAX_BUCKETS {
-        return refuse(format!(
-            "dims have {n_combos} bucket combinations, more than the {MAX_BUCKETS} a plan may have"
-        ));
-    }
-    let buckets_doc = match top["buckets"].as_array() {
-        Some(list) if list.len() as u128 == n_combos => list,
-        _ => return refuse(format!("buckets must have one entry per combination of the dims ({n_combos}), in order")),
+    let (buckets_doc, combos) = if explicit_buckets {
+        let Some(list) = top["buckets"].as_array().filter(|l| !l.is_empty() && (l.len() as u128) <= MAX_BUCKETS)
+        else {
+            return refuse(format!("buckets must be a non-empty list of at most {MAX_BUCKETS} explicit bucket entries"));
+        };
+        if dims.is_empty() || (list.len() as u128) >= n_combos {
+            return refuse(
+                "bucket_mode 'explicit' requires a strict subset of the Cartesian product of dims (omit bucket_mode when every combination is listed)",
+            );
+        }
+        let mut sorted_dims: Vec<(&str, &[u64])> = dims.iter().map(|(n, vs)| (n.as_str(), vs.as_slice())).collect();
+        sorted_dims.sort_by(|a, b| a.0.cmp(b.0));
+        let mut seen: Vec<HashSet<u64>> = vec![HashSet::new(); sorted_dims.len()];
+        let mut parsed_combos: Vec<Vec<(String, u64)>> = Vec::with_capacity(list.len());
+        let mut prev_key: Option<Vec<u64>> = None;
+        for bucket in list {
+            let bucket = keys(bucket, "a bucket", &["values", "steps"], &[])?;
+            let Value::Object(values) = &bucket["values"] else {
+                return refuse(format!(
+                    "an explicit bucket's values must map every dim to an int in its dims list, got {}",
+                    brief(&bucket["values"])
+                ));
+            };
+            if values.len() != sorted_dims.len() {
+                return refuse(format!(
+                    "an explicit bucket's values must map every dim to an int in its dims list, got {}",
+                    brief(&bucket["values"])
+                ));
+            }
+            let mut key: Vec<u64> = Vec::with_capacity(sorted_dims.len());
+            let mut combo: Vec<(String, u64)> = Vec::with_capacity(sorted_dims.len());
+            for (idx, (name, allowed)) in sorted_dims.iter().enumerate() {
+                let Some(v) = values.get(*name).and_then(int_of).and_then(|n| u64::try_from(n).ok()) else {
+                    return refuse(format!(
+                        "an explicit bucket's values must map every dim to an int in its dims list, got {}",
+                        brief(&bucket["values"])
+                    ));
+                };
+                if allowed.binary_search(&v).is_err() {
+                    return refuse(format!(
+                        "an explicit bucket's values must map every dim to an int in its dims list, got {}",
+                        brief(&bucket["values"])
+                    ));
+                }
+                seen[idx].insert(v);
+                key.push(v);
+                combo.push(((*name).to_owned(), v));
+            }
+            if let Some(prev) = &prev_key
+                && key <= *prev
+            {
+                return refuse(format!(
+                    "explicit buckets must be unique and in strictly increasing lexicographic order, got {}",
+                    brief(&bucket["values"])
+                ));
+            }
+            prev_key = Some(key);
+            parsed_combos.push(combo);
+        }
+        for ((name, allowed), got) in sorted_dims.iter().zip(&seen) {
+            let unused: Vec<u64> = allowed.iter().copied().filter(|v| !got.contains(v)).collect();
+            if !unused.is_empty() {
+                return refuse(format!("dims.{name} lists value(s) {unused:?} that appear in no explicit bucket"));
+            }
+        }
+        (list, parsed_combos)
+    } else {
+        if n_combos > MAX_BUCKETS {
+            return refuse(format!(
+                "dims have {n_combos} bucket combinations, more than the {MAX_BUCKETS} a plan may have"
+            ));
+        }
+        let list = match top["buckets"].as_array() {
+            Some(list) if list.len() as u128 == n_combos => list,
+            _ => {
+                return refuse(format!(
+                    "buckets must have one entry per combination of the dims ({n_combos}), in order"
+                ));
+            }
+        };
+        (list, combinations(&dims))
     };
-    let combos = combinations(&dims);
     for (i, b) in buffers_doc.iter().enumerate() {
         let shape = b["shape"].as_array().expect("checked above");
         entries[i] =
@@ -663,20 +752,22 @@ fn validate(doc: &Value, order: &KeyOrder) -> Check<Validated> {
     let mut sizes = vec![0u128; buffers.len()];
     let mut shapes_by_bucket: Vec<Vec<Vec<usize>>> = Vec::with_capacity(combos.len());
     for (combo, bucket) in combos.iter().zip(buckets_doc) {
-        let bucket = keys(bucket, "a bucket", &["values", "steps"], &[])?;
-        let follows = match &bucket["values"] {
-            Value::Object(values) => {
-                values.len() == combo.len()
-                    && combo.iter().all(|(n, v)| values.get(n).and_then(int_of) == Some(*v as i64))
+        if !explicit_buckets {
+            let bucket = keys(bucket, "a bucket", &["values", "steps"], &[])?;
+            let follows = match &bucket["values"] {
+                Value::Object(values) => {
+                    values.len() == combo.len()
+                        && combo.iter().all(|(n, v)| values.get(n).and_then(int_of) == Some(*v as i64))
+                }
+                _ => false,
+            };
+            if !follows {
+                return refuse(format!(
+                    "the buckets must follow the combinations of the dims in order: expected {}, got {}",
+                    describe_values(combo),
+                    brief(&bucket["values"])
+                ));
             }
-            _ => false,
-        };
-        if !follows {
-            return refuse(format!(
-                "the buckets must follow the combinations of the dims in order: expected {}, got {}",
-                describe_values(combo),
-                brief(&bucket["values"])
-            ));
         }
         let mut shapes = Vec::with_capacity(buffers.len());
         for (i, b) in buffers.iter().enumerate() {
@@ -1016,6 +1107,7 @@ fn validate(doc: &Value, order: &KeyOrder) -> Check<Validated> {
         manifest_digest,
         reuse,
         roles_declared,
+        explicit_buckets,
         arena_bytes,
         dims,
         buffers,
@@ -1444,6 +1536,7 @@ impl LaunchPlan {
             manifest_digest,
             reuse,
             roles_declared,
+            explicit_buckets,
             arena_bytes,
             dims,
             buffers,
@@ -1460,6 +1553,7 @@ impl LaunchPlan {
                 digest,
                 reuse,
                 roles_declared,
+                explicit_buckets,
                 arena_bytes,
                 dims,
                 buffers,
@@ -1515,6 +1609,11 @@ impl LaunchPlan {
     /// the shapes (a fully static graph labels its inputs weights), and [`crate::PlanRun::bind_weights`] refuses the plan.
     pub fn roles_declared(&self) -> bool {
         self.inner.roles_declared
+    }
+
+    /// Whether `buckets` lists an explicit strict subset of the Cartesian product of `dims` (`"bucket_mode": "explicit"`).
+    pub fn explicit_buckets(&self) -> bool {
+        self.inner.explicit_buckets
     }
 
     /// The parameters of role `weight`, in the order of the graph's signature.
@@ -1620,5 +1719,78 @@ mod tests {
     fn a_refusal_quotes_at_most_a_thousand_characters() {
         let e = bad("x".repeat(5000)).to_string();
         assert!(e.len() < 1100 && e.contains("5000 characters in all"), "{e}");
+    }
+
+    fn explicit_plan_doc() -> Value {
+        let mut doc = serde_json::json!({
+            "schema": PLAN_SCHEMA,
+            "tilefish": "0.0.16",
+            "graph": "coupled",
+            "arch": "sm_103",
+            "manifest_digest": "0".repeat(64),
+            "dims": {"F": [64, 128], "Q": [2, 4]},
+            "bucket_mode": "explicit",
+            "reuse": false,
+            "arena_alignment": 256,
+            "arena_bytes": 0,
+            "buffers": [
+                {"name": "x", "role": "input", "dtype": "f32", "shape": ["F", 64], "offset": null, "bytes": 128 * 64 * 4},
+                {"name": "q", "role": "input", "dtype": "f32", "shape": ["Q", 64], "offset": null, "bytes": 4 * 64 * 4},
+                {"name": "out0", "role": "output", "dtype": "f32", "shape": ["F", 64], "offset": null, "bytes": 128 * 64 * 4},
+            ],
+            "outputs": ["out0"],
+            "buckets": [
+                {
+                    "values": {"F": 64, "Q": 2},
+                    "steps": [{"kind": "copy", "args": [{"name": "src", "binding": "x"}, {"name": "dst", "binding": "out0"}]}],
+                },
+                {
+                    "values": {"F": 128, "Q": 4},
+                    "steps": [{"kind": "copy", "args": [{"name": "src", "binding": "x"}, {"name": "dst", "binding": "out0"}]}],
+                },
+            ],
+            "plan_digest": "0".repeat(64),
+        });
+        doc["plan_digest"] = Value::from(plan_digest(&doc));
+        doc
+    }
+
+    #[test]
+    fn explicit_bucket_mode_validation_matches_spec() {
+        let doc = explicit_plan_doc();
+        let validated = validate(&doc, &KeyOrder::default()).unwrap();
+        assert!(validated.explicit_buckets);
+        assert_eq!(validated.buckets.len(), 2);
+
+        // unknown bucket_mode
+        let mut bad_mode = doc.clone();
+        bad_mode["bucket_mode"] = Value::from("cartesian");
+        assert!(validate(&bad_mode, &KeyOrder::default()).unwrap_err().to_string().contains("bucket_mode"));
+
+        // out-of-order buckets
+        let mut reversed = doc.clone();
+        reversed["buckets"].as_array_mut().unwrap().reverse();
+        assert!(validate(&reversed, &KeyOrder::default()).unwrap_err().to_string().contains("strictly increasing"));
+
+        // duplicate bucket
+        let mut dup = doc.clone();
+        let last = dup["buckets"][1].clone();
+        dup["buckets"].as_array_mut().unwrap().push(last);
+        assert!(validate(&dup, &KeyOrder::default()).unwrap_err().to_string().contains("strictly increasing"));
+
+        // unused dim value in dims
+        let mut unused = doc.clone();
+        unused["dims"]["F"] = serde_json::json!([64, 128, 256]);
+        assert!(validate(&unused, &KeyOrder::default()).unwrap_err().to_string().contains("appear in no explicit bucket"));
+
+        // full Cartesian with explicit flag is refused
+        let mut full = doc.clone();
+        full["buckets"] = serde_json::json!([
+            {"values": {"F": 64, "Q": 2}, "steps": doc["buckets"][0]["steps"].clone()},
+            {"values": {"F": 64, "Q": 4}, "steps": doc["buckets"][0]["steps"].clone()},
+            {"values": {"F": 128, "Q": 2}, "steps": doc["buckets"][1]["steps"].clone()},
+            {"values": {"F": 128, "Q": 4}, "steps": doc["buckets"][1]["steps"].clone()},
+        ]);
+        assert!(validate(&full, &KeyOrder::default()).unwrap_err().to_string().contains("strict subset"));
     }
 }

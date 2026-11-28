@@ -408,7 +408,10 @@ class GraphOp(Op):
     of a shared arena hands it to the next (``docs/en/plan-schema-1.md``, section 15.2).
 
     ``fusion`` is how the arithmetic traced in the body is planned (``@tilefish.graph(fusion=tilefish.fusion(...))``, :mod:`tilefish._fusion`), or
-    ``None``: the default, :func:`tilefish.fusion` with no arguments (exact, ``version=2``)."""
+    ``None``: the default, :func:`tilefish.fusion` with no arguments (exact, ``version=2``).
+
+    ``prune_weights`` drops parameters of role ``weight`` that no step of the plan reads (for graphs that share a full weight dictionary across
+    variants or conditional branches)."""
 
     kind = "graph"
 
@@ -422,6 +425,7 @@ class GraphOp(Op):
         param_roles: "dict[str, str] | None" = None,
         carried: "tuple[str, ...]" = (),
         fusion: Any = None,
+        prune_weights: bool = False,
     ) -> None:
         super().__init__(fn, name, signature)
         self.graph = graph
@@ -429,6 +433,7 @@ class GraphOp(Op):
         self.param_roles = param_roles
         self.carried = carried
         self.fusion = fusion
+        self.prune_weights = prune_weights
 
 
 class KernelOp(GraphOp):
@@ -623,7 +628,14 @@ def _carried_params(op: GraphOp, names: "tuple[str, ...] | None") -> "tuple[str,
 
 
 def _declare_graph(
-    fn: Callable[..., Any], name: str | None, outputs: Any, inputs: Any = None, weights: Any = None, carried: Any = None, fusion: Any = None
+    fn: Callable[..., Any],
+    name: str | None,
+    outputs: Any,
+    inputs: Any = None,
+    weights: Any = None,
+    carried: Any = None,
+    fusion: Any = None,
+    prune_weights: bool = False,
 ) -> GraphOp:
     from ._fusion import Fusion
 
@@ -631,6 +643,8 @@ def _declare_graph(
     nm = name or getattr(fn, "__name__", "?")
     if fusion is not None and not isinstance(fusion, Fusion):
         raise TilefishDeclarationError(f"graph '{nm}': fusion= takes tilefish.fusion(...), got {fusion!r}")
+    if not isinstance(prune_weights, bool):
+        raise TilefishDeclarationError(f"graph '{nm}': prune_weights= is True or False, got {prune_weights!r}")
     input_names, weight_names = _role_names(nm, "inputs", inputs), _role_names(nm, "weights", weights)
     carried_names = _role_names(nm, "carried", carried)
     if outputs is not None:
@@ -657,6 +671,7 @@ def _declare_graph(
     op.carried = _carried_params(op, carried_names)
     op.param_roles = _param_roles(op, input_names, weight_names)
     op.fusion = fusion
+    op.prune_weights = prune_weights
     return op
 
 
@@ -669,6 +684,7 @@ def graph(
     weights: "Sequence[str] | None" = None,
     carried: "Sequence[str] | None" = None,
     fusion: Any = None,
+    prune_weights: bool = False,
 ) -> Any:
     """``@tilefish.graph``: trace and type-check a model body.
 
@@ -688,11 +704,14 @@ def graph(
 
     ``fusion=tilefish.fusion(...)`` says how the arithmetic written in the body (``x * scale + bias``, casts, comparisons, math functions,
     reductions) is planned: grouped into regions, each a kernel tilefish generates, byte for byte the composition of one kernel per op
-    (``docs/en/rfcs/0001-plan-fusion.md``; :mod:`tilefish._fusion`). Without it the default applies, ``tilefish.fusion()``."""
+    (``docs/en/rfcs/0001-plan-fusion.md``; :mod:`tilefish._fusion`). Without it the default applies, ``tilefish.fusion()``.
+
+    ``prune_weights=True`` omits parameters of role ``weight`` that no step of the plan reads (and are not returned), so hosts only bind weights the
+    plan actually uses."""
     _check_decorator_arg("graph", fn)
     if fn is None:
-        return lambda f: _declare_graph(f, name, outputs, inputs, weights, carried, fusion)
-    return _declare_graph(fn, name, outputs, inputs, weights, carried, fusion)
+        return lambda f: _declare_graph(f, name, outputs, inputs, weights, carried, fusion, prune_weights)
+    return _declare_graph(fn, name, outputs, inputs, weights, carried, fusion, prune_weights)
 
 
 def kernel(

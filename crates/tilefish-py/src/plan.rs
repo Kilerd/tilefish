@@ -106,6 +106,11 @@ impl NativeLaunchPlan {
     }
 
     #[getter]
+    fn explicit_buckets(&self) -> bool {
+        self.inner.explicit_buckets()
+    }
+
+    #[getter]
     fn outputs(&self) -> Vec<String> {
         self.inner.outputs().to_vec()
     }
