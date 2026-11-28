@@ -3,10 +3,10 @@
 **English** | [简体中文](../../zh-CN/guide/locked-export.md)
 
 An export learns some facts from the device it runs on, and everything else is a function of the sources, the declarations and the toolchain. A
-**lock** records those facts once, on a GPU of the target device; a **locked export** then writes the same files byte for byte on a machine with no
-GPU, no CUDA driver and no torch, such as a CI runner or an image build, and fails when a file is not the lock's. The lock also says, for every
-operator, which implementation runs and what chose it: the declaration (`by_arch=`, `by_bucket=`, `algos=`), a rule of tilefish's, or a library's
-heuristic ([below](#what-chose-each-implementation-selections)).
+**lock** records those minimal device facts once, on a GPU of the target device; a **locked export** then writes the same files byte for byte on a
+machine with no GPU, no CUDA driver and no torch, such as a CI runner or an image build, and fails when a file is not the lock's. Every export also
+writes `selection.json` (which implementation runs for each operator and what chose it: `by_arch=`, `by_bucket=`, `algos=`, a rule of tilefish's, or
+a library's heuristic; [below](#what-chose-each-implementation-selectionjson)), and the lock holds that file by its sha256 without duplicating it.
 
 ```python
 # on a GPU of the target device, into an empty directory; once per device, and again whenever an implementation changes
@@ -29,11 +29,11 @@ lock (`arch=`, when given, must be the lock's). A plan set, one graph, and kerne
 |---|---|---|---|
 | the architecture | the device | every entry's `arch`, each plan's `arch` | `device.arch` |
 | the SM count | the device | each library entry's `sm_count` and `declaration_digest` | `device.sm_count` (`null` without library entries) |
-| a cuBLASLt algorithm (`cublaslt.gemm`, `gemm_bias`, `matmul`) | the heuristic, or an imported table, checked by `cublasLtMatmulAlgoCheck` | the entry's `algo` | `library.<stem>.algo` |
-| what a cuBLASLt algorithm is made of (its nine configuration attributes) | cuBLASLt, reading the pin back (`cublasLtMatmulAlgoConfigGetAttribute`) | `selection.json` | `selections.<op>.chosen[].config` |
-| the verification of a `cublaslt.matmul` pin | the pin, run on special operands | the entry's `contract` and `verification` | `library.<stem>.contract`, `.verification` |
-| a cuDNN pin (an engine and its knobs, or a legacy algorithm) | cuDNN's heuristic, or an imported table, checked | the entry's `pin` | `library.<stem>.pin` |
-| a canary (`cublaslt.matmul`, `cudnn.conv_fwd`) | the pin, run on operands made of a seed | the entry's `canary` | `library.<stem>.canary` |
+| a cuBLASLt algorithm (`cublaslt.gemm`, `gemm_bias`, `matmul`) | the heuristic, or an imported table, checked by `cublasLtMatmulAlgoCheck` | the entry's `algo` | `pins.<id>.algo` (referenced by `library.<op>.entries.<stem>`) |
+| what a cuBLASLt algorithm is made of (its nine configuration attributes) | cuBLASLt, reading the pin back (`cublasLtMatmulAlgoConfigGetAttribute`) | `selection.json` | `pins.<id>.config` (deduplicated once per distinct algorithm) |
+| the verification of a `cublaslt.matmul` pin | the pin, run on special operands | the entry's `contract` and `verification` | `library.<op>.entries.<stem>.contract`, `.verification` |
+| a cuDNN pin (an engine and its knobs, or a legacy algorithm) | cuDNN's heuristic, or an imported table, checked | the entry's `pin` | `pins.<id>` (referenced by `library.<op>.entries.<stem>.pin`) |
+| a canary (`cublaslt.matmul`, `cudnn.conv_fwd`) | the pin, run on operands made of a seed | the entry's `canary` | `library.<op>.entries.<stem>.canary` |
 | the cuBLASLt and cuDNN versions | the libraries | each entry's `cublaslt_version`, `cudnn_version` | `toolchain.cublaslt`, `toolchain.cudnn` |
 | the verification of the fused regions | each region run against its ops one by one | `<graph>.fusion.json`, each region's `verified` | `fusion.<graph>` |
 
@@ -48,35 +48,42 @@ three canaries), exported on a B300 MIG slice (sm_103, 30 SMs, Python 3.11) and 
 (Python 3.12, no torch, no CUDA driver) with the same Triton 3.5.1 and ptxas 12.9.86: 17 files, 0 differences, `selection.json` included, in 1.4 s
 from a cold build cache. Locked on an RTX 5090 (sm_120, 170 SMs) and exported from that lock on the same CPU-only machine: 17 files, 0 differences.
 
-## The lock file (`tilefish.lock.v2`)
+## The lock file (`tilefish.lock.v3`)
 
-Canonical JSON (sorted keys, one space of indent, a newline at the end), so a re-lock that changes nothing changes no byte, and its diff says what
-changed. Every field is required:
+Canonical compact-leaf JSON (sorted keys inside every map, one line per pin, stem, kernel and file, single-line leaf records, a newline at the end),
+so a re-lock that changes nothing changes no byte, and a diff stays small and readable even on large multi-bucket models. Every field is required:
 
 | field | what |
 |---|---|
-| `schema` | `"tilefish.lock.v2"` (`"tilefish.lock.v1"`, tilefish 0.0.14's, had no `selections` and `graphs`: it is refused, with a re-lock) |
+| `schema` | `"tilefish.lock.v3"` (`"tilefish.lock.v1"` and `"tilefish.lock.v2"` are refused, with a re-lock) |
 | `tilefish` | the version that wrote the export (the manifest and the plans name it, so a locked export needs the same) |
 | `device` | `{"arch": "sm_103", "sm_count": 30}`: the device the export ran on (`sm_count` is `null` when no library entry recorded it) |
 | `toolchain` | the versions the export recorded, each only when it has binaries or entries of it: `triton` and `ptxas` (the manifest's `toolchain` texts), `cublaslt` and `cudnn` (integers) |
-| `library` | per stem: `impl`, `declaration_digest` (the entry's: the declaration and the SM count), `workspace_bytes`, and the pin, `algo` (cuBLASLt, 128 hex digits) or `pin` (cuDNN); a `cublaslt.matmul` also has `contract` and `verification`; a canary is `canary` (`{"seed", "out_digest"}` or `{"seed", "y_digest"}`) |
-| `fusion` | per graph, the regions an export verified: `[{"region": the index of the region in the fusion report, "op": its kernel, "verified": what the report records}]` |
-| `kernels` | per stem: `cubin` (the file), `sha256` and `sha256_code` |
-| `selections` | per operator, what chose its implementation: the candidates its declaration offers, what this export took and who decided (next section) |
-| `graphs` | per graph, the operator each step runs, in order (`copy` and `memset` for those): `{"steps": [...]}` when every bucket runs the same, else `{"buckets": [{"values": [...], "steps": [...]}, ...]}` |
+| `pins` | deduplicated device pins keyed by content-addressed short IDs (`c:<hex>` for cuDNN pins, `g:<hex>` for cuBLASLt `{"algo", "config"}` pairs), so adding a new pin never renumbers existing ones |
+| `library` | grouped per operator: shared `impl`, `declaration_digest` and `workspace_bytes`, plus `entries` mapping each stem to a pin ID string (`cublaslt.gemm` / `gemm_bias`) or a single-line object with `pin` and per-stem `canary` / `contract` / `verification` |
+| `fusion` | per graph, the regions an export verified: `[{"op": its kernel, "region": the index of the region in the fusion report, "verified": what the report records}]` |
+| `kernels` | per stem (one line each): `cubin` (the file), `sha256` and `sha256_code` |
 | `digests` | `manifest` (the manifest's digest), `plans` (each plan's digest, by graph) and, for a plan set, `set`: the pins the hosts take |
-| `files` | the sha256 of every file of the directory, by its path (`trace/` is left out, as it is outside every digest) |
+| `files` | the sha256 of every file of the directory, by its path (`trace/` is left out, as it is outside every digest; `selection.json` is included) |
 
 `write_lock` refuses a directory that is not one export of one device: entries of two architectures, two toolchains or two SM counts, a file an export
 does not write, entries or a fusion report no plan of the directory has (left by an export of another graph into it), a fusion report whose regions were
 not verified (an export made off the device warns and records `skipped`; export on the device, or with `verify=False`), a directory without
 `selection.json` (an older export's) or whose `selection.json` does not describe the manifest next to it, and a CuTe DSL kernel (below).
 
-## What chose each implementation: `selections`
+The `tilefish-lock` CLI inspects and compares lock files without loading CUDA or torch:
 
-A declaration says which implementation runs, or leaves it to tilefish. `selections` has one record per **choice point**: an extern (one record for an
-extern declared `by_arch=`, whatever implementation runs), a kernel tilefish generated (a `@tilefish.kernel`, a fused region, a copy, an extern with an
-epilogue hook), and a library declaration. A record has:
+```bash
+tilefish-lock write build/sm_103 locks/sm_103.lock.json
+tilefish-lock inspect locks/sm_103.lock.json
+tilefish-lock diff locks/old.lock.json locks/new.lock.json
+```
+
+## What chose each implementation: `selection.json`
+
+A declaration says which implementation runs, or leaves it to tilefish. Every export writes `selection.json` next to the manifest with one record per
+**choice point**: an extern (one record for an extern declared `by_arch=`, whatever implementation runs), a kernel tilefish generated (a
+`@tilefish.kernel`, a fused region, a copy, an extern with an epilogue hook), and a library declaration. A record has:
 
 * `candidates`: what the declaration offers, as declared. For an extern, each implementation (`"declared"` for an extern of one; under `by_arch=`
   its key, `sm_120`, a name or `fallback`) with its `kernel` (`triton module:function`, `gluon module:function`, a prebuilt binary's kind, symbol and
@@ -147,29 +154,30 @@ selection then reads `algos`.
 
 **`selection.json`.** Every export writes, next to the manifest, the selections of what it built, by architecture (`{"schema":
 "tilefish.selection.v1", "selections": {"sm_103": {...}}}`), merged by operator into a file that is there, as the manifest is. It is outside every
-digest, and no host reads it: the manifest, the plans, every digest and every cubin are the same with it as without it. `write_lock` copies the
-selections of the lock's architecture into the lock, holding them to the manifest (every entry in the selection of its operator, once; a library
-entry's `chosen_by` and cuDNN pin as the entry records them), and the lock's `files` hold the file.
+digest, and no host reads it: the manifest, the plans, every digest and every cubin are the same with it as without it. `write_lock` verifies
+`selection.json` against the manifest, deduplicates only the device-read cuBLASLt nine-attribute configurations into `pins`, and pins the full
+`selection.json` file by its sha256 in `files`.
 
 ## What a locked export checks, in order
 
-1. The lock reads strictly (no duplicate key, every field typed); `arch=` is the lock's; the tilefish, Triton and ptxas versions are the lock's (the
-   ptxas Triton compiles with, `TRITON_PTXAS_PATH`, or for an export of prebuilt PTX only, `TILEFISH_PTXAS_PATH`).
-2. Each library step takes the lock's record of its stem, whose `declaration_digest` must be the declaration's on a device of the lock's SM count (an
-   operator, option or bucket that changed is refused); a `cublaslt.matmul` declared `contract="measured-exact"` is refused a `binary-defined` pin,
-   and one with a canary (the default) needs the lock's canary, as an export does; the entry it makes must pass every rule a manifest reader has
-   (section 9 of `docs/en/manifest-schema-3.md`). **No heuristic is asked, no library is loaded, nothing runs on a device, with a device or without one.**
+1. The lock reads strictly (no duplicate key, every field typed, every pin ID referenced and matching its library kind); `arch=` is the lock's; the
+   tilefish, Triton and ptxas versions are the lock's (the ptxas Triton compiles with, `TRITON_PTXAS_PATH`, or for an export of prebuilt PTX only,
+   `TILEFISH_PTXAS_PATH`).
+2. Each library step takes the lock's record of its stem (`library.<op>.entries.<stem>` + `pins.<id>`), whose `declaration_digest` must be the
+   declaration's on a device of the lock's SM count (an operator, option or bucket that changed is refused); a `cublaslt.matmul` declared
+   `contract="measured-exact"` is refused a `binary-defined` pin, and one with a canary (the default) needs the lock's canary, as an export does; the
+   entry it makes must pass every rule a manifest reader has (section 9 of `docs/en/manifest-schema-3.md`). **No heuristic is asked, no library is
+   loaded, nothing runs on a device, with a device or without one.**
 3. Each fused region the export would verify (the graph's `verify`, or `verify=`) takes the lock's record of it.
 4. Each binary is built and held to `kernels.<stem>` (its toolchain, then its `sha256`, saying whether the machine code differs) before anything is written.
-5. What chose each implementation is made again from the declarations, a cuBLASLt configuration from the declaration's table when it gives one as
-   the nine attributes, else from the lock (cuBLASLt cannot be asked), and held to `selections`, field by field, before anything is written: a
-   declaration that changed, or a lock edited by hand, is refused naming the field (`says at selections.lk_rows.chosen[0].chosen_by ...`).
-6. The files are written as an export writes them, and every file of the directory is held to `files`: a missing file, a file of other bytes (the cubins
-   first, then the manifest, then the rest) and a file the lock does not have (export into an empty directory) are refused. The files a refusal at this
-   step leaves are there to be compared with the export on the GPU; do not ship them.
-7. The directory, locked again, gives the lock itself: the digests a host is told to pin, the binaries' `sha256_code`, the pins, the regions' records,
-   the selections and what each step runs are what the files say, so a lock edited by hand where no file shows it is refused too (a heuristic's
-   `config` edited alone makes a `selection.json` of other bytes).
+5. `selection.json` is rebuilt from the declarations (taking cuBLASLt nine-attribute configurations from the declaration's table when declared—refusing
+   any mismatch with `pins.<id>.config`—else from `pins.<id>.config` in the lock).
+6. The files are written as an export writes them, and every file of the directory is held to `files` (`selection.json` included): a missing file, a
+   file of other bytes (the cubins first, then the manifest, then the rest) and a file the lock does not have (export into an empty directory) are
+   refused. The files a refusal at this step leaves are there to be compared with the export on the GPU; do not ship them.
+7. The directory, locked again, gives the lock itself: the digests a host is told to pin, the binaries' `sha256_code`, the deduplicated pins and the
+   regions' records are what the files say, so a lock edited by hand where no file shows it is refused too (a heuristic's `config` edited alone makes a
+   `selection.json` of other bytes).
 
 A stem, a region or a binary the lock does not have is refused with **re-lock on a GPU of the target device**: there is no fallback to a heuristic.
 

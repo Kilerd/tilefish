@@ -365,15 +365,8 @@ def declared_row(spec: Any, arch: str, sm_count: int, version: int) -> "dict[str
 
 def config_for(lock: Any = None) -> Any:
     """``config_of`` of :func:`records`. Without a lock (an export on the device): what cuBLASLt reads back from the pin, which must be the
-    declared configuration when a table declares one. With ``lock`` (a locked export, no device): the declared configuration, else the lock's
-    record of the entry, else a refusal."""
-    recorded: "dict[str, Any]" = {}
-    if lock is not None:
-        for name, rec in lock.doc["selections"].items():
-            for g in rec["chosen"]:
-                if "config" in g:
-                    for stem in g["entries"]:
-                        recorded[stem] = g["config"]
+    declared configuration when a table declares one. With ``lock`` (a locked export, no device): the declared configuration (verified against the
+    lock's ``pins``), else the lock's recorded configuration for the pin, else a refusal."""
 
     def config_of(spec: Any, built: Any) -> "dict[str, int]":
         row = declared_row(spec, built.arch, built.sm_count, built.cublaslt_version)
@@ -385,14 +378,20 @@ def config_for(lock: Any = None) -> Any:
                     "the selection would not say what runs. Declare the configuration cuBLASLt reads back (or the algorithm's 128 hex digits)"
                 )
             return got
+        recorded = lock.algo_config(built.algo)
         if row is not None:
+            if recorded is not None and recorded != row:
+                raise TilefishLockError(
+                    f"the lock {lock.path!r} records cuBLASLt configuration {recorded} for '{spec.stem}', and the declaration's algos= table gives "
+                    f"{row}: the table changed or the lock was edited by hand; re-lock on a GPU of the target device (export there, then tilefish.runtime.write_lock)"
+                )
             return row
-        if spec.stem not in recorded:
+        if recorded is None:
             raise TilefishLockError(
-                f"the lock {lock.path!r} has no configuration of the cuBLASLt pin of '{spec.stem}' in its selections; re-lock on a GPU of the target "
+                f"the lock {lock.path!r} has no configuration of the cuBLASLt pin of '{spec.stem}' in its pins; re-lock on a GPU of the target "
                 "device (export there, then tilefish.runtime.write_lock)"
             )
-        return dict(recorded[spec.stem])
+        return recorded
 
     return config_of
 
@@ -435,32 +434,6 @@ def write(directory: "str | pathlib.Path", cap: int, recs: "dict[str, Any]") -> 
     merged.update(recs)
     doc["selections"][arch] = dict(sorted(merged.items()))
     write_file(directory / FILE_NAME, dumps(doc))
-
-
-def check_against_lock(recs: "dict[str, Any]", lock: Any) -> None:
-    """A locked export's selections, made from the declarations, must be the lock's (before anything is written): the declarations chose what the
-    lock says, and a lock edited by hand where the declarations show it is refused."""
-    from .aot import _first_difference, _show
-
-    want = lock.doc["selections"]
-    for name in sorted(set(recs) | set(want)):
-        if name not in want:
-            raise TilefishLockError(
-                f"the export selects an implementation of '{name}', and the lock {lock.path!r} has no selection of it: the lock is of other operators, or "
-                "this one is new; re-lock on a GPU of the target device (export there, then tilefish.runtime.write_lock)"
-            )
-        if name not in recs:
-            raise TilefishLockError(
-                f"the lock {lock.path!r} has a selection of '{name}', which this export does not build: the lock is of other operators (or of other "
-                "options); re-lock on a GPU of the target device (export there, then tilefish.runtime.write_lock)"
-            )
-        found = _first_difference(want[name], recs[name], f"selections.{name}")
-        if found is not None:
-            path, w, g = found
-            raise TilefishLockError(
-                f"the lock {lock.path!r} says at {path} {_show(w)}, and the declarations give {_show(g)}: what chose the implementation is not what the "
-                "lock was made of (a declaration changed, or the lock was edited by hand); if the change is meant, re-lock on a GPU of the target device"
-            )
 
 
 __all__ = ["FILE_NAME", "SCHEMA", "config_for", "made_by", "read", "records", "write"]

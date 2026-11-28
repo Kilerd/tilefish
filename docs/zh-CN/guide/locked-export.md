@@ -2,7 +2,7 @@
 
 [English](../../en/guide/locked-export.md) | **简体中文**
 
-一次导出会从它运行的设备上得知一些事实，其余的一切都是源码、声明和工具链的函数。**lock（锁定表）** 在目标设备的一块 GPU 上把这些事实记录一次；之后 **锁定导出（locked export）** 在一台没有 GPU、没有 CUDA 驱动、也没有 torch 的机器上（例如 CI runner 或镜像构建）逐字节一致地写出同样的文件，某个文件不是 lock 中记录的那个时就失败。lock 还为每个算子说明运行的是哪个实现、是什么选择了它：声明（`by_arch=`、`by_bucket=`、`algos=`）、tilefish 的一条规则，或者某个库的启发式（[见下文](#什么选择了每个实现selections)）。
+一次导出会从它运行的设备上得知一些事实，其余的一切都是源码、声明和工具链的函数。**lock（锁定表）** 在目标设备的一块 GPU 上把这些最小设备事实记录一次；之后 **锁定导出（locked export）** 在一台没有 GPU、没有 CUDA 驱动、也没有 torch 的机器上（例如 CI runner 或镜像构建）逐字节一致地写出同样的文件，某个文件不是 lock 中记录的那个时就失败。每次导出还会写出 `selection.json`（为每个算子说明运行的是哪个实现、是什么选择了它：`by_arch=`、`by_bucket=`、`algos=`、tilefish 的一条规则，或库的启发式；[见下文](#什么选择了每个实现selectionjson)），lock 通过 sha256 约束该文件而不在 lock 内重复拷贝。
 
 ```python
 # on a GPU of the target device, into an empty directory; once per device, and again whenever an implementation changes
@@ -22,39 +22,46 @@ s.digest   # the lock's digests.set: the pin the hosts load the plans with
 |---|---|---|---|
 | 架构 | 设备 | 每个条目的 `arch`、每个 plan 的 `arch` | `device.arch` |
 | SM（流式多处理器）数 | 设备 | 每个库条目的 `sm_count` 和 `declaration_digest` | `device.sm_count`（没有库条目时为 `null`） |
-| 一个 cuBLASLt 算法（`cublaslt.gemm`、`gemm_bias`、`matmul`） | 启发式，或一张导入的表，由 `cublasLtMatmulAlgoCheck` 检查 | 条目的 `algo` | `library.<stem>.algo` |
-| 一个 cuBLASLt 算法由什么构成（它的九个配置属性） | cuBLASLt 读回这个 pin（`cublasLtMatmulAlgoConfigGetAttribute`） | `selection.json` | `selections.<op>.chosen[].config` |
-| 一个 `cublaslt.matmul` pin（固定）的验证 | 在特殊操作数上运行这个 pin | 条目的 `contract` 和 `verification` | `library.<stem>.contract`、`.verification` |
-| 一个 cuDNN pin（一个 engine 及其 knob，或一个 legacy 算法） | cuDNN 的启发式，或一张导入的表，并经过检查 | 条目的 `pin` | `library.<stem>.pin` |
-| 一个 canary（哨兵值；`cublaslt.matmul`、`cudnn.conv_fwd`） | 在由种子生成的操作数上运行这个 pin | 条目的 `canary` | `library.<stem>.canary` |
+| 一个 cuBLASLt 算法（`cublaslt.gemm`、`gemm_bias`、`matmul`） | 启发式，或一张导入的表，由 `cublasLtMatmulAlgoCheck` 检查 | 条目的 `algo` | `pins.<id>.algo`（由 `library.<op>.entries.<stem>` 引用） |
+| 一个 cuBLASLt 算法由什么构成（它的九个配置属性） | cuBLASLt 读回这个 pin（`cublasLtMatmulAlgoConfigGetAttribute`） | `selection.json` | `pins.<id>.config`（每个不同算法只去重保存一次） |
+| 一个 `cublaslt.matmul` pin（固定）的验证 | 在特殊操作数上运行这个 pin | 条目的 `contract` 和 `verification` | `library.<op>.entries.<stem>.contract`、`.verification` |
+| 一个 cuDNN pin（一个 engine 及其 knob，或一个 legacy 算法） | cuDNN 的启发式，或一张导入的表，并经过检查 | 条目的 `pin` | `pins.<id>`（由 `library.<op>.entries.<stem>.pin` 引用） |
+| 一个 canary（哨兵值；`cublaslt.matmul`、`cudnn.conv_fwd`） | 在由种子生成的操作数上运行这个 pin | 条目的 `canary` | `library.<op>.entries.<stem>.canary` |
 | cuBLASLt 和 cuDNN 的版本 | 这两个库 | 每个条目的 `cublaslt_version`、`cudnn_version` | `toolchain.cublaslt`、`toolchain.cudnn` |
 | 融合区域的验证 | 每个区域与其算子逐个运行的结果对比 | `<graph>.fusion.json`，每个区域的 `verified` | `fusion.<graph>` |
 
 其余的都不需要设备。Triton 针对一个架构做提前编译（Triton 和 Gluon kernel、生成的 kernel 和融合区域），`ptxas` 汇编预构建的 PTX，预构建的 cubin 原样使用；plan（步骤、缓冲区、arena（内存池）、workspace（工作区）：声明的 `workspace_bytes` 和 Triton 报告的全局 scratch）、每个 bucket（分桶）的 warp（线程束）数（`by_bucket=`）、TF32 保护和 SASS 断言（`nvdisasm`，即 `tilefish[sass]` extra）都由声明和二进制文件得出，是什么选择了每个实现（`selection.json`）也是如此，只有 cuBLASLt pin 的配置例外，它由 cuBLASLt 读回。实测：`python/tests/locked_graphs.py` 的 plan set（一个生成的 kernel、一个 Triton extern、一个 Gluon extern、一个预构建的 PTX 和 cubin、一个已 pin 的 cuBLASLt GEMM（通用矩阵乘）、一个带 epilogue（尾部）的 `cublaslt.matmul`、一个 cuDNN 卷积、两个融合区域、一个全局 scratch 是 plan 的 workspace 的 kernel、一个每个架构一个实现且每个 bucket 一种配置的 extern、每个 graph 两个 bucket、三个 canary），在一块 B300 MIG 切片（sm_103，30 个 SM，Python 3.11）上导出并锁定，然后在一台只有 CPU 的机器（Python 3.12，没有 torch，没有 CUDA 驱动）上用同样的 Triton 3.5.1 和 ptxas 12.9.86 按 lock 导出：17 个文件，0 处差异，包括 `selection.json`，构建缓存为空时用时 1.4 秒。在一块 RTX 5090（sm_120，170 个 SM）上锁定，再在同一台只有 CPU 的机器上按该 lock 导出：17 个文件，0 处差异。
 
-## lock 文件（`tilefish.lock.v2`）
+## lock 文件（`tilefish.lock.v3`）
 
-规范化 JSON（键排序，缩进一个空格，末尾一个换行），所以一次什么都没改变的重新锁定（re-lock）不会改变一个字节，它的 diff 说明了改变了什么。每个字段都是必需的：
+规范化紧凑叶节点 JSON（每个映射内按键排序，每条 pin、stem、kernel 和文件占一行，叶级对象单行输出，末尾一个换行），所以什么都没改变的重新锁定不会改变一个字节，即便在多 bucket 的大型模型上 diff 也精简可读。每个字段都是必需的：
 
 | 字段 | 内容 |
 |---|---|
-| `schema` | `"tilefish.lock.v2"`（`"tilefish.lock.v1"` 是 tilefish 0.0.14 的格式，没有 `selections` 和 `graphs`：它会被拒绝，并提示重新锁定） |
+| `schema` | `"tilefish.lock.v3"`（`"tilefish.lock.v1"` 与 `"tilefish.lock.v2"` 会被拒绝，并提示重新锁定） |
 | `tilefish` | 写出这次导出的版本（manifest 和 plan 中记有它，所以锁定导出需要同一个版本） |
 | `device` | `{"arch": "sm_103", "sm_count": 30}`：导出运行所在的设备（没有库条目记录 SM 数时，`sm_count` 为 `null`） |
 | `toolchain` | 导出记录的版本，每一项只在有它的二进制文件或条目时出现：`triton` 和 `ptxas`（manifest 的 `toolchain` 文本），`cublaslt` 和 `cudnn`（整数） |
-| `library` | 每个 stem：`impl`、`declaration_digest`（条目的：声明和 SM 数）、`workspace_bytes`，以及 pin：`algo`（cuBLASLt，128 个十六进制数字）或 `pin`（cuDNN）；`cublaslt.matmul` 还有 `contract` 和 `verification`；canary 是 `canary`（`{"seed", "out_digest"}` 或 `{"seed", "y_digest"}`） |
-| `fusion` | 每个 graph 中导出验证过的区域：`[{"region": 区域在融合报告中的下标, "op": 它的 kernel, "verified": 报告记录的内容}]` |
-| `kernels` | 每个 stem：`cubin`（文件）、`sha256` 和 `sha256_code` |
-| `selections` | 每个算子：是什么选择了它的实现：其声明提供的候选、这次导出取了哪个以及由谁决定（见下一节） |
-| `graphs` | 每个 graph：每个步骤按顺序运行的算子（copy 和 memset 步骤为 `copy` 和 `memset`）：每个 bucket 运行的都一样时为 `{"steps": [...]}`，否则为 `{"buckets": [{"values": [...], "steps": [...]}, ...]}` |
+| `pins` | 去重后的设备 pin 字典，以内容寻址短 ID 为键（cuDNN pin 为 `c:<hex>`，cuBLASLt `{"algo", "config"}` 为 `g:<hex>`），新增 pin 不会导致既有 ID 重编号 |
+| `library` | 按算子分组：共享的 `impl`、`declaration_digest` 和 `workspace_bytes`，以及 `entries` 把每个 stem 映射为一个 pin ID 字符串（`cublaslt.gemm` / `gemm_bias`）或单行对象（含 `pin` 与按 stem 变化的 `canary` / `contract` / `verification`） |
+| `fusion` | 每个 graph 中导出验证过的区域：`[{"op": 它的 kernel, "region": 区域在融合报告中的下标, "verified": 报告记录的内容}]` |
+| `kernels` | 每个 stem 一行：`cubin`（文件）、`sha256` 和 `sha256_code` |
 | `digests` | `manifest`（manifest 的 digest（摘要））、`plans`（每个 plan 的 digest，按 graph），以及 plan set 的 `set`：各 host（宿主）使用的 pin |
-| `files` | 目录中每个文件的 sha256，按路径（不包括 `trace/`，因为它在所有 digest 之外） |
+| `files` | 目录中每个文件的 sha256，按路径（不包括 `trace/`，因为它在所有 digest 之外；包含 `selection.json`） |
 
 `write_lock` 会拒绝不是一个设备的一次导出的目录：两种架构、两套工具链或两个 SM 数的条目，导出不会写出的文件，目录中没有 plan 对应的条目或融合报告（由另一个 graph 导出到该目录时遗留下来），区域未经验证的融合报告（不在设备上做的导出会发出警告并记录 `skipped`；请在设备上导出，或者用 `verify=False`），没有 `selection.json` 的目录（较早的导出）或其 `selection.json` 与旁边的 manifest 不符的目录，以及 CuTe DSL kernel（见下文）。
 
-## 什么选择了每个实现：`selections`
+`tilefish-lock` 命令行工具无需 CUDA 或 torch 即可生成、查看和对比 lock 文件：
 
-声明会说明运行哪个实现，或者把它交给 tilefish。`selections` 为每个**选择点**记录一条：一个 extern（用 `by_arch=` 声明的 extern 只记一条，无论运行哪个实现）、一个由 tilefish 生成的 kernel（`@tilefish.kernel`、融合区域、拷贝、在 epilogue hook（钩子）中带有区域的 extern），以及一个库声明。每条记录有：
+```bash
+tilefish-lock write build/sm_103 locks/sm_103.lock.json
+tilefish-lock inspect locks/sm_103.lock.json
+tilefish-lock diff locks/old.lock.json locks/new.lock.json
+```
+
+## 什么选择了每个实现：`selection.json`
+
+声明会说明运行哪个实现，或者把它交给 tilefish。每次导出都会在 manifest 旁边写出 `selection.json`，为每个**选择点**记录一条：一个 extern（用 `by_arch=` 声明的 extern 只记一条，无论运行哪个实现）、一个由 tilefish 生成的 kernel（`@tilefish.kernel`、融合区域、拷贝、在 epilogue hook（钩子）中带有区域的 extern），以及一个库声明。每条记录有：
 
 * `candidates`：声明所提供的东西，按声明的样子。对 extern：每个实现（只有一个实现的 extern 为 `"declared"`；在 `by_arch=` 下为它的键：`sm_120`、一个名字或 `fallback`），包括它的 `kernel`（`triton module:function`、`gluon module:function`，或预构建二进制文件的种类、符号和 sha256）、它的 `launch`（grid、warp 数、stage 数、每个 const 参数的值）、它所 `for` 的架构，以及它的 `by_bucket` 配置和各自的 bucket。对生成的 kernel：是什么生成了它。对库声明：它导入的表（`algos`），或者启发式的姿态（posture）以及它被询问的内容（workspace 上限、split-K（K 维切分））。
 * `chosen`：这次导出取了什么，取了同样东西的 bucket 放在一起：`at`（这些 bucket，或 `every call`）、所取的 `candidate`、`chosen_by`、有配置时的配置（`config`：`by_bucket` 配置或生成的 kernel 每个 bucket 的 warp 数，均为文本；对 cuBLASLt pin，是它的九个属性，即 `AlgoTable` 一行的形式；`pin`：带有 knob 名字的 cuDNN pin），以及它生成的 `entries`（stem）。
@@ -111,17 +118,17 @@ s.digest   # the lock's digests.set: the pin the hosts load the plans with
 
 由启发式选择的 `config` 是 `AlgoTable` 一行的形式：要让这个选择成为代码的选择，把它写进声明（`algos=`），之后 selection 就为 `algos`。
 
-**`selection.json`。** 每次导出都会在 manifest 旁边按架构写出它所构建内容的 selections（`{"schema": "tilefish.selection.v1", "selections": {"sm_103": {...}}}`），并像 manifest 一样按算子合并进已有的文件。它在所有 digest 之外，也没有 host 读取它：有它没它，manifest、plan、每个 digest 和每个 cubin 都一样。`write_lock` 把 lock 所属架构的 selections 复制进 lock，并与 manifest 对照（每个条目都在其算子的 selection 中，且只出现一次；库条目的 `chosen_by` 和 cuDNN pin 与条目记录的一致），lock 的 `files` 也覆盖这个文件。
+**`selection.json`。** 每次导出都会在 manifest 旁边按架构写出它所构建内容的 selections（`{"schema": "tilefish.selection.v1", "selections": {"sm_103": {...}}}`），并像 manifest 一样按算子合并进已有的文件。它在所有 digest 之外，也没有 host 读取它：有它没它，manifest、plan、每个 digest 和每个 cubin 都一样。`write_lock` 会校验 `selection.json` 与 manifest 的一致性，仅把设备读回的 cuBLASLt 九属性配置去重写入 `pins`，并在 `files` 中用 sha256 锁定完整的 `selection.json` 文件。
 
 ## 锁定导出按顺序检查什么
 
-1. lock 被严格读取（没有重复的键，每个字段都有类型）；`arch=` 是 lock 的架构；tilefish、Triton 和 ptxas 的版本是 lock 的版本（Triton 编译所用的 ptxas，即 `TRITON_PTXAS_PATH`，或者对只有预构建 PTX 的导出，`TILEFISH_PTXAS_PATH`）。
-2. 每个库步骤取 lock 中它的 stem 的记录，其 `declaration_digest` 必须是该声明在一个 SM 数与 lock 相同的设备上的 digest（改变了的算子、选项或 bucket 会被拒绝）；声明了 `contract="measured-exact"` 的 `cublaslt.matmul` 会拒绝一个 `binary-defined` 的 pin，带 canary 的（默认如此）需要 lock 中的 canary，与导出一样；由它生成的条目必须通过 manifest 读取方的每一条规则（`docs/zh-CN/manifest-schema-3.md` 第 9 节）。**不询问任何启发式，不加载任何库，不在设备上运行任何东西，无论有没有设备。**
+1. lock 被严格读取（没有重复的键，每个字段都有类型，每个 pin ID 均被引用且与库类型匹配）；`arch=` 是 lock 的架构；tilefish、Triton 和 ptxas 的版本是 lock 的版本（Triton 编译所用的 ptxas，即 `TRITON_PTXAS_PATH`，或者对只有预构建 PTX 的导出，`TILEFISH_PTXAS_PATH`）。
+2. 每个库步骤取 lock 中它的 stem 的记录（`library.<op>.entries.<stem>` + `pins.<id>`），其 `declaration_digest` 必须是该声明在一个 SM 数与 lock 相同的设备上的 digest（改变了的算子、选项或 bucket 会被拒绝）；声明了 `contract="measured-exact"` 的 `cublaslt.matmul` 会拒绝一个 `binary-defined` 的 pin，带 canary 的（默认如此）需要 lock 中的 canary，与导出一样；由它生成的条目必须通过 manifest 读取方的每一条规则（`docs/zh-CN/manifest-schema-3.md` 第 9 节）。**不询问任何启发式，不加载任何库，不在设备上运行任何东西，无论有没有设备。**
 3. 导出会验证的每个融合区域（graph 的 `verify`，或 `verify=`）取 lock 中对它的记录。
 4. 每个二进制文件构建出来后，在写出任何东西之前，先与 `kernels.<stem>` 对照（先比工具链，再比 `sha256`，并说明机器码是否不同）。
-5. 是什么选择了每个实现，会由声明重新得出（cuBLASLt 配置：声明的表以九个属性给出时取自该表，否则取自 lock，因为无法询问 cuBLASLt），并在写出任何东西之前逐个字段地与 `selections` 对照：改变了的声明，或手工编辑过的 lock，会被拒绝，并指出该字段（`says at selections.lk_rows.chosen[0].chosen_by ...`）。
-6. 文件按导出的方式写出，目录中的每个文件都与 `files` 对照：缺少的文件、字节不同的文件（先是 cubin，然后是 manifest，然后是其余的）以及 lock 中没有的文件（请导出到一个空目录）都会被拒绝。在这一步被拒绝时留下的文件用于与 GPU 上的导出做比较；不要发布它们。
-7. 对该目录重新锁定，得到的就是这个 lock 本身：要求 host pin 的 digest、二进制文件的 `sha256_code`、各 pin、各区域的记录、selections 以及每个步骤运行什么，都与文件所说的一致，所以手工编辑了 lock 而没有任何文件体现出来的情况也会被拒绝（只编辑启发式的 `config` 会使 `selection.json` 的字节不同）。
+5. 根据声明重新生成 `selection.json`（cuBLASLt 九属性配置：声明的表给出时取自该表并核对 `pins.<id>.config`，否则取自 lock 的 `pins.<id>.config`）。
+6. 文件按导出的方式写出，目录中的每个文件（包括 `selection.json`）都与 `files` 对照：缺少的文件、字节不同的文件（先是 cubin，然后是 manifest，然后是其余的）以及 lock 中没有的文件（请导出到一个空目录）都会被拒绝。在这一步被拒绝时留下的文件用于与 GPU 上的导出做比较；不要发布它们。
+7. 对该目录重新锁定，得到的就是这个 lock 本身：要求 host pin 的 digest、二进制文件的 `sha256_code`、去重后的各 pin 以及各区域的记录，都与文件所说的一致，所以手工编辑了 lock 而没有任何文件体现出来的情况也会被拒绝（只编辑启发式的 `config` 会使 `selection.json` 的字节不同）。
 
 lock 中没有的 stem、区域或二进制文件会被拒绝，并提示 **在目标设备的 GPU 上重新锁定**：不会回退到启发式。
 
