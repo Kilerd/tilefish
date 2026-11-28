@@ -124,7 +124,7 @@ impl WeightArenaBuilder {
     /// * `"{name}__scale"`: block scale tensor (`u8` for `ue8m0`, `e4m3` for `NVFP4`). When `format.scale_layout` is
     ///   [`ScaleLayout::CublasLt128x4`], `scales` may be passed either in unpadded row-major `[rows, k_blocks]` form (automatically swizzled
     ///   & padded via [`swizzle_scales_128x4`]) or already pre-swizzled to `format.scale_storage_shape(logical_shape)`;
-    /// * `"{name}__global_scale"`: scalar `f32` tensor (`shape = [1]`) when `format.has_global_scale` is `true` (e.g. `NVFP4`).
+    /// * `"{name}__global_scale"`: scalar `f32` tensor (`shape = [1]`) when `format.global_scale` is `Some` (e.g. `NVFP4`).
     pub fn push_block_scaled(
         &mut self,
         name: impl Into<String>,
@@ -159,21 +159,33 @@ impl WeightArenaBuilder {
             )));
         };
 
-        if format.has_global_scale && global_scale.is_none() {
-            return Err(Error::Launch(format!(
-                "block-scaled weight '{name}' uses a format with global_scale (e.g. NVFP4), but global_scale was None"
-            )));
-        }
-        if !format.has_global_scale && global_scale.is_some() {
-            return Err(Error::Launch(format!(
-                "block-scaled weight '{name}' uses a format without global_scale, but global_scale was Some"
-            )));
-        }
-
-        self.push(name.clone(), format.data_storage_dtype(), data_shape, data)?;
-        self.push(scale_buffer_name(&name), format.scale_storage_dtype(), scale_shape, &scale_bytes)?;
-        if let Some(gs) = global_scale {
-            self.push(global_scale_buffer_name(&name), DType::F32, vec![1], &gs.to_le_bytes())?;
+        match (format.global_scale, global_scale) {
+            (Some(gs_fmt), Some(gs)) => {
+                if gs_fmt.storage_dtype != DType::F32 {
+                    return Err(Error::Launch(format!(
+                        "block-scaled weight '{name}' has global_scale format '{}' (storage {}), but push_block_scaled expects f32 global_scale",
+                        gs_fmt.name,
+                        gs_fmt.storage_dtype.name()
+                    )));
+                }
+                self.push(name.clone(), format.data_storage_dtype(), data_shape, data)?;
+                self.push(scale_buffer_name(&name), format.scale_storage_dtype(), scale_shape, &scale_bytes)?;
+                self.push(global_scale_buffer_name(&name), gs_fmt.storage_dtype, vec![1], &gs.to_le_bytes())?;
+            }
+            (Some(_), None) => {
+                return Err(Error::Launch(format!(
+                    "block-scaled weight '{name}' uses a format with global_scale (e.g. NVFP4), but global_scale was None"
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(Error::Launch(format!(
+                    "block-scaled weight '{name}' uses a format without global_scale, but global_scale was Some"
+                )));
+            }
+            (None, None) => {
+                self.push(name.clone(), format.data_storage_dtype(), data_shape, data)?;
+                self.push(scale_buffer_name(&name), format.scale_storage_dtype(), scale_shape, &scale_bytes)?;
+            }
         }
         Ok(self)
     }

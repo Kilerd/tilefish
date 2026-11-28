@@ -39,96 +39,254 @@ impl ScaleLayout {
     }
 }
 
-/// Element encoding inside a [`BlockScaledFormat`].
+/// High-level numeric family of a [`ScalarFormat`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum QuantElem {
-    /// 8-bit FP8 E4M3FN (`e4m3`, 1 element per byte).
-    E4m3,
-    /// 8-bit FP8 E5M2 (`e5m2`, 1 element per byte).
-    E5m2,
-    /// 4-bit OCP/NVIDIA FP4 E2M1 (`e2m1`, 2 elements packed per `u8` byte: low nibble = even index, high nibble = odd index).
-    E2m1,
+pub enum ScalarKind {
+    /// Floating-point encoding (IEEE, FP8, FP4, exponent-only microscaling `ue8m0`, etc.).
+    Float,
+    /// Signed two's-complement integer (e.g. `i4`, `i8`, `i32`, `i64`).
+    Int,
+    /// Unsigned integer (e.g. `u4`, `u8`).
+    Uint,
 }
 
-impl QuantElem {
-    /// Number of elements packed into one storage byte (`2` for `E2m1`, `1` for `E4m3`/`E5m2`).
-    pub const fn elems_per_byte(self) -> usize {
-        match self {
-            Self::E2m1 => 2,
-            Self::E4m3 | Self::E5m2 => 1,
+/// Data-driven descriptor of any scalar numeric encoding (byte-addressable [`DType`]s as well as sub-byte / packed quantization formats
+/// such as `e2m1`, `ue8m0`, or custom formats like `int4`).
+///
+/// Mirrors Python's `tilefish.dtypes.DType` (`name`, `bits`, `kind`, `exp_bits`, `man_bits`, `signed`) and lowers every logical scalar
+/// format to its physical byte-addressable [`DType`] buffer type (`storage_dtype`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScalarFormat {
+    /// Canonical lowercase name (e.g. `"e4m3"`, `"e2m1"`, `"ue8m0"`, `"bf16"`, `"f32"`).
+    pub name: &'static str,
+    /// Bit width of one logical element (`4`, `8`, `16`, `32`, `64`, ...).
+    pub bits: u8,
+    /// Numeric family ([`ScalarKind::Float`], [`ScalarKind::Int`], or [`ScalarKind::Uint`]).
+    pub kind: ScalarKind,
+    /// Explicit exponent bit count (`0` for integer formats).
+    pub exp_bits: u8,
+    /// Explicit mantissa bit count (`0` for integer and exponent-only formats like `ue8m0`).
+    pub man_bits: u8,
+    /// Whether the encoding carries a sign bit.
+    pub signed: bool,
+    /// Physical byte-addressable [`DType`] of the underlying GPU storage buffer (`DType::U8` for packed sub-byte / `ue8m0` formats).
+    pub storage_dtype: DType,
+}
+
+impl ScalarFormat {
+    /// 16-bit bfloat16 (`bf16`).
+    pub const BF16: Self = Self {
+        name: "bf16",
+        bits: 16,
+        kind: ScalarKind::Float,
+        exp_bits: 8,
+        man_bits: 7,
+        signed: true,
+        storage_dtype: DType::Bf16,
+    };
+
+    /// 16-bit IEEE float16 (`f16`).
+    pub const F16: Self = Self {
+        name: "f16",
+        bits: 16,
+        kind: ScalarKind::Float,
+        exp_bits: 5,
+        man_bits: 10,
+        signed: true,
+        storage_dtype: DType::F16,
+    };
+
+    /// 32-bit IEEE float32 (`f32`).
+    pub const F32: Self = Self {
+        name: "f32",
+        bits: 32,
+        kind: ScalarKind::Float,
+        exp_bits: 8,
+        man_bits: 23,
+        signed: true,
+        storage_dtype: DType::F32,
+    };
+
+    /// 32-bit signed integer (`i32`).
+    pub const I32: Self = Self {
+        name: "i32",
+        bits: 32,
+        kind: ScalarKind::Int,
+        exp_bits: 0,
+        man_bits: 0,
+        signed: true,
+        storage_dtype: DType::I32,
+    };
+
+    /// 64-bit signed integer (`i64`).
+    pub const I64: Self = Self {
+        name: "i64",
+        bits: 64,
+        kind: ScalarKind::Int,
+        exp_bits: 0,
+        man_bits: 0,
+        signed: true,
+        storage_dtype: DType::I64,
+    };
+
+    /// 8-bit unsigned integer (`u8`).
+    pub const U8: Self = Self {
+        name: "u8",
+        bits: 8,
+        kind: ScalarKind::Uint,
+        exp_bits: 0,
+        man_bits: 0,
+        signed: false,
+        storage_dtype: DType::U8,
+    };
+
+    /// 8-bit FP8 E4M3FN (`e4m3`, 1 element per byte).
+    pub const E4M3: Self = Self {
+        name: "e4m3",
+        bits: 8,
+        kind: ScalarKind::Float,
+        exp_bits: 4,
+        man_bits: 3,
+        signed: true,
+        storage_dtype: DType::E4m3,
+    };
+
+    /// 8-bit FP8 E5M2 (`e5m2`, 1 element per byte).
+    pub const E5M2: Self = Self {
+        name: "e5m2",
+        bits: 8,
+        kind: ScalarKind::Float,
+        exp_bits: 5,
+        man_bits: 2,
+        signed: true,
+        storage_dtype: DType::E5m2,
+    };
+
+    /// 4-bit OCP/NVIDIA FP4 E2M1 (`e2m1`, 2 elements packed per `u8` byte: low nibble = even index, high nibble = odd index).
+    pub const E2M1: Self = Self {
+        name: "e2m1",
+        bits: 4,
+        kind: ScalarKind::Float,
+        exp_bits: 2,
+        man_bits: 1,
+        signed: true,
+        storage_dtype: DType::U8,
+    };
+
+    /// 8-bit unsigned exponent-only power-of-two scale (`ue8m0`, stored in a `u8` buffer).
+    pub const UE8M0: Self = Self {
+        name: "ue8m0",
+        bits: 8,
+        kind: ScalarKind::Float,
+        exp_bits: 8,
+        man_bits: 0,
+        signed: false,
+        storage_dtype: DType::U8,
+    };
+
+    /// All built-in scalar formats (matching Python `tilefish.dtypes.ALL_DTYPES`).
+    pub const ALL: &'static [Self] = &[
+        Self::BF16,
+        Self::F16,
+        Self::F32,
+        Self::I32,
+        Self::I64,
+        Self::U8,
+        Self::E4M3,
+        Self::E5M2,
+        Self::E2M1,
+        Self::UE8M0,
+    ];
+
+    /// Convert a physical buffer [`DType`] to its [`ScalarFormat`] descriptor.
+    pub const fn from_dtype(dtype: DType) -> Self {
+        match dtype {
+            DType::Bf16 => Self::BF16,
+            DType::F16 => Self::F16,
+            DType::F32 => Self::F32,
+            DType::I32 => Self::I32,
+            DType::I64 => Self::I64,
+            DType::U8 => Self::U8,
+            DType::E4m3 => Self::E4M3,
+            DType::E5m2 => Self::E5M2,
         }
+    }
+
+    /// Look up a built-in scalar format by canonical name (`"bf16"`, `"e4m3"`, `"e2m1"`, `"ue8m0"`, ...).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|f| f.name == name)
+    }
+
+    /// Number of logical elements packed into one storage byte (`2` for 4-bit formats like `e2m1`, `1` for `>= 8`-bit formats).
+    pub const fn elems_per_byte(self) -> usize {
+        if self.bits > 0 && self.bits < 8 { (8 / self.bits) as usize } else { 1 }
+    }
+
+    /// Storage bit width of one unit (`8` for sub-byte formats, `self.bits` otherwise).
+    pub const fn storage_bits(self) -> u8 {
+        if self.bits < 8 { 8 } else { self.bits }
+    }
+
+    /// Whether multiple elements are bit-packed into one byte (`bits < 8`).
+    pub const fn is_sub_byte(self) -> bool {
+        self.bits < 8
     }
 
     /// Physical [`DType`] of the underlying storage buffer.
     pub const fn storage_dtype(self) -> DType {
-        match self {
-            Self::E4m3 => DType::E4m3,
-            Self::E5m2 => DType::E5m2,
-            Self::E2m1 => DType::U8,
-        }
+        self.storage_dtype
     }
 }
 
-/// Scale factor encoding inside a [`BlockScaledFormat`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum QuantScale {
-    /// 8-bit unsigned exponent-only power-of-two scale (`ue8m0`, stored as `u8`).
-    Ue8m0,
-    /// 8-bit FP8 E4M3FN block scale (`e4m3`, used by Blackwell NVFP4).
-    E4m3,
-}
-
-impl QuantScale {
-    /// Physical [`DType`] of the underlying scale buffer.
-    pub const fn storage_dtype(self) -> DType {
-        match self {
-            Self::Ue8m0 => DType::U8,
-            Self::E4m3 => DType::E4m3,
-        }
+impl From<DType> for ScalarFormat {
+    fn from(dtype: DType) -> Self {
+        Self::from_dtype(dtype)
     }
 }
 
 /// Complete compile-time / runtime contract of a block-scaled quantized tensor format.
+///
+/// Mirrors Python's `tilefish.BlockScaled(elem, scale, block, scale_layout=..., global_scale=...)` 1:1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockScaledFormat {
-    /// Element representation (`e4m3`, `e5m2`, or packed 4-bit `e2m1`).
-    pub elem: QuantElem,
-    /// Per-block scale factor representation (`ue8m0` or `e4m3`).
-    pub scale: QuantScale,
+    /// Element representation (e.g. [`ScalarFormat::E4M3`], [`ScalarFormat::E2M1`], or a custom [`ScalarFormat`]).
+    pub elem: ScalarFormat,
+    /// Per-block scale factor representation (e.g. [`ScalarFormat::UE8M0`], [`ScalarFormat::E4M3`], [`ScalarFormat::BF16`]).
+    pub scale: ScalarFormat,
     /// Number of consecutive elements along the last axis sharing one scale factor (`32` for MX, `16` for NVFP4).
     pub block: usize,
-    /// Physical layout of the scale tensor (`RowMajor` or `CublasLt128x4`).
+    /// Physical layout of the scale tensor ([`ScaleLayout::RowMajor`] or [`ScaleLayout::CublasLt128x4`]).
     pub scale_layout: ScaleLayout,
-    /// Whether the format carries an additional scalar `f32` per-tensor global scale (true for `NVFP4`).
-    pub has_global_scale: bool,
+    /// Optional per-tensor global scale scalar format (`Some(ScalarFormat::F32)` for `NVFP4`).
+    pub global_scale: Option<ScalarFormat>,
 }
 
 impl BlockScaledFormat {
     /// OCP Microscaling FP8 (`e4m3` elements, `ue8m0` scales, block=32, linear row-major scales).
     pub const MXFP8: Self = Self {
-        elem: QuantElem::E4m3,
-        scale: QuantScale::Ue8m0,
+        elem: ScalarFormat::E4M3,
+        scale: ScalarFormat::UE8M0,
         block: 32,
         scale_layout: ScaleLayout::RowMajor,
-        has_global_scale: false,
+        global_scale: None,
     };
 
     /// OCP Microscaling FP4 (`e2m1` packed 2-per-byte elements, `ue8m0` scales, block=32, linear row-major scales).
     pub const MXFP4: Self = Self {
-        elem: QuantElem::E2m1,
-        scale: QuantScale::Ue8m0,
+        elem: ScalarFormat::E2M1,
+        scale: ScalarFormat::UE8M0,
         block: 32,
         scale_layout: ScaleLayout::RowMajor,
-        has_global_scale: false,
+        global_scale: None,
     };
 
     /// NVIDIA Blackwell NVFP4 (`e2m1` packed 2-per-byte elements, `e4m3` block scales, block=16, `f32` global scale).
     pub const NVFP4: Self = Self {
-        elem: QuantElem::E2m1,
-        scale: QuantScale::E4m3,
+        elem: ScalarFormat::E2M1,
+        scale: ScalarFormat::E4M3,
         block: 16,
         scale_layout: ScaleLayout::RowMajor,
-        has_global_scale: true,
+        global_scale: Some(ScalarFormat::F32),
     };
 
     /// Return the same format with a specific [`ScaleLayout`] contract.
@@ -139,12 +297,25 @@ impl BlockScaledFormat {
 
     /// Physical [`DType`] of the packed data buffer.
     pub const fn data_storage_dtype(self) -> DType {
-        self.elem.storage_dtype()
+        self.elem.storage_dtype
     }
 
     /// Physical [`DType`] of the scale buffer.
     pub const fn scale_storage_dtype(self) -> DType {
-        self.scale.storage_dtype()
+        self.scale.storage_dtype
+    }
+
+    /// Physical [`DType`] of the optional per-tensor global scale buffer (`Some(DType::F32)` for `NVFP4`).
+    pub const fn global_scale_storage_dtype(self) -> Option<DType> {
+        match self.global_scale {
+            Some(gs) => Some(gs.storage_dtype),
+            None => None,
+        }
+    }
+
+    /// Whether this format carries a per-tensor global scale scalar.
+    pub const fn has_global_scale(self) -> bool {
+        self.global_scale.is_some()
     }
 
     /// Validate `logical_shape` and compute the concrete physical storage shape of the packed data buffer.
@@ -168,6 +339,12 @@ impl BlockScaledFormat {
                 Ok(out)
             }
             ScaleLayout::CublasLt128x4 => {
+                if self.scale.bits != 8 || self.scale.storage_dtype.size() != 1 {
+                    return Err(Error::Launch(format!(
+                        "cublaslt_128x4 scale layout requires an 8-bit 1-byte scale format, got '{}' ({} bits)",
+                        self.scale.name, self.scale.bits
+                    )));
+                }
                 if logical_shape.len() < 2 {
                     return Err(Error::Launch(format!(
                         "cublaslt_128x4 scale layout requires rank >= 2, got shape {logical_shape:?}"
@@ -177,12 +354,14 @@ impl BlockScaledFormat {
                     .iter()
                     .try_fold(1usize, |acc, &d| acc.checked_mul(d))
                     .ok_or_else(|| Error::Launch(format!("row count overflow for shape {logical_shape:?}")))?;
-                let padded_rows = rows.div_ceil(128).checked_mul(128).ok_or_else(|| {
-                    Error::Launch(format!("padded row count overflow for shape {logical_shape:?}"))
-                })?;
-                let padded_cols = k_blocks.div_ceil(4).checked_mul(4).ok_or_else(|| {
-                    Error::Launch(format!("padded k_blocks overflow for shape {logical_shape:?}"))
-                })?;
+                let padded_rows = rows
+                    .div_ceil(128)
+                    .checked_mul(128)
+                    .ok_or_else(|| Error::Launch(format!("padded row count overflow for shape {logical_shape:?}")))?;
+                let padded_cols = k_blocks
+                    .div_ceil(4)
+                    .checked_mul(4)
+                    .ok_or_else(|| Error::Launch(format!("padded k_blocks overflow for shape {logical_shape:?}")))?;
                 Ok(vec![padded_rows, padded_cols])
             }
         }
@@ -205,6 +384,18 @@ impl BlockScaledFormat {
     fn check_logical_shape(self, logical_shape: &[usize]) -> Result<()> {
         if logical_shape.is_empty() {
             return Err(Error::Launch("block-scaled tensor cannot be a rank-0 scalar".to_owned()));
+        }
+        if self.elem.bits == 0 || (self.elem.bits < 8 && !8u8.is_multiple_of(self.elem.bits)) {
+            return Err(Error::Launch(format!(
+                "unsupported element bit width {} in ScalarFormat '{}'",
+                self.elem.bits, self.elem.name
+            )));
+        }
+        if self.scale.bits < 8 {
+            return Err(Error::Launch(format!(
+                "sub-byte scale format '{}' ({} bits) is not supported",
+                self.scale.name, self.scale.bits
+            )));
         }
         if self.block == 0 || !self.block.is_multiple_of(self.elem.elems_per_byte()) {
             return Err(Error::Launch(format!(
@@ -387,11 +578,49 @@ mod tests {
 
         assert_eq!(BlockScaledFormat::NVFP4.data_storage_shape(&[200, 144]).unwrap(), vec![200, 72]);
         assert_eq!(BlockScaledFormat::NVFP4.scale_storage_dtype(), DType::E4m3);
+        assert_eq!(BlockScaledFormat::NVFP4.global_scale_storage_dtype(), Some(DType::F32));
+        assert!(BlockScaledFormat::NVFP4.has_global_scale());
+        assert!(!BlockScaledFormat::MXFP8.has_global_scale());
         assert_eq!(
             BlockScaledFormat::NVFP4.with_layout(ScaleLayout::CublasLt128x4).scale_storage_shape(&[200, 144]).unwrap(),
             vec![256, 12]
         );
         assert!(BlockScaledFormat::NVFP4.data_storage_shape(&[64, 10]).is_err());
+    }
+
+    #[test]
+    fn scalar_format_unifies_dtype_and_supports_custom_formats() {
+        for &fmt in ScalarFormat::ALL {
+            assert_eq!(ScalarFormat::from_name(fmt.name), Some(fmt));
+        }
+        assert_eq!(DType::E4m3.format(), ScalarFormat::E4M3);
+        assert_eq!(ScalarFormat::from(DType::Bf16), ScalarFormat::BF16);
+        assert_eq!(ScalarFormat::E2M1.elems_per_byte(), 2);
+        assert!(ScalarFormat::E2M1.is_sub_byte());
+        assert!(!ScalarFormat::E4M3.is_sub_byte());
+
+        // Custom INT4 + BF16 groupwise format works without modifying any enum.
+        const INT4: ScalarFormat = ScalarFormat {
+            name: "i4",
+            bits: 4,
+            kind: ScalarKind::Int,
+            exp_bits: 0,
+            man_bits: 0,
+            signed: true,
+            storage_dtype: DType::U8,
+        };
+        let int4_bf16 = BlockScaledFormat {
+            elem: INT4,
+            scale: ScalarFormat::BF16,
+            block: 128,
+            scale_layout: ScaleLayout::RowMajor,
+            global_scale: None,
+        };
+        assert_eq!(int4_bf16.data_storage_shape(&[64, 256]).unwrap(), vec![64, 128]);
+        assert_eq!(int4_bf16.scale_storage_shape(&[64, 256]).unwrap(), vec![64, 2]);
+        assert_eq!(int4_bf16.scale_storage_dtype(), DType::Bf16);
+        // 128x4 swizzle is strictly an 8-bit scale layout and refuses 16-bit bf16 scales.
+        assert!(int4_bf16.with_layout(ScaleLayout::CublasLt128x4).scale_storage_shape(&[64, 256]).is_err());
     }
 
     #[test]
