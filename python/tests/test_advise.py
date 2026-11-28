@@ -648,3 +648,92 @@ def test_the_profile_puts_back_what_the_runs_change_that_outlives_them():
 
 
 ARENA = 1 << 46  # the fake arena's address (test_planrun)
+
+
+def test_fusion_pattern_matcher_identifies_high_leverage_patterns():
+    # 1. RMSNorm -> MXFP8 Quantize -> cublaslt.scaled_gemm plan
+    buffers = [
+        buf("x", "input", ("M", 128), "bf16"),
+        buf("w", "weight", (256, 128), "e4m3"),
+        buf("w__scale", "weight", (256, 4), "u8"),
+        buf("t0", "intermediate", ("M", 128), "bf16"),
+        buf("t1", "intermediate", ("M", 128), "e4m3"),
+        buf("t1__scale", "intermediate", (128, 4), "u8"),
+        buf("out0", "output", ("M", 256), "bf16"),
+        buf("workspace", "workspace", (1024,), "u8"),
+    ]
+    steps = [
+        kstep("rmsnorm.M64", ("x", "x"), ("y", "t0")),
+        kstep("quant_mxfp8.M64", ("x", "t0"), ("y", "t1"), ("y__scale", "t1__scale")),
+        {
+            "entry": "mm_mxfp8.M64",
+            "kind": "library",
+            "args": [
+                {"name": "a", "binding": "t1"},
+                {"name": "a__scale", "binding": "t1__scale"},
+                {"name": "b", "binding": "w"},
+                {"name": "b__scale", "binding": "w__scale"},
+                {"name": "out", "binding": "out0"},
+            ],
+            "workspace": "workspace",
+        },
+    ]
+    manifest = {
+        "kernels": [
+            kernel("rmsnorm.M64", IO, generated=True, row=True),
+            kernel("quant_mxfp8.M64", [("x", "in"), ("y", "out"), ("y__scale", "out")]),
+        ],
+        "library": [
+            {
+                "stem": "mm_mxfp8.M64",
+                "op": "mm_mxfp8",
+                "arch": "sm_103",
+                "impl": "cublaslt.scaled_gemm",
+                "scale_mode": "vec32_ue8m0",
+                "m": 64,
+                "n": 256,
+                "k": 128,
+                "dtypes": {"a": "e4m3", "a__scale": "u8", "b": "e4m3", "b__scale": "u8", "out": "bf16"},
+                "abi": {"params": [{"name": n} for n in ("a", "a__scale", "b", "b__scale", "out")]},
+            }
+        ],
+    }
+    adv = _advise.analyse(plan(buffers, steps, {"M": 64}), manifest)
+    assert adv.doc["steps"][2]["flops"] == 2 * 64 * 256 * 128
+    assert "scaled GEMM 64x256x128 e4m3 (vec32_ue8m0)" in adv.doc["steps"][2]["label"]
+    matched_ids = {c["matched_pattern"]["id"] for c in adv.doc["candidates"] if "matched_pattern" in c}
+    assert "norm_quant_glue" in matched_ids
+    assert "quant_scaled_gemm" in matched_ids
+    txt = adv.text()
+    assert "match [norm_quant_glue]" in txt
+    assert "match [quant_scaled_gemm]" in txt
+
+    # 2. GEMM -> bias_relu epilogue + residual_add -> rmsnorm
+    b2 = [
+        buf("x", "input", ("M", 128), "bf16"),
+        buf("res", "input", ("M", 128), "bf16"),
+        buf("w", "weight", (128, 128), "bf16"),
+        buf("t0", "intermediate", ("M", 128), "bf16"),
+        buf("t1", "intermediate", ("M", 128), "bf16"),
+        buf("t2", "intermediate", ("M", 128), "bf16"),
+        buf("out0", "output", ("M", 128), "bf16"),
+        buf("workspace", "workspace", (1024,), "u8"),
+    ]
+    s2 = [
+        kstep("residual_add.M64", ("x", "x"), ("r", "res"), ("y", "t0")),
+        kstep("rmsnorm.M64", ("x", "t0"), ("y", "t1")),
+        lstep("gemm.M64", "t1", "w", "t2"),
+        kstep("bias_relu.M64", ("x", "t2"), ("y", "out0")),
+    ]
+    m2 = {
+        "kernels": [
+            kernel("residual_add.M64", [("x", "in"), ("r", "in"), ("y", "out")], generated=True),
+            kernel("rmsnorm.M64", IO, generated=True, row=True),
+            kernel("bias_relu.M64", IO, generated=True),
+        ],
+        "library": [gemm("gemm.M64", 64, 128, 128)],
+    }
+    adv2 = _advise.analyse(plan(b2, s2, {"M": 64}), m2)
+    ids2 = {c["matched_pattern"]["id"] for c in adv2.doc["candidates"] if "matched_pattern" in c}
+    assert "residual_norm_glue" in ids2
+    assert "gemm_cublaslt_epilogue" in ids2
