@@ -1,0 +1,135 @@
+# Build abi3-py310 wheels (Linux x86_64/aarch64 manylinux_2_28, macOS arm64) + sdist with maturin,
+# smoke-test every wheel, and publish to PyPI + GitHub Releases on `v*` tags (or workflow_dispatch).
+name: release-pypi
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish built distributions to PyPI"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64
+            runner: ubuntu-latest
+          - target: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build manylinux_2_28 abi3-py310 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: python
+          target: ${{ matrix.target }}
+          args: --release --strip --out dist
+          sccache: "true"
+          manylinux: 2_28
+      - name: Smoke-test wheel
+        run: |
+          python -m venv .smoke
+          .smoke/bin/pip install --no-deps python/dist/*.whl
+          .smoke/bin/python -c "import tilefish; assert tilefish._native.parse_strict_json('{\"ok\": 1}') == {'ok': 1}; print(tilefish.__version__)"
+          .smoke/bin/tilefish-lock --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-${{ matrix.target }}
+          path: python/dist/*.whl
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build macOS arm64 abi3-py310 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: python
+          target: aarch64-apple-darwin
+          args: --release --strip --out dist
+          sccache: "true"
+      - name: Smoke-test wheel
+        run: |
+          python -m venv .smoke
+          .smoke/bin/pip install --no-deps python/dist/*.whl
+          .smoke/bin/python -c "import tilefish; assert tilefish._native.parse_strict_json('{\"ok\": 1}') == {'ok': 1}; print(tilefish.__version__)"
+          .smoke/bin/tilefish-lock --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-arm64
+          path: python/dist/*.whl
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: python
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: python/dist/*.tar.gz
+
+  release:
+    needs: [linux, macos, sdist]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: List distributions and sha256sums
+        run: |
+          ls -lh dist/
+          sha256sum dist/*
+      - name: Publish to PyPI (Trusted Publishing)
+        if: env.HAS_TOKEN != 'true'
+        env:
+          HAS_TOKEN: ${{ secrets.PYPI_API_TOKEN != '' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+      - name: Publish to PyPI (API token)
+        if: env.HAS_TOKEN == 'true'
+        env:
+          HAS_TOKEN: ${{ secrets.PYPI_API_TOKEN != '' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          password: ${{ secrets.PYPI_API_TOKEN }}
+      - name: Attach artifacts to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "tilefish ${TAG#v}" --generate-notes
+          fi

@@ -5,7 +5,37 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
-## Unreleased
+## tilefish 0.0.16 (2026-11-28)
+
+A Python release (`tilefish` 0.0.16 on PyPI, now shipping prebuilt `abi3-py310` native wheels backed by `crates/tilefish-py`); the Rust crates on
+crates.io stay `tilefish` 0.0.11 and `tilefish-capi` 0.0.2. Manifest schema 3 and plan schema 1 are unchanged.
+
+### Single Source of Truth Python/Rust Runtime (`crates/tilefish-py`)
+
+- **Unified Python/Rust runtime via PyO3 (`tilefish._native`, `maturin` + `abi3-py310`)**: Python manifest/plan/ELF/strict-JSON/library validation
+  and GPU replay (`NativeKernel`, `NativeGemm`, `NativeConv`, `NativeProbeBuffer`, `NativePlanRun`, `NativeWeightedRun`, `NativeCapturedPlan`,
+  `NativeSetRun`) now delegate directly to `crates/tilefish`, removing ~1,450 lines of duplicate Python parsing and validation code across
+  `_manifest.py`, `_library.py`, `_conv.py`, `_elf.py`, `_lock.py`, and `_plan.py`.
+- **Default CUDA feature lowered to `cuda-12080`** in `crates/tilefish`, `crates/tilefish-capi`, and `crates/tilefish-py` (`cuda-13020` remains
+  available via `--no-default-features --features cuda-13020`).
+- **Runnable homepage README example**: `README.md` / `README.zh-CN.md` now show a runnable `bf16` + `cublaslt.gemm` MLP example and explicitly
+  document that `BlockScaled` / `fp8` / `fp4` types are currently at the type-declaration/tracing stage.
+
+### Compact Lock Format (`tilefish.lock.v3`) & `tilefish-lock` CLI (`docs/en/guide/locked-export.md`)
+
+- **Changed (breaking for locks): `tilefish.lock.v3`.** Replaces `v2` with a minimal, compact format designed for large multi-bucket exports:
+  - Content-addressed deduplicated `pins` table (`c:<hex>` for cuDNN pins, `g:<hex>` for cuBLASLt `{"algo", "config"}` pairs), so adding or
+    changing one pin never renumbers unrelated entries.
+  - Per-operator grouped `library` entries with single-line stems (`"stem": "g:..."` or single-line objects with per-stem `canary` / `contract` /
+    `verification`).
+  - Removes duplicated `selections` and `graphs` sections from the lock (`selection.json` is still rebuilt deterministically on CPU and pinned
+    byte-for-byte via `files["selection.json"]`).
+  - Canonical compact-leaf JSON formatting (one line per pin/stem/kernel/file), cutting real production multi-bucket lockfiles by **12×–26×** in
+    line count. `tilefish.lock.v1` and `tilefish.lock.v2` are refused with a clear re-lock message.
+- **New CLI (`tilefish-lock`)**: `tilefish-lock write`, `inspect`, and `diff` for writing, summarizing, and semantically diffing lock files without
+  CUDA or torch.
+- **PyPI release workflow (`.github/workflows/release-pypi.yml`)**: builds and smoke-tests `manylinux_2_28` (`x86_64`, `aarch64`) and macOS (`arm64`)
+  `abi3-py310` wheels plus `sdist` via `maturin`.
 
 ### Documentation
 
