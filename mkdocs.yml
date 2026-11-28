@@ -77,6 +77,7 @@ plugins:
             Guide: 指南
             Getting started: 入门教程
             Migrating a model: 迁移已有模型
+            PyTorch quick import: PyTorch 快速导入
             Glossary: 术语表
             The build: 构建
             Operators: 算子
@@ -109,6 +110,7 @@ nav:
   - Guide:
       - Getting started: guide/tutorial.md
       - Migrating a model: guide/migrate.md
+      - PyTorch quick import: guide/from-torch.md
       - Glossary: guide/glossary.md
       - The build: guide/build.md
       - Operators: guide/operators.md

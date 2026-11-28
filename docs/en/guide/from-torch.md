@@ -1,5 +1,7 @@
 # Migrating a PyTorch model to tilefish (`tilefish from-torch`)
 
+**English** | [简体中文](../../zh-CN/guide/from-torch.md)
+
 `tilefish from-torch` removes the cold-start cliff between a PyTorch `nn.Module` and a locked, high-performance `tilefish` runtime by combining:
 
 1. **Path 1 (5-minute drop-in skeleton)**: `tilefish.from_torch(model, example_inputs)` traces your PyTorch module via `torch.fx` + `ShapeProp`, emits a runnable `@tilefish.graph` + `@tilefish.library` skeleton, lists every weight for `WeightArena`, flags any unsupported ops as typed `@tilefish.extern` stubs, and immediately reports high-leverage `A + B -> C` fusion candidates.
