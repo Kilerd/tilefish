@@ -115,14 +115,14 @@ def fusion_report(graph: GraphOp) -> dict:
     return report(graph)
 
 
-def verify_fusion(graph: GraphOp, buckets: "dict | None" = None) -> dict:
+def verify_fusion(graph: GraphOp, buckets: object = None) -> dict:
     """Run every fused region of ``graph`` of more than one op against its ops one by one, ``jit`` on torch's current CUDA device, on seeded
     inputs with special values, at every bucket combination of its plan (``buckets=`` as for :func:`tilefish.plan`), and compare the bytes; raises
     :class:`TilefishFusionError` at a difference. Returns the fusion report with what was checked (what ``export`` does by default)."""
     from ._fusion import report, verify
-    from ._plan import bucket_combinations, plan as make_plan
+    from ._plan import plan as make_plan
 
-    combos = bucket_combinations(make_plan(graph, buckets).dims)
+    combos = make_plan(graph, buckets).buckets()
     return report(graph, verify(graph, combos))
 
 

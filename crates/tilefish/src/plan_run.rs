@@ -1396,7 +1396,19 @@ impl PlanRun {
             };
             chosen.push((name.as_str(), bucket));
         }
-        let index = plan.bucket_index(&chosen).expect("every combination of the dims is a bucket");
+        let Some(index) = plan.bucket_index(&chosen) else {
+            let owned: Vec<(String, u64)> = chosen.iter().map(|(n, v)| ((*n).to_owned(), *v)).collect();
+            let all: Vec<String> = plan.buckets().iter().map(|b| describe_values(&b.values)).collect();
+            return Err(Error::precondition(
+                PreconditionKind::Bucket,
+                chosen.first().map(|(n, _)| *n),
+                format!(
+                    "the combination {} is not one of the buckets of the plan of graph '{graph}' (its buckets are {})",
+                    describe_values(&owned),
+                    all.join(", ")
+                ),
+            ));
+        };
         let Some(bucket) = inner.buckets.iter().position(|b| b.index == index) else {
             let have: Vec<String> =
                 inner.buckets.iter().map(|b| describe_values(&plan.buckets()[b.index].values)).collect();

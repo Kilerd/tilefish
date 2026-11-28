@@ -84,8 +84,12 @@ HOST_PLACED_ROLES = EXTERNAL_ROLES + (CARRIED,)  # the buffers whose offset is n
 WRITABLE_ROLES = ("intermediate", "output", "inout", CARRIED)  # what a step may write
 PROVIDED_ROLES = ("input", "weight", "inout", "devscalar", CARRIED)  # what a step may read before any step of the plan wrote it
 TOP_KEYS = "schema tilefish graph arch manifest_digest dims reuse arena_alignment arena_bytes buffers outputs buckets plan_digest".split()
-OPTIONAL_TOP_KEYS = ("roles",)  # "roles": "declared" when the graph declares its inputs and weights (absent: the roles were chosen from the shapes)
+OPTIONAL_TOP_KEYS = (
+    "roles",  # "roles": "declared" when the graph declares its inputs and weights (absent: the roles were chosen from the shapes)
+    "bucket_mode",  # "bucket_mode": "explicit" when buckets lists a strict subset of the Cartesian product of dims (coupled/explicit multi-dim buckets)
+)
 ROLES_DECLARED = "declared"
+BUCKET_MODE_EXPLICIT = "explicit"
 BUFFER_KEYS = "name role dtype shape offset bytes".split()
 STEP_KEYS = "entry kind args".split()
 KINDS = ("kernel", "library", "copy", "memset")
@@ -386,7 +390,7 @@ def _store_in_place(
     return True
 
 
-def _walk(gop: GraphOp) -> _Walk:
+def _walk(gop: GraphOp, *, prune_weights: bool = False) -> _Walk:
     from ._fusion import planned_graph
 
     g = planned_graph(gop)  # the arithmetic of the body as fused regions, each a call of a generated kernel (docs/en/rfcs/0001-plan-fusion.md)
@@ -589,6 +593,9 @@ def _walk(gop: GraphOp) -> _Walk:
         words = max((s.callee.op.workspace_bytes for s in steps if s.library), default=1)
         ws = _Buffer("", "workspace", "u8", (DimExpr.const(words),), len(buffers))
         buffers.append(ws)
+    if prune_weights:
+        used_buffers = {a.loc.buffer for s in steps for a in s.args}
+        buffers = [b for b in buffers if b.role != "weight" or b in used_buffers]
     dims = g.symbols
     return _Walk(buffers, steps, outputs, dims)
 
@@ -704,6 +711,79 @@ def bucket_combinations(dims: "Mapping[str, Sequence[int]]") -> "list[dict[str, 
     """Every combination of bucket values, in order: the dimensions sorted by name, the first one varying slowest, each in ascending order."""
     names = sorted(dims)
     return [dict(zip(names, combo)) for combo in itertools.product(*(sorted(dims[n]) for n in names))]
+
+
+def _resolve_buckets(
+    graph: str, dims: "Sequence[Dim]", buckets: Any
+) -> "tuple[dict[str, tuple[int, ...]], list[dict[str, int]], bool]":
+    """Resolve ``buckets=`` into ``(dims_map, combos, is_explicit)``.
+
+    ``buckets=`` may be ``None`` or a mapping ``{dim: [sizes, ...]}`` (the Cartesian product of the lists, as always), or a non-empty sequence of
+    explicit bucket dicts ``[{"F": 64, "Q": 2}, ...]`` (coupled multi-dim buckets). An explicit list is deduplicated and sorted in canonical
+    lexicographic order by sorted dimension name; ``is_explicit`` is ``True`` only when it is a strict subset of the Cartesian product of the
+    derived ``dims_map`` (a full Cartesian product omits ``bucket_mode`` so its document and digest match the dict form).
+    """
+    if buckets is None or isinstance(buckets, Mapping):
+        dims_map = _bucket_values(graph, dims, buckets)
+        count = math.prod(len(v) for v in dims_map.values())
+        if count > MAX_BUCKETS:
+            raise TilefishPlanError(
+                f"graph '{graph}': {count} bucket combinations are planned, more than the {MAX_BUCKETS} a plan may have (plan fewer sizes)"
+            )
+        return dims_map, bucket_combinations(dims_map), False
+    if isinstance(buckets, (str, bytes)) or not isinstance(buckets, Sequence):
+        raise TilefishPlanError(
+            f"graph '{graph}': buckets= maps dimension names to lists of values (such as {{'M': [32, 64]}}) or is a list of explicit bucket dicts "
+            f"(such as [{{'F': 64, 'Q': 2}}]), got {buckets!r}"
+        )
+    if not buckets:
+        raise TilefishPlanError(f"graph '{graph}': buckets= must be a non-empty list of bucket dicts")
+    by_name = {d.name: d for d in dims}
+    names = sorted(by_name)
+    seen: "dict[tuple[int, ...], dict[str, int]]" = {}
+    for i, item in enumerate(buckets):
+        if not isinstance(item, Mapping):
+            raise TilefishPlanError(f"graph '{graph}': buckets[{i}] must be a mapping of dimension names to positive ints, got {item!r}")
+        row: "dict[str, int]" = {}
+        for k, v in item.items():
+            key = k.name if isinstance(k, Dim) else k
+            if not isinstance(key, str):
+                raise TilefishPlanError(f"graph '{graph}': buckets[{i}] keys are dimension names or dimensions, got {k!r}")
+            if key in row:
+                raise TilefishPlanError(f"graph '{graph}': buckets[{i}] gives dimension {key!r} twice")
+            if not _is_int(v) or v < 1:
+                raise TilefishPlanError(f"graph '{graph}': buckets[{i}][{key!r}] must be a positive int, got {v!r}")
+            row[key] = v
+        unknown = sorted(set(row) - set(by_name))
+        if unknown:
+            raise TilefishPlanError(
+                f"graph '{graph}': buckets[{i}] names {unknown}, which are not dimensions of the graph (its dimensions: {names})"
+            )
+        missing = [n for n in names if n not in row]
+        if missing:
+            raise TilefishPlanError(
+                f"graph '{graph}': buckets[{i}] is missing dimension(s) {missing} (explicit buckets must specify every dimension: {names})"
+            )
+        for n in names:
+            d = by_name[n]
+            v = row[n]
+            if d.buckets is not None and v not in d.buckets:
+                raise TilefishPlanError(
+                    f"graph '{graph}': buckets[{i}][{n!r}] = {v} is not declared on {n} (its buckets are {_brief(d.buckets)}): "
+                    "an operator the graph calls may have binaries for those sizes only"
+                )
+            if d.divisible_by and v % d.divisible_by:
+                raise TilefishPlanError(f"graph '{graph}': {n} is declared divisible_by={d.divisible_by}, but buckets[{i}][{n!r}] is {v}")
+        key_tuple = tuple(row[n] for n in names)
+        seen[key_tuple] = {n: row[n] for n in names}
+    if len(seen) > MAX_BUCKETS:
+        raise TilefishPlanError(
+            f"graph '{graph}': {len(seen)} bucket combinations are planned, more than the {MAX_BUCKETS} a plan may have (plan fewer sizes)"
+        )
+    combos = [seen[k] for k in sorted(seen)]
+    dims_map = {n: tuple(sorted({c[n] for c in combos})) for n in names}
+    full_count = math.prod(len(v) for v in dims_map.values())
+    return dims_map, combos, len(combos) < full_count
 
 
 def _eval(expr: DimExpr, mapping: "Mapping[Any, int]", graph: str, what: str) -> int:
@@ -1139,6 +1219,11 @@ class Plan:
         return self._doc.get("roles") == ROLES_DECLARED
 
     @property
+    def explicit_buckets(self) -> bool:
+        """Whether ``buckets`` is an explicit strict subset of the Cartesian product of ``dims`` (``"bucket_mode": "explicit"``)."""
+        return self._doc.get("bucket_mode") == BUCKET_MODE_EXPLICIT
+
+    @property
     def weights(self) -> "list[str]":
         """The parameters of role ``weight``, in the order of the signature (what a host binds once when the roles are declared)."""
         return [b["name"] for b in self._doc["buffers"] if b["role"] == "weight"]
@@ -1241,14 +1326,16 @@ class Plan:
         )
 
 
-def plan(graph: Any, buckets: Any = None, *, reuse: bool = False) -> Plan:
-    """Compile a ``@tilefish.graph`` into a :class:`Plan`: for every combination of bucket values of its dimensions, the launches in order and the
-    arena offsets of every buffer.
+def plan(graph: Any, buckets: Any = None, *, reuse: bool = False, prune_weights: "bool | None" = None) -> Plan:
+    """Compile a ``@tilefish.graph`` into a :class:`Plan`: for every planned combination of bucket values of its dimensions, the launches in order and
+    the arena offsets of every buffer.
 
-    ``buckets`` maps a dimension name to the sizes to plan (``{"M": [32, 64, 128]}``): for a dimension that has ``buckets=`` it defaults to those
-    (and may name some of them); for one that has none it must be given. ``reuse=True`` lets intermediates whose live ranges do not intersect share
-    bytes (the default gives every buffer its own region). Needs no GPU: nothing is built, no binary is chosen but by name (the stem of its manifest
-    entry), no torch is imported.
+    ``buckets`` maps a dimension name to the sizes to plan (``{"M": [32, 64, 128]}``, Cartesian product): for a dimension that has ``buckets=`` it
+    defaults to those (and may name some of them); for one that has none it must be given. ``buckets`` may also be a list of explicit bucket dicts
+    (``[{"F": 64, "Q": 2}, {"F": 128, "Q": 4}]``) to plan only coupled combinations without expanding the full Cartesian product. ``reuse=True`` lets
+    intermediates whose live ranges do not intersect share bytes (the default gives every buffer its own region). ``prune_weights`` omits unused
+    parameters of role ``weight`` (defaults to the graph's ``@tilefish.graph(prune_weights=...)``). Needs no GPU: nothing is built, no binary is
+    chosen but by name (the stem of its manifest entry), no torch is imported.
     """
     if not isinstance(graph, GraphOp) or isinstance(graph, KernelOp):
         raise TilefishPlanError(
@@ -1256,14 +1343,13 @@ def plan(graph: Any, buckets: Any = None, *, reuse: bool = False) -> Plan:
         )
     if not isinstance(reuse, bool):
         raise TilefishPlanError(f"reuse= is True or False, got {reuse!r}")
+    if prune_weights is not None and not isinstance(prune_weights, bool):
+        raise TilefishPlanError(f"prune_weights= is True, False or None, got {prune_weights!r}")
     name = graph.graph.name
-    w = _walk(graph)
+    prune = graph.prune_weights if prune_weights is None else prune_weights
+    w = _walk(graph, prune_weights=prune)
     _name_buffers(w.buffers, w.outputs, graph.output_names)
-    dims = _bucket_values(name, w.dims, buckets)
-    count = math.prod(len(v) for v in dims.values())
-    if count > MAX_BUCKETS:
-        raise TilefishPlanError(f"graph '{name}': {count} bucket combinations are planned, more than the {MAX_BUCKETS} a plan may have (plan fewer sizes)")
-    combos = bucket_combinations(dims)
+    dims, combos, is_explicit = _resolve_buckets(name, w.dims, buckets)
     by_name = {d.name: d for d in w.dims}
     # a copy of a view that is not dense at some bucket (a permutation, a column block: what a returned value, tilefish.copy or a store may be) is
     # not one run of bytes: it is materialised by a launch of tilefish.contiguous instead, at every bucket (a dense one stays a copy step)
@@ -1407,6 +1493,8 @@ def plan(graph: Any, buckets: Any = None, *, reuse: bool = False) -> Plan:
     }
     if graph.param_roles is not None:  # only then: a plan of a graph that declares no roles (and its digest) is what it always was
         doc["roles"] = ROLES_DECLARED
+    if is_explicit:  # only then: a Cartesian plan (and its digest) is what it always was
+        doc["bucket_mode"] = BUCKET_MODE_EXPLICIT
     doc["plan_digest"] = plan_digest(doc)
     try:  # every rule a reader holds a file to, the overlap sweep of the arena among them: what jit runs is checked as a replay's plan is
         validate_doc(doc, made=True)
@@ -1557,6 +1645,14 @@ def _validate(doc: Any, made: bool = False) -> None:
     _keys(doc, "the document", TOP_KEYS, OPTIONAL_TOP_KEYS)
     if "roles" in doc and (type(doc["roles"]) is not str or doc["roles"] != ROLES_DECLARED):
         _bad(f"roles is the string {ROLES_DECLARED!r} when present (the graph declares which parameters are inputs and which weights), got {doc['roles']!r}")
+    explicit_buckets = False
+    if "bucket_mode" in doc:
+        if type(doc["bucket_mode"]) is not str or doc["bucket_mode"] != BUCKET_MODE_EXPLICIT:
+            _bad(
+                f"bucket_mode is the string {BUCKET_MODE_EXPLICIT!r} when present (buckets lists an explicit subset of the combinations of dims), "
+                f"got {doc['bucket_mode']!r}"
+            )
+        explicit_buckets = True
     if doc["schema"] != PLAN_SCHEMA or type(doc["schema"]) is not str:
         _bad(f"schema must be the string {PLAN_SCHEMA!r}, got {doc['schema']!r}")
     if not isinstance(doc["tilefish"], str):
@@ -1626,18 +1722,52 @@ def _validate(doc: Any, made: bool = False) -> None:
             _bad(f"the workspace '{b['name']}' must be a u8 buffer with one static size")
     # buckets (counted before they are listed: a document must not make a reader build a list of 10**30 combinations)
     n_combos = math.prod(len(v) for v in dims.values())
-    if n_combos > MAX_BUCKETS:
-        _bad(f"dims have {n_combos} bucket combinations, more than the {MAX_BUCKETS} a plan may have")
     buckets = doc["buckets"]
-    if not isinstance(buckets, list) or len(buckets) != n_combos:
-        _bad(f"buckets must have one entry per combination of the dims ({n_combos}), in order")
-    combos = bucket_combinations({n: v for n, v in dims.items()})
+    if explicit_buckets:
+        if not isinstance(buckets, list) or not buckets or len(buckets) > MAX_BUCKETS:
+            _bad(f"buckets must be a non-empty list of at most {MAX_BUCKETS} explicit bucket entries")
+        if not dims or len(buckets) >= n_combos:
+            _bad(
+                "bucket_mode 'explicit' requires a strict subset of the Cartesian product of dims (omit bucket_mode when every combination is listed)"
+            )
+        dim_names = sorted(dims)
+        allowed = {n: set(v) for n, v in dims.items()}
+        seen_vals: "dict[str, set[int]]" = {n: set() for n in dim_names}
+        combos: "list[dict[str, int]]" = []
+        prev_key: "tuple[int, ...] | None" = None
+        for bucket in buckets:
+            _keys(bucket, "a bucket", ["values", "steps"])
+            vals = bucket["values"]
+            if (
+                not isinstance(vals, dict)
+                or set(vals) != set(dim_names)
+                or any(not _is_int(vals[n]) or vals[n] not in allowed[n] for n in dim_names)
+            ):
+                _bad(f"an explicit bucket's values must map every dim in {dim_names} to an int in its dims list, got {vals!r}")
+            key = tuple(vals[n] for n in dim_names)
+            if prev_key is not None and key <= prev_key:
+                _bad(f"explicit buckets must be unique and in strictly increasing lexicographic order by {dim_names}, got {vals!r}")
+            prev_key = key
+            for n in dim_names:
+                seen_vals[n].add(vals[n])
+            combos.append({n: vals[n] for n in dim_names})
+        for n in dim_names:
+            unused = sorted(allowed[n] - seen_vals[n])
+            if unused:
+                _bad(f"dims.{n} lists value(s) {unused} that appear in no explicit bucket")
+    else:
+        if n_combos > MAX_BUCKETS:
+            _bad(f"dims have {n_combos} bucket combinations, more than the {MAX_BUCKETS} a plan may have")
+        if not isinstance(buckets, list) or len(buckets) != n_combos:
+            _bad(f"buckets must have one entry per combination of the dims ({n_combos}), in order")
+        combos = bucket_combinations({n: v for n, v in dims.items()})
     sizes = {n: 0 for n in by_name}
     shapes_by_bucket: "list[dict[str, tuple[str, tuple[int, ...]]]]" = []
     for combo, bucket in zip(combos, buckets):
-        _keys(bucket, "a bucket", ["values", "steps"])
-        if bucket["values"] != combo or any(not _is_int(v) for v in bucket["values"].values()):
-            _bad(f"the buckets must follow the combinations of the dims in order: expected {combo}, got {bucket['values']!r}")
+        if not explicit_buckets:
+            _keys(bucket, "a bucket", ["values", "steps"])
+            if bucket["values"] != combo or any(not _is_int(v) for v in bucket["values"].values()):
+                _bad(f"the buckets must follow the combinations of the dims in order: expected {combo}, got {bucket['values']!r}")
         try:
             shapes = buffer_shapes(doc, combo)
         except TilefishPlanError as e:
@@ -1945,12 +2075,17 @@ def load_plan(
             f"the manifest in {str(directory)!r} is an instrumented export (docs/en/instrument.md): its plans are loaded with instrumented=True"
         )
     check_against_manifest(doc, manifest)
+    buckets_arg: Any = (
+        [dict(b["values"]) for b in doc["buckets"]]
+        if doc.get("bucket_mode") == BUCKET_MODE_EXPLICIT
+        else {n: v for n, v in doc["dims"].items()}
+    )
     try:
-        derived = plan(graph, {n: v for n, v in doc["dims"].items()}, reuse=doc["reuse"])
+        derived = plan(graph, buckets_arg, reuse=doc["reuse"])
     except (TilefishPlanError, TilefishPreconditionError) as e:  # the graph (or an operator it calls) is not what it was: the plan on disk is stale
         from ._fusion import other_version_of_plan
 
-        version = other_version_of_plan(graph, doc, lambda g: plan(g, {n: v for n, v in doc["dims"].items()}, reuse=doc["reuse"]))
+        version = other_version_of_plan(graph, doc, lambda g: plan(g, buckets_arg, reuse=doc["reuse"]))
         raise TilefishManifestError(
             f"the plan in {str(directory)!r} is not the plan of graph '{graph.graph.name}' as this process holds it: the graph can no longer be planned for the "
             f"same buckets ({str(e)[:400]}); " + (version if version else "export it again (and pin the new plan)")
@@ -1959,7 +2094,7 @@ def load_plan(
     if why is not None:
         from ._fusion import other_version_of_plan
 
-        version = other_version_of_plan(graph, doc, lambda g: plan(g, {n: v for n, v in doc["dims"].items()}, reuse=doc["reuse"]))
+        version = other_version_of_plan(graph, doc, lambda g: plan(g, buckets_arg, reuse=doc["reuse"]))
         raise TilefishManifestError(
             f"the plan in {str(directory)!r} is not the plan of graph '{graph.graph.name}' as this process holds it: {why}; "
             + (version if version else "the graph (or an operator it calls) changed since the plan was exported, so its steps are stale: export it again (and pin the new plan)")

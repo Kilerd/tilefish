@@ -45,7 +45,7 @@ it from the first view and holds the others to it, as a single launch does.
  "reuse": false, "arena_alignment": 256, "arena_bytes": 9634048, "buffers": [ ... ], "outputs": ["out0"], "buckets": [ ... ], "plan_digest": "<64 hex>"}
 ```
 
-Exactly these keys, no others and none missing (a reader refuses the file otherwise), and optionally `roles`:
+Exactly these keys, no others and none missing (a reader refuses the file otherwise), and optionally `roles` and `bucket_mode`:
 
 | key | type and rule |
 |---|---|
@@ -63,6 +63,7 @@ Exactly these keys, no others and none missing (a reader refuses the file otherw
 | `buckets` | list with one entry per bucket combination (section 5), each `{"values": {...}, "steps": [...]}` (section 7). |
 | `plan_digest` | 64 lowercase hex digits (section 3). |
 | `roles` (optional) | the string `"declared"`, present exactly when the graph declares which parameters are inputs and which weights (`@tilefish.graph(inputs=..., weights=...)`, section 6). Any other value is refused. A plan of a graph that declares nothing has no `roles` and is, with its digest, what it always was; a reader that predates the key (the published crate 0.0.2, tilefish 0.0.4) refuses a plan that has it. |
+| `bucket_mode` (optional) | the string `"explicit"`, present exactly when `buckets` lists an explicit strict subset of the Cartesian product of `dims` (coupled multi-dim buckets, section 5). Any other value is refused. A Cartesian plan omits `bucket_mode` and is, with its digest, what it always was; a reader that predates the key refuses a plan that has it. |
 
 **Integers are JSON integers**: a reader refuses `2.0`, `1e3` and `true` where an integer is wanted (Python: `type(v) is int`).
 
@@ -108,15 +109,16 @@ magnitude, so that every language reads the same number); a file larger than
 
 ## 5. Dimensions, buckets and shape expressions
 
-* `dims` names every dimension that appears in any shape. The **bucket combinations** are the Cartesian product of the lists, with the names sorted (code point order),
+* `dims` names every dimension that appears in any shape. Without `bucket_mode`, the **bucket combinations** are the Cartesian product of the lists, with the names sorted (code point order),
   **the first name varying slowest**, each list ascending: for `{"B": [1, 2], "M": [32, 64]}` they are `B1 M32`, `B1 M64`, `B2 M32`, `B2 M64`. `buckets` has exactly one
   entry per combination, in this order, and `buckets[i].values` is the object `{name: size}` of the i-th.
+* **Explicit (coupled) buckets (`"bucket_mode": "explicit"`).** When `bucket_mode` is `"explicit"`, `buckets` lists a non-empty strict subset of the Cartesian product of `dims` (at most 4096 entries; `dims` must be non-empty and `len(buckets) < product(len(dims[k]))`). Each entry's `values` maps every name in `dims` to an integer in `dims[k]`; the entries are unique and in strictly increasing lexicographic order by sorted dimension name; and every value in every `dims[k]` appears in at least one entry. When an explicit list equals the full Cartesian product of `dims`, the writer omits `bucket_mode`.
 * A **shape entry** (of a buffer) is a JSON integer >= 1 or a string: a *dimension expression*, the grammar of the manifest's shapes: integers, names, `+`, `-`, `*`, `//`
   (exact), unary `-`, parentheses and `cdiv(a, b)`, at most 512 characters. Python writes only affine forms (`"M"`, `"3*M"`, `"2*M + 3"`). It must mention only names in `dims`
   and evaluate to an integer >= 1 for every combination; an expression that is not an affine form that folds to an integer under the combination's values is refused.
 * **Selecting a bucket at a call.** The host binds the dimensions from the sizes of the external tensors it is given (each external's `shape` expressions are equations;
   `3*M` against 192 gives `M = 64`, and a size that is not a whole multiple is a refusal), exactly as it binds the dimensions of one launch. Every name in `dims` must be
-  bound, and its value must be in its list; else the call is refused with the kind `bucket` and nothing runs. Two externals that bind a name differently are refused.
+  bound, and the bound combination must be one of the plan's `buckets`; else the call is refused with the kind `bucket` and nothing runs. Two externals that bind a name differently are refused.
 * **A dimension only an operator's `Out` parameters mention.** An extern may write a tensor whose dimension no argument of the call has (a `[B]` mask made from a
   device scalar: manifest schema 3, section 7). In a graph such a call binds it to the graph's dimension that is the same `Dim` (its name, `divisible_by` and
   `buckets`): the plan is made per bucket of the graph's dimensions, so the step's `Out` buffer has the bucket's size, and the step binds the entry's dimension from
