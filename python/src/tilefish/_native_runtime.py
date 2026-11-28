@@ -1,0 +1,577 @@
+"""Bridge between PyTorch tensors/streams and the Rust `tilefish._native` runtime (Single Source of Truth).
+
+Handles:
+1. Preloading PyTorch's already-mapped `libcublasLt.so*` and `libcudnn.so*` with `RTLD_GLOBAL` so `cudarc`
+   binds to PyTorch's exact loaded shared library rather than loading a second copy;
+2. Per-device `NativeContext`, `NativeKernel`, `NativeGemm`, `NativeConv`, and workspace caches (cleared by
+   `clear_caches()`);
+3. Zero-copy single-op replay (`replay_kernel`, `replay_gemm`, `replay_conv`) routed through Rust `crates/tilefish`;
+4. Zero-copy plan-step replay (`plan_kernel_*`, `plan_gemm_*`, `plan_conv_*`) and direct Rust `NativePlanRun` /
+   `NativeSetRun` instantiation (`instantiate_plan`, `instantiate_plan_set`).
+"""
+
+from __future__ import annotations
+
+import glob
+import importlib.util
+import math
+import os
+import re
+import threading
+from typing import Any, Mapping, Sequence
+
+from . import _native
+from .errors import TilefishRuntimeError
+
+_MAPS = "/proc/self/maps"
+_CUBLASLT_RE = re.compile(r"^libcublasLt\.so(\.\d+)*$")
+_CUDNN_RE = re.compile(r"^libcudnn\.so(\.\d+)*$")
+
+_DTYPE_BYTES: "dict[str, int]" = {
+    "bf16": 2,
+    "bfloat16": 2,
+    "torch.bfloat16": 2,
+    "f16": 2,
+    "float16": 2,
+    "torch.float16": 2,
+    "f32": 4,
+    "float32": 4,
+    "torch.float32": 4,
+    "i32": 4,
+    "int32": 4,
+    "torch.int32": 4,
+    "i64": 8,
+    "int64": 8,
+    "torch.int64": 8,
+    "u8": 1,
+    "uint8": 1,
+    "torch.uint8": 1,
+    "e4m3": 1,
+    "float8_e4m3fn": 1,
+    "torch.float8_e4m3fn": 1,
+    "e5m2": 1,
+    "float8_e5m2": 1,
+    "torch.float8_e5m2": 1,
+}
+
+_lock = threading.Lock()
+_preloaded: "set[str]" = set()
+_contexts: "dict[int, Any]" = {}
+_kernels: "dict[tuple[Any, ...], Any]" = {}
+_gemms: "dict[tuple[Any, ...], Any]" = {}
+_convs: "dict[tuple[Any, ...], Any]" = {}
+_workspaces: "dict[tuple[int, str], Any]" = {}
+
+
+def clear_caches() -> None:
+    """Release all cached native kernels, GEMMs, Convs, workspaces, and contexts."""
+    with _lock:
+        _kernels.clear()
+        _gemms.clear()
+        _convs.clear()
+        _workspaces.clear()
+        _contexts.clear()
+
+
+# -- PyTorch CUDA library preloading -----------------------------------------------------------------------
+
+
+def _mapped_paths(pattern: "re.Pattern[str]") -> "list[str]":
+    """Distinct real paths matching ``pattern`` in ``/proc/self/maps`` (Linux only; empty on macOS/Windows)."""
+    try:
+        with open(_MAPS, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return []
+    found: "set[str]" = set()
+    for line in text.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        path = parts[5]
+        if path.endswith(" (deleted)"):
+            path = path[: -len(" (deleted)")]
+        if pattern.match(os.path.basename(path)):
+            found.add(os.path.realpath(path))
+    return sorted(found)
+
+
+def _wheel_lib_path(pkg: str, glob_pat: str, name_re: "re.Pattern[str]") -> "str | None":
+    try:
+        spec = importlib.util.find_spec(pkg)
+    except (ImportError, ValueError):
+        return None
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    for directory in spec.submodule_search_locations:
+        candidates = sorted(
+            p for p in glob.glob(os.path.join(directory, glob_pat)) if name_re.match(os.path.basename(p))
+        )
+        if candidates:
+            return os.path.realpath(candidates[-1])
+    return None
+
+
+def _trigger_torch_cublaslt() -> None:
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return
+        a = torch.ones(16, 16, dtype=torch.bfloat16, device="cuda")
+        torch.mm(a, a)
+        torch.cuda.synchronize()
+    except Exception:  # noqa: BLE001
+        return
+
+
+def _find_cuda_lib(kind: str) -> "str | None":
+    if kind == "cublaslt":
+        mapped = _mapped_paths(_CUBLASLT_RE)
+        if not mapped:
+            _trigger_torch_cublaslt()
+            mapped = _mapped_paths(_CUBLASLT_RE)
+        if len(mapped) > 1:
+            raise TilefishRuntimeError(
+                f"this process has mapped {len(mapped)} different libcublasLt files ({', '.join(mapped)}); "
+                "cuBLASLt is bound to the one torch uses, and which that is cannot be told"
+            )
+        if mapped:
+            return mapped[0]
+        return _wheel_lib_path("nvidia.cublas.lib", "libcublasLt.so*", _CUBLASLT_RE)
+    if kind == "cudnn":
+        mapped = _mapped_paths(_CUDNN_RE)
+        if not mapped:
+            try:
+                import torch  # noqa: F401
+            except Exception:  # noqa: BLE001
+                pass
+            mapped = _mapped_paths(_CUDNN_RE)
+        if len(mapped) > 1:
+            raise TilefishRuntimeError(
+                f"this process has mapped {len(mapped)} different libcudnn files ({', '.join(mapped)}); "
+                "cuDNN is bound to the one torch uses, and which that is cannot be told"
+            )
+        if mapped:
+            return mapped[0]
+        return _wheel_lib_path("nvidia.cudnn.lib", "libcudnn.so*", _CUDNN_RE)
+    raise ValueError(f"unknown CUDA library kind {kind!r}")
+
+
+def preload_torch_cuda_libs(*, cublaslt: bool = False, cudnn: bool = False) -> None:
+    """Promote PyTorch's loaded `libcublasLt` / `libcudnn` into `RTLD_GLOBAL` before Rust `cudarc` loads them."""
+    targets = []
+    if cublaslt:
+        targets.append("cublaslt")
+    if cudnn:
+        targets.append("cudnn")
+    for kind in targets:
+        with _lock:
+            if kind in _preloaded:
+                continue
+        path = _find_cuda_lib(kind)
+        if path is not None:
+            _native.preload_cuda_lib(path)
+        with _lock:
+            _preloaded.add(kind)
+
+
+# -- context & loaded binary caches ------------------------------------------------------------------------
+
+
+def context_for(device_index: int) -> Any:
+    """Return the cached `NativeContext` for CUDA device ``device_index`` (primary context shared with torch)."""
+    with _lock:
+        ctx = _contexts.get(device_index)
+    if ctx is None:
+        ctx = _native.NativeContext.primary(device_index)
+        with _lock:
+            ctx = _contexts.setdefault(device_index, ctx)
+    return ctx
+
+
+def _workspace_tensor(torch: Any, device_index: int, kind: str, nbytes: int) -> Any:
+    """Cached 256-byte-aligned `uint8` CUDA tensor of at least ``max(nbytes, 1)`` bytes."""
+    want = max(int(nbytes), 1)
+    key = (device_index, kind)
+    with _lock:
+        buf = _workspaces.get(key)
+    if buf is None or int(buf.numel()) < want:
+        buf = torch.empty(want, dtype=torch.uint8, device=f"cuda:{device_index}")
+        with _lock:
+            _workspaces[key] = buf
+    return buf
+
+
+def _buckets_key(buckets: "Mapping[str, int] | None") -> "tuple[tuple[str, int], ...]":
+    if not buckets:
+        return ()
+    return tuple(sorted((str(k), int(v)) for k, v in buckets.items()))
+
+
+def _native_manifest_for_partition(manifest: Any) -> "tuple[Any, int | None]":
+    """Apply the active green-context SM partition (if any) to `manifest.native_manifest()`."""
+    from . import _cuda
+
+    sms = _cuda.current_partition()
+    nm = manifest.native_manifest()
+    if sms is not None:
+        nm = nm.with_sm_partition(int(sms))
+    return nm, sms
+
+
+def load_kernel(manifest: Any, op: str, buckets: "Mapping[str, int] | None", arch: str, device_index: int) -> Any:
+    """Load (and cache) a verified `NativeKernel` from ``manifest`` on device ``device_index``."""
+    nm, sms = _native_manifest_for_partition(manifest)
+    bkey = _buckets_key(buckets)
+    key = (manifest.digest, op, bkey, arch, device_index, bool(manifest.instrumented), sms)
+    with _lock:
+        nk = _kernels.get(key)
+    if nk is None:
+        ctx = context_for(device_index)
+        nk = nm.kernel(ctx, op, buckets=dict(bkey) or None, arch=arch)
+        with _lock:
+            nk = _kernels.setdefault(key, nk)
+    return nk
+
+
+def load_gemm(manifest: Any, op: str, buckets: "Mapping[str, int] | None", arch: str, device_index: int) -> Any:
+    """Load (and cache) a verified `NativeGemm` from ``manifest`` on device ``device_index``."""
+    preload_torch_cuda_libs(cublaslt=True)
+    nm, sms = _native_manifest_for_partition(manifest)
+    bkey = _buckets_key(buckets)
+    key = (manifest.digest, op, bkey, arch, device_index, sms)
+    with _lock:
+        ng = _gemms.get(key)
+    if ng is None:
+        ctx = context_for(device_index)
+        ng = nm.gemm(ctx, op, buckets=dict(bkey) or None, arch=arch)
+        with _lock:
+            ng = _gemms.setdefault(key, ng)
+    return ng
+
+
+def load_conv(manifest: Any, op: str, buckets: "Mapping[str, int] | None", arch: str, device_index: int) -> Any:
+    """Load (and cache) a verified `NativeConv` from ``manifest`` on device ``device_index``."""
+    preload_torch_cuda_libs(cudnn=True)
+    nm, sms = _native_manifest_for_partition(manifest)
+    bkey = _buckets_key(buckets)
+    key = (manifest.digest, op, bkey, arch, device_index, sms)
+    with _lock:
+        nc = _convs.get(key)
+    if nc is None:
+        ctx = context_for(device_index)
+        nc = nm.conv(ctx, op, buckets=dict(bkey) or None, arch=arch)
+        with _lock:
+            nc = _convs.setdefault(key, nc)
+    return nc
+
+
+# -- zero-copy region dict builder (for raw device addresses / plan arenas) --------------------------------
+
+
+def tensor_region(
+    ptr: int,
+    device_index: int,
+    dtype: str,
+    shape: "Sequence[int]",
+    *,
+    strides: "Sequence[int] | None" = None,
+    offset: int = 0,
+    len_bytes: "int | None" = None,
+    access: str = "inout",
+    owner: Any = None,
+) -> "dict[str, Any]":
+    """Build a zero-copy tensor descriptor dict accepted by `tilefish._native` (`OwnedTensor::from_py`)."""
+    shape_list = [int(s) for s in shape]
+    itemsize = _DTYPE_BYTES.get(dtype)
+    if itemsize is None:
+        raise TilefishRuntimeError(f"unsupported tensor dtype {dtype!r}")
+    if len_bytes is None:
+        if any(s == 0 for s in shape_list):
+            computed = 0
+        elif strides is not None:
+            span = 1 + sum((s - 1) * int(st) for s, st in zip(shape_list, strides))
+            computed = (int(offset) + span) * itemsize
+        else:
+            computed = (int(offset) + math.prod(shape_list)) * itemsize
+        len_bytes = computed
+    d: "dict[str, Any]" = {
+        "addr": int(ptr),
+        "len_bytes": int(len_bytes),
+        "device": int(device_index),
+        "dtype": dtype,
+        "shape": shape_list,
+        "offset": int(offset),
+        "access": access,
+    }
+    if strides is not None:
+        d["strides"] = [int(st) for st in strides]
+    if owner is not None:
+        d["owner"] = owner
+    return d
+
+
+def info_to_region(info: Any, device_index: int, *, access: str = "inout") -> "dict[str, Any]":
+    """Convert a `tilefish._launch.TensorInfo` (with a live CUDA pointer) to a native region dict."""
+    if info.contiguous:
+        return tensor_region(info.ptr, device_index, info.dtype, info.shape, access=access)
+    return tensor_region(info.ptr, device_index, info.dtype, info.shape, strides=info.strides, offset=0, access=access)
+
+
+# -- single-op replay (called by tilefish.runtime) ---------------------------------------------------------
+
+
+def _scratch_bytes_for_kernel(torch: Any, built: Any, grid: "Sequence[int]", device_index: int) -> int:
+    """Compute the exact global scratch byte size for a single-op kernel launch (mirrors `crates/tilefish/src/plan.rs`)."""
+    per_cta = int(built.launch.global_scratch_size)
+    if per_cta <= 0:
+        return 0
+    cluster = built.launch.cluster_dims
+    num_ctas = int(cluster[0]) * int(cluster[1]) * int(cluster[2])
+    programs = math.prod(int(g) for g in grid)
+    if built.spec.persistent:
+        from . import _cuda
+
+        part = _cuda.current_partition()
+        sms = int(part) if part is not None else int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+        max_progs = max(1, sms // max(num_ctas, 1))
+        programs = min(programs, max_progs)
+    return per_cta * programs * num_ctas
+
+
+def replay_kernel(
+    manifest: Any,
+    prep: Any,
+    built: Any,
+    device_index: int,
+    *,
+    probes: Any = None,
+) -> bool:
+    """Execute a single-op kernel replay via Rust `NativeKernel`.
+
+    Returns ``True`` if executed natively, or ``False`` if the caller passed a custom ``probes.buffer`` torch
+    tensor (which falls back to `_launch_built` so the caller's pre-allocated buffer is written directly).
+    """
+    if probes is not None and probes.buffer is not None:
+        return False
+
+    import torch
+
+    arch = built.arch
+    nk = load_kernel(manifest, prep.spec.op, prep.spec.buckets, arch, device_index)
+    names = nk.tensor_names
+    tensors: "list[Any]" = []
+    for name in names:
+        if name == "global_scratch":
+            need = _scratch_bytes_for_kernel(torch, built, prep.grid, device_index)
+            tensors.append(_workspace_tensor(torch, device_index, "kernel_scratch", need))
+        else:
+            tensors.append(prep.tensors[name])
+
+    given_dict = {a.name: int(prep.scalars[a.name]) for a in prep.spec.args if a.kind == "given"}
+    given = given_dict if given_dict else None
+
+    with torch.cuda.device(device_index):
+        stream = int(torch.cuda.current_stream(device_index).cuda_stream)
+        if probes is not None and built.instrument is not None:
+            ctx = context_for(device_index)
+            nbytes = nk.probe_bytes(tensors, given=given)
+            if nbytes is not None:
+                from ._probes import Launch
+
+                pbuf = _native.NativeProbeBuffer(ctx, stream, int(nbytes))
+                nk.launch_probed(stream, tensors, pbuf, given=given)
+                doc = pbuf.collect()
+                launch = Launch.from_json(doc)
+                if launch.manifest_digest is None:
+                    launch.manifest_digest = manifest.digest
+                probes.launches.append(launch)
+                return True
+        nk.launch(stream, tensors, given=given)
+    return True
+
+
+def replay_gemm(
+    manifest: Any,
+    spec: Any,
+    call_tensors: "Mapping[str, Any]",
+    out: Any,
+    device_index: int,
+) -> None:
+    """Execute a pinned cuBLASLt GEMM replay via Rust `NativeGemm`."""
+    import torch
+
+    cap = torch.cuda.get_device_capability(device_index)
+    arch = f"sm_{cap[0] * 10 + cap[1]}"
+    ng = load_gemm(manifest, spec.op, spec.buckets, arch, device_index)
+    ws_bytes = max(int(ng.workspace_required), int(ng.workspace_bytes), 1)
+    ws = _workspace_tensor(torch, device_index, "gemm", ws_bytes)
+    tensors = [call_tensors[p.name] for p in spec.op_params] if hasattr(spec, "op_params") else _gemm_tensor_list(spec, call_tensors, out)
+    if tensors[-1] is not out:
+        tensors.append(out)
+    tensors.append(ws)
+    with torch.cuda.device(device_index):
+        stream = int(torch.cuda.current_stream(device_index).cuda_stream)
+        ng.launch(stream, tensors)
+
+
+def _gemm_tensor_list(spec: Any, call_tensors: "Mapping[str, Any]", out: Any) -> "list[Any]":
+    """Order `[a, b, (bias?), (c?), out]` matching `crates/tilefish/src/gemm.rs`."""
+    names = [n for n in ("a", "b") if n in call_tensors]
+    if len(names) < 2:
+        # Fallback to signature order of input tensors
+        ordered = [t for t in call_tensors.values()]
+        return [*ordered, out]
+    out_list = [call_tensors["a"], call_tensors["b"]]
+    if getattr(spec, "bias", False):
+        out_list.append(call_tensors["bias"])
+    if getattr(spec, "beta", 0):
+        out_list.append(call_tensors["c"])
+    out_list.append(out)
+    return out_list
+
+
+def replay_conv(
+    manifest: Any,
+    spec: Any,
+    call_tensors: "Mapping[str, Any]",
+    out: Any,
+    device_index: int,
+) -> None:
+    """Execute a pinned cuDNN forward convolution replay via Rust `NativeConv`."""
+    import torch
+
+    cap = torch.cuda.get_device_capability(device_index)
+    arch = f"sm_{cap[0] * 10 + cap[1]}"
+    nc = load_conv(manifest, spec.op, spec.buckets, arch, device_index)
+    ws_bytes = max(int(nc.workspace_required), int(nc.workspace_bytes), 1)
+    ws = _workspace_tensor(torch, device_index, "conv", ws_bytes)
+    tensors = [call_tensors["x"], call_tensors["w"], out, ws]
+    with torch.cuda.device(device_index):
+        stream = int(torch.cuda.current_stream(device_index).cuda_stream)
+        nc.launch(stream, tensors)
+
+
+# -- plan-step replay helpers (called by tilefish._planrun on TorchBackend) --------------------------------
+
+
+def plan_gemm_launch(
+    ng: Any,
+    spec: Any,
+    real_infos: "Mapping[str, Any]",
+    names: "Sequence[str]",
+    workspace_ptr: int,
+    workspace_bytes: int,
+    stream: int,
+    device_index: int,
+) -> None:
+    """Launch a pinned GEMM step of a plan via Rust `NativeGemm` using arena/external addresses."""
+    tensors = [info_to_region(real_infos[n], device_index, access="in") for n in names[:-1]]
+    tensors.append(info_to_region(real_infos[names[-1]], device_index, access="out"))
+    tensors.append(
+        tensor_region(
+            workspace_ptr,
+            device_index,
+            "u8",
+            [int(workspace_bytes)],
+            len_bytes=int(workspace_bytes),
+            access="out",
+        )
+    )
+    ng.launch(stream, tensors)
+
+
+def plan_conv_launch(
+    nc: Any,
+    real_infos: "Mapping[str, Any]",
+    names: "Sequence[str]",
+    workspace_ptr: int,
+    workspace_bytes: int,
+    stream: int,
+    device_index: int,
+) -> None:
+    """Launch a pinned Conv step of a plan via Rust `NativeConv` using arena/external addresses."""
+    tensors = [
+        info_to_region(real_infos[names[0]], device_index, access="in"),
+        info_to_region(real_infos[names[1]], device_index, access="in"),
+        info_to_region(real_infos[names[-1]], device_index, access="out"),
+        tensor_region(
+            workspace_ptr,
+            device_index,
+            "u8",
+            [int(workspace_bytes)],
+            len_bytes=int(workspace_bytes),
+            access="out",
+        ),
+    ]
+    nc.launch(stream, tensors)
+
+
+def plan_kernel_launch(
+    nk: Any,
+    real_infos: "Mapping[str, Any]",
+    given: "Mapping[str, int] | None",
+    workspace_ptr: "int | None",
+    workspace_bytes: int,
+    stream: int,
+    device_index: int,
+) -> None:
+    """Launch a kernel step of a plan via Rust `NativeKernel` using arena/external addresses."""
+    tensors = []
+    for name in nk.tensor_names:
+        if name == "global_scratch":
+            assert workspace_ptr is not None
+            tensors.append(
+                tensor_region(
+                    workspace_ptr,
+                    device_index,
+                    "u8",
+                    [int(workspace_bytes)],
+                    len_bytes=int(workspace_bytes),
+                    access="out",
+                )
+            )
+        else:
+            tensors.append(info_to_region(real_infos[name], device_index, access="inout"))
+    nk.launch(stream, tensors, given=dict(given) if given else None)
+
+
+# -- direct Rust PlanRun / SetRun instantiation helpers ----------------------------------------------------
+
+
+def instantiate_plan(
+    plan: Any,
+    *,
+    device_index: int = 0,
+    buckets: "Mapping[str, int] | None" = None,
+    probed: bool = False,
+) -> Any:
+    """Instantiate an exported `Plan` directly as a Rust `NativePlanRun` (zero Python step-loop overhead)."""
+    import torch
+
+    preload_torch_cuda_libs(cublaslt=True, cudnn=True)
+    native_plan = plan.native_plan()
+    if native_plan is None:
+        raise TilefishRuntimeError(f"plan '{plan.name}' has no verified native handle (export or load it from disk first)")
+    ctx = context_for(device_index)
+    with torch.cuda.device(device_index):
+        stream = int(torch.cuda.current_stream(device_index).cuda_stream)
+        return native_plan.instantiate(ctx, stream, buckets=buckets, probed=probed)
+
+
+def instantiate_plan_set(
+    plan_set: Any,
+    names: "Sequence[str]",
+    *,
+    device_index: int = 0,
+) -> Any:
+    """Instantiate an exported `PlanSet` directly as a Rust `NativeSetRun` sharing one Rust arena."""
+    import torch
+
+    preload_torch_cuda_libs(cublaslt=True, cudnn=True)
+    native_set = plan_set.native_plan_set()
+    ctx = context_for(device_index)
+    with torch.cuda.device(device_index):
+        stream = int(torch.cuda.current_stream(device_index).cuda_stream)
+        return native_set.instantiate(ctx, stream, list(names))

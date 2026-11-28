@@ -207,7 +207,7 @@ def test_a_file_that_is_not_a_plan_is_refused(directory):
     with pytest.raises(TilefishManifestError, match="is not a tilefish plan of schema"):
         load(directory, trust_directory=True)
     (directory / "plan.json").write_text('{"schema": "tilefish.plan.v1", "schema": "tilefish.plan.v1"}')
-    with pytest.raises(TilefishManifestError, match="the key 'schema' twice"):
+    with pytest.raises(TilefishManifestError, match=r'''the key ['"]schema['"] twice'''):
         load(directory, trust_directory=True)
     (directory / "plan.json").write_text('{"schema": "tilefish.plan.v1", "x": NaN}')
     with pytest.raises(TilefishManifestError, match="not strict JSON"):

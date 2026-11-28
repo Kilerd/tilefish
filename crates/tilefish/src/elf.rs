@@ -241,6 +241,43 @@ impl<'a> Elf<'a> {
         Ok(Self { ident, ty, machine, version, flags, sections, blob, shstrndx })
     }
 
+    /// The 16 bytes of `e_ident`.
+    pub fn ident(&self) -> &[u8; 16] {
+        &self.ident
+    }
+
+    /// `e_type`.
+    pub fn ty(&self) -> u16 {
+        self.ty
+    }
+
+    /// `e_machine`.
+    pub fn machine(&self) -> u16 {
+        self.machine
+    }
+
+    /// `e_version`.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// `e_flags`.
+    pub fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    /// The index of the section name table (`e_shstrndx`).
+    pub fn shstrndx(&self) -> usize {
+        self.shstrndx
+    }
+
+    /// `(declared, reserved)`: the sizes of `.nv.shared.<symbol>` and `.nv.shared.reserved.0` (0 when absent).
+    pub fn shared_sizes(&self, symbol: &str) -> (u64, u64) {
+        let declared = self.section(&format!(".nv.shared.{symbol}")).map_or(0, |s| s.size);
+        let reserved = self.section(".nv.shared.reserved.0").map_or(0, |s| s.size);
+        (declared, reserved)
+    }
+
     /// The contents of a section (empty for a `NOBITS` section, which has none in the file).
     pub fn data(&self, s: &Section) -> &'a [u8] {
         if s.ty == SHT_NOBITS {

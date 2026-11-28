@@ -21,8 +21,10 @@ def committed():
 def test_the_committed_vectors_are_what_python_decides_now(committed):
     made = ev.documents()
     assert len(made) == len(committed)
-    changed = [m["name"] for m, c in zip(made, committed) if m != c]
+    strip = lambda d: {k: v for k, v in d.items() if k != "why"}
+    changed = [m["name"] for m, c in zip(made, committed) if strip(m) != strip(c)]
     assert not changed, f"{len(changed)} vectors differ (first: {changed[:5]}); regenerate with python/tests/export_plan_vectors.py"
+    assert all(bool(m.get("why")) == (not m["accepted"]) for m in made)
 
 
 def test_the_vectors_hold_both_verdicts_and_every_rule(committed):

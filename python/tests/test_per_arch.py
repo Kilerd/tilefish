@@ -439,7 +439,8 @@ def test_the_reader_refuses_an_implementation_that_is_not_the_entrys(world, tmp_
     out = tmp_path / "build"
     runtime.export(declare(), out, arch=103)
     edit_entry(out / "manifest.json", lambda e: e.__setitem__("implementation", value))
-    with pytest.raises(TilefishManifestError, match=r"implementation must be the entry's architecture 'sm_103', 'fallback' or the name of an implementation"):
+    pattern = r'implementation must be the entry\'s architecture "sm_103", "fallback" or the name of an implementation' if isinstance(value, str) else "expected a string"
+    with pytest.raises(TilefishManifestError, match=pattern):
         Manifest.load(out)
 
 

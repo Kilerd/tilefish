@@ -109,18 +109,18 @@ def align_up(n: int, to: int = ARENA_ALIGNMENT) -> int:
 
 
 def plan_digest(doc: "Mapping[str, Any]") -> str:
-    """The sha256 (lowercase hex) of a plan document: ``sha256(b"tilefish.plan-digest.v1\\0" + canonical_json(doc without "plan_digest" and "tilefish"))``.
+    """The sha256 (lowercase hex) of a plan document via Rust `tilefish::plan_digest` (single source of truth)."""
+    from . import _native
 
-    ``canonical_json`` is the one of the manifest digest: object keys sorted, separators ``","`` and ``":"``, no whitespace, non-ASCII escaped,
-    no ``NaN`` (a plan has only strings, integers, booleans and ``null``). The top-level ``tilefish`` (the version that wrote the file) is not
-    digested, as it is not in the manifest's. The plan includes ``manifest_digest``, so the digest pins every binary the plan launches.
-    """
+    if not isinstance(doc, dict):
+        raise TilefishManifestError(f"the plan cannot be digested, it is not plain JSON data: expected dict, got {type(doc).__name__}")
     try:
+        return _native.plan_digest(doc)
+    except OverflowError:
+        # Synthetic negative test vectors can carry >64-bit integers to verify strict readers reject them.
         body = {k: v for k, v in doc.items() if k not in ("plan_digest", "tilefish")}
         text = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    except (ValueError, TypeError, AttributeError, RecursionError) as e:  # RecursionError: a document nested deeper than the encoder can walk
-        raise TilefishManifestError(f"the plan cannot be digested, it is not plain JSON data: {type(e).__name__}: {str(e)[:200]}") from e
-    return hashlib.sha256(DIGEST_TAG + text.encode("utf-8")).hexdigest()
+        return hashlib.sha256(DIGEST_TAG + text.encode("utf-8")).hexdigest()
 
 
 # -- what a graph calls -------------------------------------------------------------------------------------------------------------
@@ -1038,6 +1038,41 @@ class Plan:
         self.directory: "pathlib.Path | None" = None  # where it was exported to or loaded from (a plan that was only made has none)
         self.manifest: Any = None  # the verified manifest of that directory (:class:`~tilefish.Manifest`)
         self.set_digest: "str | None" = None  # the digest of the plan set it was loaded through, when that was the pin
+        self._native: Any = None  # tilefish._native.NativeLaunchPlan (verified Rust handle, set on load)
+
+    def __deepcopy__(self, memo: "dict[int, Any]") -> "Plan":
+        import copy
+
+        dup = Plan(
+            self.graph,
+            copy.deepcopy(self._doc, memo),
+            copy.deepcopy(self._callees, memo),
+            copy.deepcopy(self._arena_variants, memo),
+        )
+        dup.directory = copy.deepcopy(self.directory, memo)
+        dup.manifest = copy.deepcopy(self.manifest, memo)
+        dup.set_digest = self.set_digest
+        dup._native = self._native
+        memo[id(self)] = dup
+        return dup
+
+    def native_plan(self) -> Any:
+        """Return the verified Rust `NativeLaunchPlan` handle (loading lazily if exported on disk without one)."""
+        if self._native is None:
+            if self.directory is None or self.manifest is None:
+                return None
+            from . import _native
+
+            plan_file = self.directory / plan_file_name(self.name)
+            if not plan_file.is_file():
+                plan_file = self.directory / PLAN_NAME
+            self._native = _native.NativeLaunchPlan.load_with_manifest(
+                str(plan_file),
+                self.manifest.native_manifest(),
+                pin=self.digest if self.manifest.pinned else None,
+                trust_directory=not self.manifest.pinned,
+            )
+        return self._native
 
     # -- what the document says -------------------------------------------------------------------------------------------------
 
@@ -1934,6 +1969,15 @@ def load_plan(
     loaded.manifest = manifest
     loaded.set_digest = set_pin
     manifest.pinned = pin is not None
+    from . import _native
+
+    plan_file = path / PLAN_NAME if path.is_dir() else path
+    loaded._native = _native.NativeLaunchPlan.load_with_manifest(
+        str(plan_file),
+        manifest.native_manifest(),
+        pin=pin,
+        trust_directory=(pin is None),
+    )
     return loaded
 
 
@@ -1952,14 +1996,12 @@ def plan_file_name(graph: str) -> str:
 
 
 def set_digest(doc: "Mapping[str, Any]") -> str:
-    """``sha256(b"tilefish.plan-set-digest.v1\\0" + canonical_json(doc without "set_digest" and "tilefish"))``: the digest of a plan set's index
-    (``plans.json``), which lists the digest of every plan, so pinning it pins every plan of the set, their one manifest and every binary."""
-    try:
-        body = {k: v for k, v in doc.items() if k not in ("set_digest", "tilefish")}
-        text = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    except (ValueError, TypeError, AttributeError, RecursionError) as e:
-        raise TilefishManifestError(f"the plan set cannot be digested, it is not plain JSON data: {type(e).__name__}: {str(e)[:200]}") from e
-    return hashlib.sha256(SET_DIGEST_TAG + text.encode("utf-8")).hexdigest()
+    """The sha256 (lowercase hex) of a plan set's index via Rust `tilefish::plan_set_digest` (single source of truth)."""
+    from . import _native
+
+    if not isinstance(doc, dict):
+        raise TilefishManifestError(f"the plan set cannot be digested, it is not plain JSON data: expected dict, got {type(doc).__name__}")
+    return _native.plan_set_digest(doc)
 
 
 def validate_set(doc: Any) -> None:
@@ -1991,11 +2033,40 @@ def validate_set(doc: Any) -> None:
             bad(f"plans maps graph names (identifiers) to plan digests (64 lowercase hex digits), got {name!r}: {digest!r}")
 
 
+def _parse_strict_plan_json(text: str, what: str, file: pathlib.Path) -> Any:
+    """Parse strict JSON via Rust ``tilefish._native.parse_strict_json`` and enforce double-exact integers (|n| <= 2**53)."""
+    from . import _native
+
+    try:
+        doc = _native.parse_strict_json(text)
+    except TilefishManifestError as e:
+        msg = str(e)
+        if "does not fit 64 bits" in msg:
+            num = msg.removeprefix("the integer ").removesuffix(" does not fit 64 bits")
+            raise TilefishManifestError(
+                f"the {what} is not strict JSON: the integer {num[:40]}{'...' if len(num) > 40 else ''} does not fit a double (at most 2**53 in magnitude)"
+            ) from None
+        if "does not fit" in msg or "constant " in msg or "twice" in msg or "nested too deeply" in msg:
+            raise TilefishManifestError(f"the {what} is not strict JSON: {msg}") from None
+        raise TilefishManifestError(f"the {what} {str(file)!r} is not valid JSON: {msg}") from None
+    stack: "list[Any]" = [doc]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+        elif type(node) is int and abs(node) > MAX_INT:
+            s = str(node)
+            raise TilefishManifestError(
+                f"the plan is not strict JSON: the integer {s[:40]}{'...' if len(s) > 40 else ''} does not fit a double (at most 2**53 in magnitude)"
+            )
+    return doc
+
+
 def read_plan_set(directory: "str | pathlib.Path", *, pin: "str | None" = None) -> "dict[str, Any]":
     """Read the index of a plan set (``<directory>/plans.json``): strict JSON, its digest against ``pin`` when given and against the ``set_digest`` it
     carries, then :func:`validate_set`. Returns the document. Raises :class:`~tilefish.errors.TilefishManifestError`."""
-    from ._manifest import _no_duplicate_keys, _parse_float, _reject_constant
-
     file = pathlib.Path(directory) / PLAN_SET_NAME
     try:
         if file.is_symlink():
@@ -2006,14 +2077,7 @@ def read_plan_set(directory: "str | pathlib.Path", *, pin: "str | None" = None) 
         text = file.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise TilefishManifestError(f"cannot read the plan set {str(file)!r}: {e}") from e
-    try:
-        doc = json.loads(text, parse_constant=_reject_constant, parse_float=_parse_float, parse_int=_parse_int, object_pairs_hook=_no_duplicate_keys)
-    except RecursionError as e:
-        raise TilefishManifestError(f"the plan set {str(file)!r} is nested too deeply to be read") from e
-    except TilefishManifestError:
-        raise
-    except ValueError as e:
-        raise TilefishManifestError(f"the plan set {str(file)!r} is not valid JSON: {e}") from e
+    doc = _parse_strict_plan_json(text, "plan set", file)
     if not isinstance(doc, dict) or type(doc.get("schema")) is not str or doc["schema"] != PLAN_SET_SCHEMA:
         raise TilefishManifestError(f"{str(file)!r} is not a tilefish plan set of schema {PLAN_SET_SCHEMA!r}")
     if pin is not None and not (isinstance(pin, str) and _HEX64.match(pin)):
@@ -2036,6 +2100,21 @@ class PlanSet:
         self.doc = doc
         self.directory = directory
         self.plans = plans
+        self._native: Any = None
+
+    def native_plan_set(self, *, pin: "str | None" = None, trust_directory: bool = False, instrumented: bool = False) -> Any:
+        """Return the verified Rust `NativePlanSet` handle for this plan set directory."""
+        if self._native is None or pin is not None or instrumented:
+            from . import _native
+
+            use_pin = pin if pin is not None else self.digest
+            self._native = _native.NativePlanSet.load(
+                str(self.directory),
+                pin=None if trust_directory and pin is None else use_pin,
+                trust_directory=trust_directory and pin is None,
+                instrumented=instrumented,
+            )
+        return self._native
 
     @property
     def digest(self) -> str:
@@ -2055,18 +2134,9 @@ class PlanSet:
 MAX_INT = 1 << 53  # the integers a double holds exactly: a plan number is read as one in every language
 
 
-def _parse_int(text: str) -> int:
-    value = int(text)
-    if abs(value) > MAX_INT:
-        raise TilefishManifestError(f"the plan is not strict JSON: the integer {text[:40]}{'...' if len(text) > 40 else ''} does not fit a double (at most 2**53 in magnitude)")
-    return value
-
-
 def read_plan(path: "str | pathlib.Path", *, pin: "str | None" = None) -> "dict[str, Any]":
     """Read ``plan.json`` (a directory holding it, or the file): strict JSON, the digest checked against the ``plan_digest`` it carries and against
     ``pin`` when given, then every rule of :func:`validate_doc`. Returns the document. Raises :class:`~tilefish.errors.TilefishManifestError`."""
-    from ._manifest import _no_duplicate_keys, _parse_float, _reject_constant
-
     path = pathlib.Path(path)
     file = path / PLAN_NAME if path.is_dir() else path
     try:
@@ -2076,14 +2146,7 @@ def read_plan(path: "str | pathlib.Path", *, pin: "str | None" = None) -> "dict[
         text = file.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise TilefishManifestError(f"cannot read the plan {str(file)!r}: {e}") from e
-    try:
-        doc = json.loads(text, parse_constant=_reject_constant, parse_float=_parse_float, parse_int=_parse_int, object_pairs_hook=_no_duplicate_keys)
-    except RecursionError as e:
-        raise TilefishManifestError(f"the plan {str(file)!r} is nested too deeply to be read") from e
-    except TilefishManifestError:
-        raise
-    except ValueError as e:
-        raise TilefishManifestError(f"the plan {str(file)!r} is not valid JSON: {e}") from e
+    doc = _parse_strict_plan_json(text, "plan", file)
     if not isinstance(doc, dict) or type(doc.get("schema")) is not str or doc["schema"] != PLAN_SCHEMA:
         raise TilefishManifestError(f"{str(file)!r} is not a tilefish plan of schema {PLAN_SCHEMA!r} (schema {doc.get('schema') if isinstance(doc, dict) else None!r})")
     if pin is not None and not (isinstance(pin, str) and _HEX64.match(pin)):

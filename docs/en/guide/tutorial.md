@@ -14,8 +14,8 @@ explained in the [glossary](glossary.md). To move a model you already have, read
   Python first.
 - **Steps 2 to 7 need no GPU** (macOS is fine; step 1 says what to install there). **Steps 8 to 13 need Linux with an NVIDIA GPU** and a driver recent enough for CUDA 12.8 (torch
   2.9.1's); you need no CUDA toolkit for them, torch's pip wheels bring the libraries.
-- **Step 10 (Rust)**: Rust from [rustup](https://rustup.rs). The crate's default CUDA bindings want a CUDA 13.2 driver or newer; step 10 says what
-  to do with an older one.
+- **Step 10 (Rust)**: Rust from [rustup](https://rustup.rs). The crate's default CUDA bindings want a CUDA 12.8 driver or newer; step 10 says how
+  to pick another feature if needed.
 - **Step 11 (C++)**: git, CMake 3.19 or newer, a C++17 compiler, and either a CUDA toolkit or the CUDA runtime of torch's pip wheels (step 11 shows
   both).
 
@@ -483,8 +483,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `instantiate_all` loads the binaries of every bucket and allocates the arena; the launch takes the inputs and outputs by name, and its last
 argument, `&[]`, gives the values of the plan's [device scalars](glossary.md#device-scalar) (this plan has none). The crate's default bindings are
-for a CUDA 13.2 driver or newer; with an older driver, add it as
-`cargo add tilefish@0.0.11 --no-default-features --features cuda-12080` (or `cuda-12040`, `cuda-13000`). It opens cuBLASLt at run time by name:
+for a CUDA 12.8 driver or newer; to pick another driver version, add it as
+`cargo add tilefish --no-default-features --features cuda-12040` (or `cuda-13000`, `cuda-13020`). It opens cuBLASLt at run time by name:
 if yours came with torch (a pip wheel) rather than a CUDA toolkit, put it on the library path first:
 
 ```sh

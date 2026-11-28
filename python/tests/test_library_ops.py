@@ -383,14 +383,14 @@ def test_a_well_formed_entry_validates():
 
 
 def test_the_fields_are_exactly_these():
-    refuses(lambda e: e.pop("algo"), "must have exactly the fields.*missing \\['algo'\\]")
-    refuses(lambda e: e.update(extra=1), "unknown \\['extra'\\]")
+    refuses(lambda e: e.pop("algo"), r"missing \['algo'\]|missing field `algo`")
+    refuses(lambda e: e.update(extra=1), r"unknown \['extra'\]|unknown field `extra`")
     with pytest.raises(TilefishManifestError, match="is not an object"):
         validate_entry(7)
     refuses(lambda e: e.update(stem="1x"), "stem must look like")
     refuses(lambda e: e.update(op="a b"), "op must be an identifier")
-    refuses(lambda e: e.update(arch="sm_9"), "arch must look like 'sm_103'")
-    refuses(lambda e: e.update(arch="sm_103a"), "arch must look like 'sm_103'")
+    refuses(lambda e: e.update(arch="sm_9"), r'''arch must look like ['"]sm_103['"]''')
+    refuses(lambda e: e.update(arch="sm_103a"), r'''arch must look like ['"]sm_103['"]''')
     refuses(lambda e: e.update(impl="cublaslt.nope"), "impl must be one of")
 
 
@@ -404,16 +404,16 @@ def test_the_problem_is_a_tn_gemm_and_its_redundant_fields_must_agree():
     refuses(lambda e: e.update(lda=3), "the leading dimensions must be lda = ldb = k and ldc = ldd = n")
     refuses(lambda e: e.update(ldd=1), "the leading dimensions must be")
     refuses(lambda e: e.update(transa="N"), "the leading dimensions of the layout NN must be lda = n, ldb = k")  # N, N is the layout NN: lda = k is not its
-    refuses(lambda e: e.update(transb="X"), "transa and transb must each be 'T' or 'N' \\(transa 'T': b is \\[n, k\\], 'N': b is \\[k, n\\]; transb 'N'")
+    refuses(lambda e: e.update(transb="X"), r'''transa and transb must each be ['"]T['"] or ['"]N['"] \(transa ['"]T['"]: b is \[n, k\], ['"]N['"]: b is \[k, n\]; transb ['"]N['"]''')
     refuses(lambda e: e.update(transb="T"), "the leading dimensions of the layout TT must be lda = k, ldb = m")  # T, T is the layout TT: ldb = k is not its
     refuses(lambda e: e.update(compute_type="CUBLAS_COMPUTE_16F"), "compute_type and scale_type must be")
     refuses(lambda e: e.update(scale_type="CUDA_R_16F"), "compute_type and scale_type must be")
-    refuses(lambda e: e.update(epilogue="bias"), "the epilogue of cublaslt.gemm must be 'none'")
-    refuses(lambda e: e.update(epilogue="none"), "the epilogue of cublaslt.gemm_bias must be 'bias'", op=gemm_bias)
+    refuses(lambda e: e.update(epilogue="bias"), r'''the epilogue of cublaslt.gemm must be ['"]none['"]''')
+    refuses(lambda e: e.update(epilogue="none"), r'''the epilogue of cublaslt.gemm_bias must be ['"]bias['"]''', op=gemm_bias)
     refuses(lambda e: e["dtypes"].update(a="f32"), "dtypes must be")
     refuses(lambda e: e["dtypes"].update(bias="bf16"), "dtypes must be")
     refuses(lambda e: e["dtypes"].pop("out"), "dtypes must be")
-    refuses(lambda e: e.update(m=33, ), "abi.params\\[0\\].shape\\[0\\] is 'M' = 32, but m, n and k say 33")
+    refuses(lambda e: e.update(m=33, ), r"abi.params\[0\].shape\[0\] is '?M'? = 32, but m, n and k say 33")
     refuses(lambda e: e.update(k=1536, lda=1536, ldb=1536), "abi.params\\[0\\].shape\\[1\\] is 1024 = 1024, but m, n and k say 1536")
 
 
@@ -434,7 +434,7 @@ def test_the_pin_and_the_provenance_are_exactly_typed():
 @pytest.mark.parametrize("bad", [0, -1, 30.0, True, "30", None])
 def test_the_sm_count_is_a_positive_int(bad):
     refuses(lambda e: e.update(sm_count=bad), "sm_count must be a positive int")
-    refuses(lambda e: e.pop("sm_count"), r"missing \['sm_count'\]")
+    refuses(lambda e: e.pop("sm_count"), r"missing \['sm_count'\]|missing field `sm_count`")
     entry = entry_of()
     entry["sm_count"] = 2**40  # any int >= 1: the reader has no other bound
     validate_entry(entry)
@@ -443,34 +443,34 @@ def test_the_sm_count_is_a_positive_int(bad):
 @pytest.mark.parametrize("bad", [0.0, False])
 def test_the_index_of_an_operand_is_an_int_not_a_float_or_a_bool(bad):
     """``0.0 == 0`` and ``True == 1`` in Python: the comparison with the position alone let them through (Rust refuses them)."""
-    refuses(lambda e: e["abi"]["params"][0].update(index=bad), r"must be the bf16 pointer #0")
-    refuses(lambda e: e["abi"]["params"][1].update(index=True if bad is False else 1.0), r"must be the bf16 pointer #1")
-    refuses(lambda e: e["dims"]["M"].update(bucket=32.0), r"dims.M.bucket must be one of its buckets")
+    refuses(lambda e: e["abi"]["params"][0].update(index=bad), r"must be the bf16 pointer #0|expected u64")
+    refuses(lambda e: e["abi"]["params"][1].update(index=True if bad is False else 1.0), r"must be the bf16 pointer #1|expected u64")
+    refuses(lambda e: e["dims"]["M"].update(bucket=32.0), r"dims.M.bucket must be one of its buckets|dims.M: invalid type:.*expected u64")
 
 
 def test_the_operands_are_a_b_bias_out_in_this_order():
     refuses(lambda e: e["abi"]["params"].pop(), "abi.params must list 3 pointers")
-    refuses(lambda e: e["abi"].update(extra=1), "unknown fields")
+    refuses(lambda e: e["abi"].update(extra=1), "unknown fields?")
     refuses(lambda e: e["abi"]["params"][0].update(kind="scalar"), "must be the bf16 pointer #0 with access in")
     refuses(lambda e: e["abi"]["params"][0].update(dtype="f32"), "must be the bf16 pointer #0")
     refuses(lambda e: e["abi"]["params"][2].update(access="in"), "must be the bf16 pointer #2 with access out")
     refuses(lambda e: e["abi"]["params"][1].update(index=5), "must be the bf16 pointer #1")
-    refuses(lambda e: e["abi"]["params"][1].update(name="a"), "the name 'a' is used twice")
+    refuses(lambda e: e["abi"]["params"][1].update(name="a"), r'''the name ['"]a['"] is used twice''')
     refuses(lambda e: e["abi"]["params"][0].update(shape=["M"]), "shape must have 2 entries")
     refuses(lambda e: e["abi"]["params"][0].update(shape=["M", "K"]), "mentions a dimension that has no bucket")
-    refuses(lambda e: e["abi"]["params"][0].update(shape=["M", 1.5]), "must be an int or a dimension expression")
+    refuses(lambda e: e["abi"]["params"][0].update(shape=["M", 1.5]), "must be an int( size of at least 1)? or a dimension expression")
     refuses(lambda e: e["abi"]["params"][0].update(shape=["M; drop()", 1024]), "dimension grammar")
-    refuses(lambda e: e["abi"]["params"][0].pop("access"), "must have exactly the fields|is missing")
+    refuses(lambda e: e["abi"]["params"][0].pop("access"), "must have exactly the fields|is missing|missing field")
 
 
 def test_the_buckets_and_the_table_of_dimensions_are_checked():
-    refuses(lambda e: e["buckets"].update(M=48), "bucket precondition for M disagrees with buckets|abi.params\\[0\\].shape\\[0\\] is 'M' = 48")
+    refuses(lambda e: e["buckets"].update(M=48), r"bucket precondition for M disagrees with buckets|abi.params\[0\].shape\[0\] is '?M'? = 48")
     refuses(lambda e: e["buckets"].update(Z=3), "every bucket needs exactly one bucket precondition")
     refuses(lambda e: e["dims"]["M"].update(bucket=64), "dims.M.bucket must be one of its buckets and the bucket of this entry")
-    refuses(lambda e: e["dims"].pop("M"), "every bucketed dimension needs its bucket in dims: M has none")
+    refuses(lambda e: e["dims"].pop("M"), "every bucketed dimension needs its (bucket|entry) in dims: M has none")
     refuses(lambda e: e["dims"]["M"].update(buckets=[64, 32]), "dims.M.buckets must be a sorted list")
-    refuses(lambda e: e["dims"]["M"].update(divisible_by=0), "divisible_by must be an int >= 1")
-    refuses(lambda e: e.update(stem="gemm"), "stem 'gemm' does not match op 'gemm' and buckets {'M': 32}")
+    refuses(lambda e: e["dims"]["M"].update(divisible_by=0), "divisible_by must be (an int >= 1|at least 1)")
+    refuses(lambda e: e.update(stem="gemm"), r'''stem ['"]gemm['"] does not match op ['"]gemm['"]''')
 
 
 def test_the_preconditions_are_the_promises_of_a_kernel():
@@ -485,7 +485,7 @@ def test_the_preconditions_are_the_promises_of_a_kernel():
     refuses(lambda e: e["preconditions"].append({"kind": "static_size", "arg": "b", "index": 1, "axis": 0, "value": 7}), "static_size does not match")
     refuses(lambda e: e["preconditions"].append({"kind": "static_size", "arg": "zzz", "index": 9, "axis": 0, "value": 7}), "static_size does not match")
     refuses(lambda e: e["preconditions"].append({"kind": "nonsense"}), "precondition kind must be one of")
-    refuses(lambda e: e.update(preconditions="x"), "preconditions must be a list")
+    refuses(lambda e: e.update(preconditions="x"), "preconditions must be a list|expected a sequence")
 
 
 def test_a_manifest_with_a_bad_library_entry_does_not_load(tmp_path):
@@ -495,7 +495,7 @@ def test_a_manifest_with_a_bad_library_entry_does_not_load(tmp_path):
         (lambda d: d["library"][0].update(algo="zz"), "algo must be 128 lowercase hex digits"),
         (lambda d: d["library"].append(copy.deepcopy(d["library"][0])), "twice"),
         (lambda d: d.update(library={"a": 1}), "not a tilefish manifest"),
-        (lambda d: d["library"].append(5), "is not an object"),
+        (lambda d: d["library"].append(5), "must be an object"),
     ):
         edited = copy.deepcopy(doc)
         change(edited)

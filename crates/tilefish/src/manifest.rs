@@ -3173,7 +3173,41 @@ impl Manifest {
     /// contents of `manifest.json` and `cubins` are `(file name, contents)` pairs. Verified exactly like [`Manifest::load`] (an instrumented
     /// export is refused: an embedded manifest is a production host's).
     pub fn from_embedded(manifest: &[u8], cubins: &[(&str, &[u8])], pin: Pin<'_>) -> Result<Self> {
-        Self::from_parts("<embedded>", manifest, pin, false, |name| {
+        Self::from_embedded_variant(manifest, cubins, pin, false)
+    }
+
+    /// [`Manifest::from_embedded`] accepting an **instrumented** manifest (for in-memory JIT/probed runs).
+    pub fn from_embedded_instrumented(manifest: &[u8], cubins: &[(&str, &[u8])], pin: Pin<'_>) -> Result<Self> {
+        Self::from_embedded_variant(manifest, cubins, pin, true)
+    }
+
+    /// Validate a single schema-3 `library` entry JSON document (cuBLASLt GEMM/matmul or cuDNN
+    /// `conv_fwd`) using the exact same rules and file key order as [`Manifest::load`].
+    pub fn validate_library_entry(json_text: &str, index: usize) -> Result<()> {
+        let (value, order) = parse_strict_keeping(json_text, |path| {
+            matches!(path, [PathStep::Key(k)] if k == "buckets" || k == "dims")
+        })
+        .map_err(|e| Error::manifest(format!("library entry #{index} is not strict JSON: {e}")))?;
+        let what = |e: serde_json::Error| {
+            Error::manifest(format!("library entry #{index} ({:?}): {e}", value.get("stem").and_then(Value::as_str)))
+        };
+        let keys_at = |field: &str| order.keys(&[PathStep::Key(field.to_owned())]);
+        if value.get("impl").and_then(Value::as_str) == Some(CONV_IMPL) {
+            let mut entry: RawConv = serde_json::from_value(value.clone()).map_err(what)?;
+            entry.buckets.follow(keys_at("buckets"));
+            entry.dims.follow(keys_at("dims"));
+            ConvEntry::from_raw(entry, index)?;
+        } else {
+            let mut entry: RawLibrary = serde_json::from_value(value.clone()).map_err(what)?;
+            entry.buckets.follow(keys_at("buckets"));
+            entry.dims.follow(keys_at("dims"));
+            LibraryEntry::from_raw(entry, index)?;
+        }
+        Ok(())
+    }
+
+    fn from_embedded_variant(manifest: &[u8], cubins: &[(&str, &[u8])], pin: Pin<'_>, instrumented: bool) -> Result<Self> {
+        Self::from_parts("<embedded>", manifest, pin, instrumented, |name| {
             cubins
                 .iter()
                 .find(|(n, _)| *n == name)

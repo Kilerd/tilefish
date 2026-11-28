@@ -34,10 +34,10 @@ thiserror = "2.0.21"
 
 [features]
 # Pick exactly one: the CUDA driver API version the bindings are generated for. The driver found at run time must be
-# at least as new as the bindings' version. 13.2 is the driver of the B300 the crate is tested on. A workspace that enables a
-# `cuda-*` feature of cudarc itself depends on this crate with `default-features = false` and the same feature: cudarc does
-# not compile with two.
-default = ["cuda-13020"]
+# at least as new as the bindings' version. 12.8 matches torch / cuda-python (>=12.8) and runs on CUDA 12.8+ and 13.x
+# drivers. A workspace that enables a `cuda-*` feature of cudarc itself depends on this crate with
+# `default-features = false` and the same feature: cudarc does not compile with two.
+default = ["cuda-12080"]
 cuda-12040 = ["cudarc/cuda-12040"]
 cuda-12080 = ["cudarc/cuda-12080"]
 cuda-13000 = ["cudarc/cuda-13000"]

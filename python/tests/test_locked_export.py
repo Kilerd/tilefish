@@ -244,7 +244,7 @@ def test_a_record_that_makes_no_valid_entry_is_refused_before_anything_is_writte
     with pytest.raises(TilefishLockError, match=r"a record of 'lt_down.M32' that makes no valid manifest entry: .*verification.formula must be"):
         runtime.export(GRAPHS, tmp_path / "a", lock=bad)
     bad = edited(lock, tmp_path, lambda d: d["library"]["lt_down.M64"]["verification"].update(differ=3))  # measured-exact, but elements differ
-    with pytest.raises(TilefishLockError, match=r"'lt_down.M64' that makes no valid manifest entry: .*contract is 'measured-exact'"):
+    with pytest.raises(TilefishLockError, match=r'''['"]lt_down.M64['"] that makes no valid manifest entry: .*contract is ['"]measured-exact['"]'''):
         runtime.export(GRAPHS, tmp_path / "b", lock=bad)
     assert not (tmp_path / "a").exists() and not (tmp_path / "b").exists()
 

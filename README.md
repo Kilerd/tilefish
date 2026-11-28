@@ -34,19 +34,16 @@ it and reason about it.
 
 ```python
 import tilefish
-from tilefish import Dim, Tensor, InOut, Out, BlockScaled, const
-from tilefish import bf16, f32, e4m3, e2m1, ue8m0
+from tilefish import Dim, Tensor, InOut, Out, const
+from tilefish import bf16, f32
 
-M = Dim("M")                          # runtime dimension
-D = Dim("D", 2560)                    # static: baked into the binary
+M = Dim("M")                                  # runtime dimension
+D = Dim("D", 2560)                            # static: baked into the binary
+T = Dim("T", buckets=[64, 256])               # bucketed: one pinned binary per bucket
 H = Dim("H", 1024)
 F = Dim("F", 3072)
-K = Dim("K", divisible_by=32)         # constraint, checked at build time
-N = Dim("N", divisible_by=128)
-
-mxfp8 = BlockScaled(elem=e4m3, scale=ue8m0, block=32, axis=-1)
-mxfp4 = BlockScaled(elem=e2m1, scale=ue8m0, block=32, axis=-1)
-nvfp4 = BlockScaled(elem=e2m1, scale=e4m3, block=16, global_scale=f32)
+K = Dim("K", buckets=[1024, 3072], divisible_by=32)   # constraint, checked at build time
+N = Dim("N", buckets=[1024, 6144], divisible_by=128)
 
 # A kernel whose body tilefish understands: it can be fused, and it is
 # lowered to Triton.
@@ -73,17 +70,19 @@ n = Dim("n", divisible_by=16)
 def gelu(x: Tensor[n, bf16], y: Out[Tensor[n, bf16]],
          n_elem: n, BLOCK: const = 1024): ...
 
-# A library operator: opaque body, typed signature, pluggable epilogue.
-@tilefish.library("gemm", acc=f32)
-def gemm(a: Tensor[M, K, bf16], b: Tensor[N, K, mxfp8]) -> Tensor[M, N, bf16]: ...
+# A library operator: pinned cuBLASLt GEMM, f32 accumulator, bf16 operands/output.
+@tilefish.library("gemm", acc=f32, impl="cublaslt.gemm")
+def gemm(a: Tensor[T, K, bf16], b: Tensor[N, K, bf16]) -> Tensor[T, N, bf16]: ...
 
-# A model is ordinary Python over typed values.
+# A model is ordinary Python over typed values (plans, exports and runs end to end).
 @tilefish.graph
-def mlp(x: Tensor[M, H, bf16], w_gu: Tensor[2 * F, H, mxfp8], w_d: Tensor[H, F, mxfp8]):
+def mlp(x: Tensor[T, H, bf16], w_gu: Tensor[2 * F, H, bf16], w_d: Tensor[H, F, bf16]):
     g, u = gemm(x, w_gu).split(F, axis=-1)
     a = (tilefish.silu(g.to(f32)) * u.to(f32)).to(bf16)
     return gemm(a, w_d)
 ```
+
+> **Note on `BlockScaled` (MXFP8 / MXFP4 / NVFP4):** `BlockScaled` formats and sub-byte dtypes (`e2m1`, `ue8m0`) are currently implemented at the **type-declaration and tracing layer only** — they are not yet wired into AOT compilation specs, library operators, or the Python/Rust/C++ runtime hosts. Runnable builds today use standard dtypes (`bf16`, `f16`, `f32`, `i32`, `i64`, `u8`, and `e4m3` / `e5m2` in externs).
 
 ## How it works
 
@@ -108,9 +107,11 @@ The details of each stage are in the [guide](docs/en/README.md#guide).
 pip install tilefish                  # types, tracing, lowering, compile specs: pure Python, no dependencies
 pip install "tilefish[gpu]"           # torch, Triton and cuda-python: build, jit, replay, plans
 pip install "tilefish[sass]"          # CUDA 13's nvdisasm, for tilefish-explain and SASS assertions on sm_103
-cargo add tilefish                    # the Rust host
+cargo add tilefish                    # the Rust host (default bindings: cuda-12080; works with CUDA 12.8+ drivers)
 cmake -S crates/tilefish-capi -B build && cmake --build build   # the C/C++ host, from this repository
 ```
+
+The Rust and C/C++ hosts default to `cuda-12080` bindings (requiring a CUDA 12.8 or newer driver); to target another driver version (`cuda-12040`, `cuda-13000`, `cuda-13020`), pass `--no-default-features --features cuda-12040` (or `-DTILEFISH_CARGO_FEATURES=cuda-12040` to CMake).
 
 Building for sm_103 needs a newer `ptxas` than the one Triton 3.5.1 bundles
 (CUDA 12.8's, which cannot target `sm_103a`): set `TRITON_PTXAS_PATH` to the

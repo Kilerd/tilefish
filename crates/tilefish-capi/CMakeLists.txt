@@ -22,7 +22,7 @@ option(TILEFISH_BUILD_TESTS "Build the C and C++ tests of the C ABI (no GPU need
 option(TILEFISH_BUILD_GPU_GATE "Build the C++ half of the GPU gate (python/tests/rust_gate.py; needs TILEFISH_GATE_DIR)" OFF)
 set(TILEFISH_CARGO_PROFILE "release" CACHE STRING "The cargo profile of libtilefish_capi: release or dev")
 set(TILEFISH_CARGO_FEATURES "" CACHE STRING
-    "The cuda-* feature of the bindings, for a driver older than the default's (e.g. cuda-12080: built with --no-default-features)")
+    "The cuda-* feature of the bindings, to override the default cuda-12080 (e.g. cuda-12040 or cuda-13020: built with --no-default-features)")
 
 find_program(TILEFISH_CARGO cargo REQUIRED)
 find_package(Threads REQUIRED)

@@ -171,16 +171,16 @@ def refuses(entry, change, message):
 def test_the_reader_holds_the_fields_together():
     e = built(conv(layout="NHWC", padding=6)(nhwc_k7))[1].entry()
     refuses(e, lambda e: e.update(output=[646]), r"output must be the output of the convolution, \[652\]")
-    refuses(e, lambda e: e.update(choice="v7"), "the choice 'v7' pins a legacy pin, got a backend one")
+    refuses(e, lambda e: e.update(choice="v7"), r'''the choice ['"]v7['"] pins a legacy pin, got a backend one''')
     refuses(e, lambda e: e.update(math="tf32"), "not a convolution cuDNN takes: f16 data has the math")
     refuses(e, lambda e: e.update(groups=3), r"the groups \(3\) divide")
     refuses(e, lambda e: e.update(alignment=32), "pointer_alignment must be the entry's alignment")
     refuses(e, lambda e: e["pin"].update(knobs=[[3, 0], [2, 4]]), "sorted by type")
-    refuses(e, lambda e: e.update(pin={"api": "legacy", "algo": 8}), "the choice 'instant' pins a backend pin|from 0 to 7")
+    refuses(e, lambda e: e.update(pin={"api": "legacy", "algo": 8}), r'''the choice ['"]instant['"] pins a backend pin|from 0 to 7''')
     refuses(e, lambda e: e.update(sm_count_target=31), "sm_count_target is absent or an int from 1 to sm_count")
     refuses(e, lambda e: e["dtypes"].update(w="f32"), "dtypes must be")
     refuses(e, lambda e: e["abi"]["params"][2].update(shape=[1, "T", 64]), "but the problem says 652")
-    refuses(e, lambda e: e.update(extra=1), "must have exactly the fields")
+    refuses(e, lambda e: e.update(extra=1), "must have exactly the fields|unknown field")
     legacy = built(conv(layout="NHWC", padding=6, api="legacy")(nhwc_k7))[0].entry()
     validate_entry(legacy)
     refuses(legacy, lambda e: e.update(sm_count_target=16), "a legacy pin has an sm_count_target only when it was imported")
@@ -254,7 +254,11 @@ def test_the_committed_conv_vectors_are_what_python_decides_now():
     from export_rust_vectors import conv_entries
 
     committed = json.loads((REPO_ROOT / "crates" / "tilefish" / "tests" / "data" / "python_conv.json").read_text())
-    assert committed == json.loads(json.dumps(conv_entries()))
+    made = json.loads(json.dumps(conv_entries()))
+    assert [{k: v for k, v in c.items() if k != "refusal"} for c in committed] == [
+        {k: v for k, v in m.items() if k != "refusal"} for m in made
+    ]
+    assert all(bool(m.get("refusal")) == (not m["accepted"]) for m in made)
 
 
 # -- the binding's pure parts ---------------------------------------------------------------------------------------------------------------

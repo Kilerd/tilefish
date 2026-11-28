@@ -1,0 +1,214 @@
+//! Phase 2 (GPU): CUDA context management, stream borrowing, and PyTorch CUDA library preloading.
+
+use std::sync::{Arc, OnceLock};
+
+use pyo3::prelude::*;
+use tilefish::cudarc::driver::sys::{self, CUcontext, CUstream};
+use tilefish::cudarc::driver::{CudaContext, CudaStream, DriverError, result};
+use tilefish::{Arch, CudnnHandle, Error};
+
+use crate::error::{runtime_err, to_py_err};
+
+static DRIVER: OnceLock<bool> = OnceLock::new();
+
+pub(crate) fn require_driver(py: Python<'_>) -> PyResult<()> {
+    if *DRIVER.get_or_init(tilefish::driver_available) {
+        Ok(())
+    } else {
+        Err(runtime_err(py, "no NVIDIA CUDA driver is available on this machine"))
+    }
+}
+
+fn driver_err(py: Python<'_>, call: &'static str, source: DriverError) -> PyErr {
+    to_py_err(py, Error::Driver { call, source })
+}
+
+/// Restores the calling thread's current `CUcontext` on drop (matches `tilefish-capi::KeepCurrent`).
+pub(crate) struct KeepCurrent(CUcontext);
+
+impl KeepCurrent {
+    pub(crate) fn new(py: Python<'_>) -> PyResult<Self> {
+        let mut ctx: CUcontext = std::ptr::null_mut();
+        // SAFETY: `ctx` is a valid out-pointer; driver is initialized before this call.
+        let status = unsafe { sys::cuCtxGetCurrent(&mut ctx) };
+        status.result().map_err(|e| driver_err(py, "cuCtxGetCurrent", e))?;
+        Ok(Self(ctx))
+    }
+}
+
+impl Drop for KeepCurrent {
+    fn drop(&mut self) {
+        // SAFETY: restores the context handle observed on entry.
+        let _ = unsafe { result::ctx::set_current(self.0) };
+    }
+}
+
+/// Shared context wrapper keeping a tracking stream alive so cudarc tracks its internal arena memory.
+pub(crate) struct Ctx {
+    _tracking: Arc<CudaStream>,
+    pub(crate) ctx: Arc<CudaContext>,
+}
+
+impl Ctx {
+    fn new(py: Python<'_>, ctx: Arc<CudaContext>) -> PyResult<Arc<Self>> {
+        // SAFETY: no allocations happen between disabling and re-enabling event tracking.
+        unsafe { ctx.disable_event_tracking() };
+        let tracking = ctx.new_stream();
+        // SAFETY: as above.
+        unsafe { ctx.enable_event_tracking() };
+        let tracking = tracking.map_err(|e| driver_err(py, "cuStreamCreate", e))?;
+        Ok(Arc::new(Self { _tracking: tracking, ctx }))
+    }
+
+    /// Borrow a caller's raw `CUstream` (0 for legacy default stream) as a `cudarc::CudaStream`.
+    ///
+    /// # Safety
+    ///
+    /// `stream_ptr` must be 0 or a valid `CUstream` belonging to `self.ctx` for the duration of use.
+    pub(crate) unsafe fn borrow_stream(&self, stream_ptr: usize) -> Arc<CudaStream> {
+        let raw = stream_ptr as CUstream;
+        // SAFETY: caller guarantees `raw` is a valid stream of `self.ctx` or NULL.
+        unsafe { self.ctx.wrap_borrowed_stream(raw) }
+    }
+}
+
+/// Whether `libcuda` can be loaded on this machine.
+#[pyfunction]
+pub(crate) fn driver_available() -> bool {
+    *DRIVER.get_or_init(tilefish::driver_available)
+}
+
+/// The version of `libcublasLt` loaded in this process (`120804` for 12.8.4), or `None`.
+#[pyfunction]
+pub(crate) fn cublaslt_version() -> Option<u64> {
+    tilefish::cublaslt_version()
+}
+
+/// The version of `libcudnn` loaded in this process (`91002` for 9.10.2), or `None`.
+#[pyfunction]
+pub(crate) fn cudnn_version() -> Option<u64> {
+    tilefish::cudnn_version()
+}
+
+/// Promote or open a shared library (e.g. torch's bundled `libcublasLt.so.12` / `libcudnn.so.9`) with
+/// `RTLD_NOW | RTLD_GLOBAL` so `cudarc`'s dynamic loader resolves to the exact library PyTorch mapped.
+#[pyfunction]
+pub(crate) fn preload_cuda_lib(py: Python<'_>, path: &str) -> PyResult<bool> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let c_path = CString::new(path).map_err(|_| runtime_err(py, format!("invalid library path {path:?}")))?;
+        // First try promoting an already-mapped handle (`RTLD_NOLOAD | RTLD_GLOBAL`) so no duplicate copy is loaded.
+        // SAFETY: `c_path` is a NUL-terminated path string.
+        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL | libc::RTLD_NOLOAD) };
+        if !handle.is_null() {
+            return Ok(true);
+        }
+        // Fallback: open it globally by explicit path.
+        // SAFETY: as above.
+        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+        Ok(!handle.is_null())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (py, path);
+        Ok(false)
+    }
+}
+
+/// A CUDA context handle for launching binaries and plans in Python (`primary` or `borrow`).
+#[pyclass(name = "NativeContext", module = "tilefish._native", frozen)]
+pub(crate) struct NativeContext {
+    pub(crate) inner: Arc<Ctx>,
+}
+
+#[pymethods]
+impl NativeContext {
+    /// Retain the primary context of device `device` (the context PyTorch / CUDA runtime uses).
+    #[staticmethod]
+    fn primary(py: Python<'_>, device: i32) -> PyResult<Self> {
+        require_driver(py)?;
+        result::init().map_err(|e| driver_err(py, "cuInit", e))?;
+        let _keep = KeepCurrent::new(py)?;
+        let count = result::device::get_count().map_err(|e| driver_err(py, "cuDeviceGetCount", e))?;
+        if device < 0 || device >= count {
+            return Err(runtime_err(py, format!("there is no CUDA device {device}: this machine has {count}")));
+        }
+        let ctx = CudaContext::new(device as usize).map_err(|e| driver_err(py, "cuDevicePrimaryCtxRetain", e))?;
+        Ok(Self { inner: Ctx::new(py, ctx)? })
+    }
+
+    /// Borrow an existing `CUcontext` pointer (e.g. a green context); tilefish never destroys a lent context.
+    #[staticmethod]
+    fn borrow(py: Python<'_>, cu_ctx: usize) -> PyResult<Self> {
+        if cu_ctx == 0 {
+            return Err(runtime_err(py, "CUcontext handle is NULL"));
+        }
+        require_driver(py)?;
+        result::init().map_err(|e| driver_err(py, "cuInit", e))?;
+        let _keep = KeepCurrent::new(py)?;
+        let raw = cu_ctx as CUcontext;
+        // SAFETY: caller guarantees `raw` is a live CUcontext.
+        unsafe { result::ctx::set_current(raw) }.map_err(|e| driver_err(py, "cuCtxSetCurrent", e))?;
+        let mut device: sys::CUdevice = 0;
+        // SAFETY: `device` is a valid out-pointer; `raw` is current.
+        unsafe { sys::cuCtxGetDevice(&mut device) }.result().map_err(|e| driver_err(py, "cuCtxGetDevice", e))?;
+        let count = result::device::get_count().map_err(|e| driver_err(py, "cuDeviceGetCount", e))?;
+        let ordinal = (0..count)
+            .find(|&i| result::device::get(i).is_ok_and(|d| d == device))
+            .ok_or_else(|| runtime_err(py, "the device of the context is none of this machine's"))?;
+        let (mut flags, mut active) = (0u32, 0i32);
+        // SAFETY: valid out-pointers for an existing device.
+        unsafe { sys::cuDevicePrimaryCtxGetState(device, &mut flags, &mut active) }
+            .result()
+            .map_err(|e| driver_err(py, "cuDevicePrimaryCtxGetState", e))?;
+        let is_primary = active != 0 && {
+            // SAFETY: primary context is active; immediately released after pointer comparison.
+            let primary = unsafe { result::primary_ctx::retain(device) }.map_err(|e| driver_err(py, "cuDevicePrimaryCtxRetain", e))?;
+            // SAFETY: balances retain above.
+            unsafe { result::primary_ctx::release(device) }.map_err(|e| driver_err(py, "cuDevicePrimaryCtxRelease", e))?;
+            primary == raw
+        };
+        let ctx = if is_primary {
+            CudaContext::new(ordinal as usize).map_err(|e| driver_err(py, "cuDevicePrimaryCtxRetain", e))?
+        } else {
+            // SAFETY: caller keeps the lent context alive; leak one Arc clone so cudarc never destroys it.
+            let ctx = unsafe { CudaContext::from_raw_context(ordinal as usize, device, raw) }
+                .map_err(|e| driver_err(py, "cuDeviceGetAttribute", e))?;
+            std::mem::forget(Arc::clone(&ctx));
+            ctx
+        };
+        Ok(Self { inner: Ctx::new(py, ctx)? })
+    }
+
+    #[getter]
+    fn device(&self) -> i32 {
+        self.inner.ctx.ordinal() as i32
+    }
+
+    #[getter]
+    fn cu_ctx(&self) -> usize {
+        self.inner.ctx.cu_ctx() as usize
+    }
+
+    #[getter]
+    fn arch(&self, py: Python<'_>) -> PyResult<String> {
+        let _keep = KeepCurrent::new(py)?;
+        let a = Arch::of_context(&self.inner.ctx).map_err(|e| to_py_err(py, e))?;
+        Ok(format!("sm_{}", a.capability()))
+    }
+
+    /// Eagerly create and retain the shared cuDNN handle for this context.
+    fn create_cudnn_handle(&self, py: Python<'_>) -> PyResult<NativeCudnnHandle> {
+        let _keep = KeepCurrent::new(py)?;
+        let handle = CudnnHandle::new(&self.inner.ctx).map_err(|e| to_py_err(py, e))?;
+        Ok(NativeCudnnHandle { _handle: handle, _ctx: Arc::clone(&self.inner) })
+    }
+}
+
+/// Keeps a context's shared cuDNN handle alive across convolution loads.
+#[pyclass(name = "NativeCudnnHandle", module = "tilefish._native", frozen)]
+pub(crate) struct NativeCudnnHandle {
+    _handle: CudnnHandle,
+    _ctx: Arc<Ctx>,
+}

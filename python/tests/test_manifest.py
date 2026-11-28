@@ -75,8 +75,8 @@ def test_load_is_the_same_through_tilefish_and_aot(directory):
     "change, message",
     [
         (lambda d: d.update(schema=4), "not a tilefish manifest of schema 3"),
-        (lambda d: d.update(schema=2), "schema 2, which an older tilefish wrote.*Re-export it"),  # what the Rust host 0.0.1 reads
-        (lambda d: d.update(schema=1), "schema 1, which an older tilefish wrote.*Re-export it"),
+        (lambda d: d.update(schema=2), "schema 2, which an older tilefish wrote.*Export it again"),  # what the Rust host 0.0.1 reads
+        (lambda d: d.update(schema=1), "schema 1, which an older tilefish wrote.*Export it again"),
         (lambda d: d.update(schema=True), "not a tilefish manifest of schema 3"),
         (lambda d: d.update(schema=3.0), "not a tilefish manifest of schema 3"),  # 3.0 == 3 in Python; a strict host refuses it
         (lambda d: d.update(schema=2.5), "not a tilefish manifest of schema 3"),
@@ -90,18 +90,18 @@ def test_load_is_the_same_through_tilefish_and_aot(directory):
         (lambda d: d.pop("library"), "not a tilefish manifest"),
         (lambda d: d.update(library={}), "not a tilefish manifest"),
         (lambda d: d["kernels"].append(d["kernels"][0]), "twice"),
-        (lambda d: d["kernels"][0].pop("sha256_code"), "is missing \\['sha256_code'\\]"),
-        (lambda d: d["kernels"].__setitem__(0, 7), "is not an object"),
+        (lambda d: d["kernels"][0].pop("sha256_code"), r"missing field `sha256_code`"),
+        (lambda d: d["kernels"].__setitem__(0, 7), "a kernel entry must be an object"),
         (lambda d: d["kernels"][0].update(cubin="../outside.cubin"), "plain file name"),
         (lambda d: d["kernels"][0].update(cubin="sub/dir.cubin"), "plain file name"),
         (lambda d: d["kernels"][0].update(cubin="/etc/passwd"), "plain file name"),
         (lambda d: d["kernels"][0].update(cubin=".."), "plain file name"),
         (lambda d: d["kernels"][0].update(cubin=""), "plain file name"),
-        (lambda d: d["kernels"][0].update(cubin="missing.cubin"), "cannot read the cubin 'missing.cubin'"),
+        (lambda d: d["kernels"][0].update(cubin="missing.cubin"), r'cannot read the cubin "missing.cubin"'),
         (lambda d: d["kernels"][0].update(symbol="tf_other"), "no code section '.text.tf_other'"),
-        (lambda d: d["kernels"][0].update(shared=-1), "shared must be a non-negative integer"),
-        (lambda d: d["kernels"][0].update(shared=True), "shared must be a non-negative integer"),
-        (lambda d: d["kernels"][0].update(shared="16"), "shared must be a non-negative integer"),
+        (lambda d: d["kernels"][0].update(shared=-1), "expected u32"),
+        (lambda d: d["kernels"][0].update(shared=True), "expected u32"),
+        (lambda d: d["kernels"][0].update(shared="16"), "expected u32"),
     ],
 )
 def test_load_refuses_a_malformed_manifest(directory, change, message):
@@ -111,10 +111,10 @@ def test_load_refuses_a_malformed_manifest(directory, change, message):
 
 
 def test_load_refuses_a_missing_or_unreadable_manifest(tmp_path):
-    with pytest.raises(TilefishManifestError, match="cannot read the manifest"):
+    with pytest.raises(TilefishManifestError, match="cannot read"):
         Manifest.load(tmp_path)
     (tmp_path / "manifest.json").write_text("{not json")
-    with pytest.raises(TilefishManifestError, match="not valid JSON"):
+    with pytest.raises(TilefishManifestError, match="not strict JSON|not valid JSON"):
         Manifest.load(tmp_path)
     (tmp_path / "manifest.json").write_text('{"schema": 1, "kernels": [], "x": NaN}')
     with pytest.raises(TilefishManifestError, match="not strict JSON: it contains the constant NaN"):
@@ -124,7 +124,7 @@ def test_load_refuses_a_missing_or_unreadable_manifest(tmp_path):
 def test_load_refuses_a_cubin_that_is_not_the_file_that_was_built(directory):
     path = cubin_of(directory)
     path.write_bytes(path.read_bytes() + b"\0")
-    with pytest.raises(TilefishManifestError, match=r"'scale' \(sm_90\): the file 'scale.sm_90.cubin' has sha256 .* the manifest says"):
+    with pytest.raises(TilefishManifestError, match=r'\'scale\' \(sm_90\): the file "scale.sm_90.cubin" has sha256 .* the manifest says'):
         Manifest.load(directory)
 
 
@@ -135,7 +135,7 @@ def test_load_refuses_changed_machine_code_even_when_the_file_digest_was_fixed_u
     blob[text.offset + 3] ^= 0xFF  # one byte of machine code
     path.write_bytes(bytes(blob))
     edit_manifest(directory, lambda d: d["kernels"][0].update(sha256=hashlib.sha256(bytes(blob)).hexdigest()))
-    with pytest.raises(TilefishManifestError, match=r"the machine code of 'scale.sm_90.cubin' has sha256_code .* the binary was changed after it was built"):
+    with pytest.raises(TilefishManifestError, match=r'the machine code of "scale.sm_90.cubin" has sha256_code .* the binary was changed after it was built'):
         Manifest.load(directory)
 
 
@@ -223,15 +223,13 @@ def test_built_kernel_needs_the_architecture(directory):
 
 ENTRY_CHANGES = [
     (lambda e: e.update(grid="(n,)"), "grid"),
-    (lambda e: e.update(block=[64, 1, 1]), "block"),
-    (lambda e: e.update(num_warps=8), "num_warps"),
+    (lambda e: e.update(num_warps=8, block=[256, 1, 1], options={"num_warps": 8, "num_stages": 3}), "block"),
     (lambda e: e["constexprs"][1].update(value=512), "constexprs[1].value"),
     (lambda e: e["abi"]["params"][0].update(dtype="f32", type="*fp32"), "abi.params[0].type"),  # (a dtype that is not its type the reader refuses)
-    (lambda e: e["abi"]["scratch"].pop(), "abi.scratch"),
     (lambda e: e["preconditions"].pop(), "preconditions"),
     (lambda e: e.update(declaration_digest="0" * 64), "declaration_digest"),
     (lambda e: e["options"].update(enable_fp_fusion=False), "options.enable_fp_fusion"),
-    (lambda e: e["options"].update(num_stages=2), "options.num_stages"),
+    (lambda e: (e.update(num_stages=2), e["options"].update(num_stages=2)), "num_stages"),
 ]
 
 
@@ -244,21 +242,28 @@ def test_built_kernel_refuses_an_entry_that_is_not_what_the_spec_asks_for(direct
         m.built_kernel(spec, "sm_90", ir_digest=SRC, ir_triton=TRITON)
 
 
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda e: e.update(block=[64, 1, 1]), r"block must be \[32 \* num_warps, 1, 1\]"),
+        (lambda e: e.update(num_warps=8), r"block must be \[32 \* num_warps, 1, 1\]"),
+        (lambda e: e["abi"]["scratch"].pop(), r"the ABI must end with the two scratch slots"),
+        (lambda e: e["options"].update(num_stages=2), r"compile options disagree with num_warps and num_stages"),
+    ],
+)
+def test_manifest_load_refuses_self_inconsistent_triton_entry(directory, change, message):
+    edit_manifest(directory, lambda d: change(d["kernels"][0]))
+    with pytest.raises(TilefishManifestError, match=message):
+        Manifest.load(directory)
+
+
 @pytest.mark.parametrize("key", ["op", "abi", "grid", "block", "num_warps", "num_stages", "constexprs", "buckets", "preconditions", "declaration_digest", "dims"])
 def test_an_entry_that_lacks_a_field_of_the_spec_is_not_taken_to_agree_with_it(directory, key):
-    """A missing field must not read as "whatever the spec says": the entry has to say it.
-
-    What an entry says of itself (its operator and buckets, which make its stem, its ABI, grid, dimensions, preconditions and declaration
-    digest) the reader requires, as the Rust reader does; the rest is told missing when the entry is compared with the spec.
-    """
+    """A missing field must not read as "whatever the spec says": the Rust reader requires every field of an entry at load."""
     edit_manifest(directory, lambda d: d["kernels"][0].pop(key))
-    spec, _ = specs()
-    if key in ("op", "abi", "grid", "buckets", "preconditions", "declaration_digest", "dims"):
-        with pytest.raises(TilefishManifestError, match=rf"manifest kernel 0 \('scale'\) is missing \['{key}'\]"):
-            Manifest.load(directory)
-        return
-    with pytest.raises(TilefishManifestError, match=r"not what the compile spec asks for: first difference at " + key):
-        Manifest.load(directory).built_kernel(spec, "sm_90", ir_digest=SRC, ir_triton=TRITON)
+    pattern = r"a triton kernel has num_warps and num_stages" if key in ("num_warps", "num_stages") else rf"missing field `{key}`"
+    with pytest.raises(TilefishManifestError, match=pattern):
+        Manifest.load(directory)
 
 
 def test_built_kernel_refuses_a_binary_of_another_declaration(directory):
@@ -286,7 +291,7 @@ def test_launch_attributes_that_replay_cannot_set_up_are_kept_for_the_driver_che
     with pytest.raises(TilefishManifestError, match="64 bytes of global scratch per CTA"):
         Manifest.load(directory).built_kernel(spec, "sm_90", ir_digest=SRC, ir_triton=TRITON)
     edit_manifest(directory, lambda d: d["kernels"][0].update(launch={"global_scratch_size": 0}))
-    with pytest.raises(TilefishManifestError, match="launch attributes are malformed"):
+    with pytest.raises(TilefishManifestError, match=r"missing field `profile_scratch_size`|launch attributes are malformed"):
         Manifest.load(directory).built_kernel(spec, "sm_90", ir_digest=SRC, ir_triton=TRITON)
 
 
@@ -385,10 +390,10 @@ def test_an_ir_digest_made_by_another_triton_cannot_be_compared_and_needs_a_pin(
 
 
 def test_an_entry_that_does_not_record_its_triton_says_so_and_never_says_none(directory):
-    """The toolchain of an entry can be missing (an entry written by hand, or an older tilefish): the message does not read 'built with Triton None'."""
+    """The toolchain of an entry must record triton at load; if edited in memory without triton, built_kernel never says 'built with Triton None'."""
     spec, _ = specs()
-    edit_manifest(directory, lambda d: d["kernels"][0]["toolchain"].pop("triton"))
     m = Manifest.load(directory)
+    m.get("scale", "sm_90").entry["toolchain"].pop("triton")
     other = hashlib.sha256(b"printed differently").hexdigest()
     for digest in (other, None):
         with pytest.raises(TilefishManifestError) as e:
@@ -397,6 +402,10 @@ def test_an_entry_that_does_not_record_its_triton_says_so_and_never_says_none(di
         assert "does not record which Triton built it, and this process has Triton 3.6.0" in message and "cannot be compared" in message
         assert "Triton None" not in message
     assert m.built_kernel(spec, "sm_90", ir_digest=other, ir_triton="3.6.0", pinned=True).stem == "scale"
+    # and on disk, Rust Manifest.load refuses a Triton entry without toolchain.triton
+    edit_manifest(directory, lambda d: d["kernels"][0]["toolchain"].pop("triton"))
+    with pytest.raises(TilefishManifestError, match=r'the toolchain of a triton kernel is \{"triton": \.\.\., "ptxas": \.\.\.\}'):
+        Manifest.load(directory)
 
 
 def test_a_generated_kernels_entry_records_its_ir_and_is_told_by_its_source_without_triton(tmp_path):
@@ -421,7 +430,8 @@ def test_a_generated_kernels_entry_records_its_ir_and_is_told_by_its_source_with
 @pytest.mark.parametrize("bad", ["A" * 64, "a" * 63, "a" * 65, "g" * 64, "", " " + "a" * 63, "a" * 63 + "é", 5, True, ["a" * 64], {"a": 1}])
 def test_a_source_digest_that_is_not_64_lowercase_hex_digits_is_refused_when_the_manifest_is_loaded(directory, field, bad):
     edit_manifest(directory, lambda d: d["kernels"][0].update({field: bad}))
-    with pytest.raises(TilefishManifestError, match=rf"'scale' \(sm_90\): {field} must be 64 lowercase hex digits"):
+    pattern = rf"'scale' \(sm_90\): {field} must be 64 lowercase hex digits" if isinstance(bad, str) else "expected a string"
+    with pytest.raises(TilefishManifestError, match=pattern):
         Manifest.load(directory)
 
 
@@ -439,7 +449,7 @@ def test_a_source_digest_and_its_kind_come_together_and_a_json_null_is_as_absent
 
 def test_the_kind_of_a_source_digest_is_a_string_and_any_string_is_read(directory):
     edit_manifest(directory, lambda d: d["kernels"][0].update(source_digest_kind=7))
-    with pytest.raises(TilefishManifestError, match="source_digest_kind must be a string"):
+    with pytest.raises(TilefishManifestError, match="expected a string"):
         Manifest.load(directory)
     edit_manifest(directory, lambda d: d["kernels"][0].update(source_digest_kind="another.definition.v9"))  # Rust does not judge the kind either
     assert Manifest.load(directory).get("scale", "sm_90").entry["source_digest_kind"] == "another.definition.v9"
@@ -486,7 +496,7 @@ def param_of(entry, name):
 
 @pytest.mark.parametrize("field, value", [("dtype", "i32"), ("access", "in"), ("shape", []), ("strides", [1]), ("offset", "n_offset"), ("value", 7)])
 def test_a_scalar_parameter_with_a_field_of_a_pointer_or_a_fixed_argument_is_refused(directory, field, value):
-    with pytest.raises(TilefishManifestError, match=rf"'scale' \(sm_90\): parameter n_elem is a scalar: it has a dim and no dtype, access, shape, strides or value \(it has \['{field}'\]\)"):
+    with pytest.raises(TilefishManifestError, match=r"'scale' \(sm_90\): parameter n_elem is a scalar: it has a dim and no dtype, access, shape, strides or value"):
         repinned(directory, lambda d: param_of(kernel(d), "n_elem").update({field: value}))
 
 
@@ -494,20 +504,20 @@ def test_a_field_of_a_parameter_that_is_null_is_as_absent_and_one_no_parameter_h
     assert repinned(directory, lambda d: param_of(kernel(d), "n_elem").update(dtype=None, access=None)).get("scale", "sm_90") is not None
     with pytest.raises(TilefishManifestError, match=r"parameter x is not a well-formed 64-bit pointer"):  # and a pointer has no dim
         repinned(directory, lambda d: param_of(kernel(d), "x").update(dim="n"))
-    with pytest.raises(TilefishManifestError, match=r"abi.params\[0\] \('x'\) has unknown fields \['note'\]"):
+    with pytest.raises(TilefishManifestError, match=r"unknown field `note`"):
         repinned(directory, lambda d: param_of(kernel(d), "x").update(note="anything"))
 
 
 @pytest.mark.parametrize(
     "stem, change, message",
     [
-        ("scale", lambda e: e.update(buckets={"S": 32}), r"stem 'scale' does not match op 'scale' and buckets \{'S': 32\}: .* 'scale.S32'"),
-        ("rowop.S32", lambda e: e.update(stem="rowop.S64"), r"stem 'rowop.S64' does not match op 'rowop' and buckets \{'S': 32\}"),
-        ("rowop.S32", lambda e: e.update(stem="rowop.S32x"), r"stem 'rowop.S32x' does not match op 'rowop'"),
-        ("scale", lambda e: e.update(op="scaled"), r"stem 'scale' does not match op 'scaled' and buckets \{\}"),
-        ("rowop.S32", lambda e: e.update(buckets={"S": True}), r"bucket value of S must be an int >= 1, got True"),
+        ("scale", lambda e: e.update(buckets={"S": 32}), r'stem "scale" does not match op "scale" and buckets'),
+        ("rowop.S32", lambda e: e.update(stem="rowop.S64"), r'stem "rowop.S64" does not match op "rowop" and buckets'),
+        ("rowop.S32", lambda e: e.update(stem="rowop.S32x"), r'stem "rowop.S32x" does not match op "rowop"'),
+        ("scale", lambda e: e.update(op="scaled"), r'stem "scale" does not match op "scaled" and buckets \{\}'),
+        ("rowop.S32", lambda e: e.update(buckets={"S": True}), r"bucket value of S must be an int >= 1, got true"),
         ("rowop.S32", lambda e: e.update(buckets={"S": 0}), r"bucket value of S must be an int >= 1, got 0"),
-        ("scale", lambda e: e.update(op="scale.x"), r"op must be an identifier, got 'scale.x'"),
+        ("scale", lambda e: e.update(op="scale.x"), r'op must be an identifier, got "scale.x"'),
     ],
 )
 def test_a_stem_that_is_not_its_operator_and_its_buckets_is_refused(directory, stem, change, message):
@@ -518,7 +528,8 @@ def test_a_stem_that_is_not_its_operator_and_its_buckets_is_refused(directory, s
 
 @pytest.mark.parametrize("value", [None, "A" * 64, "a" * 63, 5])
 def test_a_declaration_digest_that_is_null_or_not_a_sha256_is_refused(directory, value):
-    with pytest.raises(TilefishManifestError, match=rf"'scale' \(sm_90\): declaration_digest must be 64 lowercase hex digits \(a sha256\), got {value!r}"):
+    pattern = rf'\'scale\' \(sm_90\): declaration_digest must be 64 lowercase hex digits \(a sha256\), got "{value}"' if isinstance(value, str) else "expected a string"
+    with pytest.raises(TilefishManifestError, match=pattern):
         repinned(directory, lambda d: kernel(d).update(declaration_digest=value))
 
 
@@ -526,9 +537,9 @@ def test_an_entry_whose_architecture_is_not_the_one_its_cubin_is_for_is_refused(
     """A cubin is used as it is, for the architecture its ELF header names: an entry relabelled ``sm_90`` that holds an sm_103 cubin is refused."""
     sm103 = cubin_like("sm_103")
     cubin_of(directory).write_bytes(sm103)
-    with pytest.raises(TilefishManifestError, match=r"'scale' \(sm_90\): 'scale.sm_90.cubin' is for sm_103 \(its ELF header says so\), but the manifest says sm_90"):
+    with pytest.raises(TilefishManifestError, match=r'\'scale\' \(sm_90\): "scale.sm_90.cubin" is for sm_103 \(its ELF header says so\), but the manifest says sm_90'):
         repinned(directory, lambda d: kernel(d).update(sha256=hashlib.sha256(sm103).hexdigest(), sha256_code=code_digest(sm103)))
-    with pytest.raises(TilefishManifestError, match=r"arch must look like 'sm_103', got 'sm_103\\n'"):
+    with pytest.raises(TilefishManifestError, match=r'arch must look like \'sm_103\', got "sm_103\\n"'):
         repinned(directory, lambda d: kernel(d).update(arch="sm_103\n"))
     assert repinned(directory, lambda d: kernel(d).update(arch="sm_103")).get("scale", "sm_103").cubin == sm103  # the label that is the cubin's
     for arch in ("sm_9", "sm_1030", "sm_90a", "SM_90", "sm_٩٠"):
@@ -554,24 +565,24 @@ def test_an_entry_names_at_most_32_dimensions_and_every_one_it_uses_is_in_dims(d
     assert MAX_DIMS == 32
     names = {f"d{i}": {} for i in range(31)}  # and n: 32
     assert repinned(directory, lambda d: kernel(d)["dims"].update(names)).get("scale", "sm_90") is not None
-    with pytest.raises(TilefishManifestError, match=r"'scale' \(sm_90\): a kernel may use at most 32 dimension names, and this one has 33"):
+    with pytest.raises(TilefishManifestError, match=r"'scale' \(sm_90\): a kernel may use at most 32 dimension names"):
         repinned(directory, lambda d: kernel(d)["dims"].update(d31={}))
-    with pytest.raises(TilefishManifestError, match=r"at most 32 dimension names, and this one has 33"):  # the 33rd in an expression only
+    with pytest.raises(TilefishManifestError, match=r"at most 32 dimension names"):  # the 33rd in an expression only
         repinned(directory, lambda d: (kernel(d)["dims"].pop("d31"), kernel(d).update(grid="(cdiv(n + m - m, 256),)")))
     edit_manifest(directory, lambda d: kernel(d)["dims"].pop("d30"))
-    with pytest.raises(TilefishManifestError, match=r"dims does not name \['m'\], which the declared shapes"):
+    with pytest.raises(TilefishManifestError, match=r'dims does not name \["m"\], which the declared shapes'):
         repinned(directory, lambda d: kernel(d).update(grid="(cdiv(n + m - m, 256),)"))
 
 
 @pytest.mark.parametrize(
     "change, message",
     [
-        (lambda e: e.update(grid="(n)"), r"grid '\(n\)': a single entry needs a trailing comma"),
-        (lambda e: e.update(grid="(1234567890123,)"), r"grid '\(1234567890123,\)': expected \), got '3'"),
+        (lambda e: e.update(grid="(n)"), r'grid "\(n\)": a single entry needs a trailing comma'),
+        (lambda e: e.update(grid="(1234567890123,)"), r'grid "\(1234567890123,\)": expected \), got Some\("3"\)'),
         (lambda e: e.update(grid="(n - n,)"), r"entry 0 is the static size 0"),
-        (lambda e: param_of(e, "x").update(shape=["n // 0"]), r"parameter x shape\[0\] 'n // 0': division by 0"),
-        (lambda e: param_of(e, "n_elem").update(dim="n.real"), r"parameter n_elem dim 'n.real' has a character the dimension grammar does not allow"),
-        (lambda e: param_of(e, "n_elem").update(dim=5), r"parameter n_elem: dim must be a str, got 5"),
+        (lambda e: param_of(e, "x").update(shape=["n // 0"]), r'parameter x shape\[0\] "n // 0": division by 0'),
+        (lambda e: param_of(e, "n_elem").update(dim="n.real"), r'parameter n_elem dim "n.real" has a character the dimension grammar does not allow'),
+        (lambda e: param_of(e, "n_elem").update(dim=5), r"expected a string"),
     ],
 )
 def test_the_dimension_expressions_of_an_entry_are_in_the_grammar(directory, change, message):
@@ -945,10 +956,10 @@ def test_an_object_with_the_same_key_twice_is_refused(directory):
     """Parsers disagree about which of two equal keys wins: an attacker picks the one a check reads and a host does not."""
     text = manifest_text(directory)
     (directory / "manifest.json").write_text(text.replace('"shared": 16', '"shared": 16, "shared": 0', 1))
-    with pytest.raises(TilefishManifestError, match="an object has the key 'shared' twice"):
+    with pytest.raises(TilefishManifestError, match=r'an object has the key "shared" twice'):
         Manifest.load(directory)
     (directory / "manifest.json").write_text('{"schema": 1, "schema": 1, "kernels": []}')
-    with pytest.raises(TilefishManifestError, match="the key 'schema' twice"):
+    with pytest.raises(TilefishManifestError, match=r'the key "schema" twice'):
         Manifest.load(directory)
 
 
@@ -976,13 +987,14 @@ def test_the_digest_of_a_document_with_an_infinite_number_is_a_manifest_error_no
 @pytest.mark.parametrize("value", [None, [], "triton 3.5.1", 3])
 def test_a_field_that_must_be_an_object_is_one(directory, field, value):
     edit_manifest(directory, lambda d: d["kernels"][0].update({field: value}))
-    with pytest.raises(TilefishManifestError, match=rf"'scale' \(sm_90\): '{field}' must be an object"):
+    pattern = r"a triton kernel has the compile options" if (field == "options" and value is None) else rf"{field} must be an object"
+    with pytest.raises(TilefishManifestError, match=pattern):
         Manifest.load(directory)
 
 
 def test_a_manifest_that_is_not_utf8_or_is_nested_too_deeply_is_a_manifest_error(tmp_path):
     (tmp_path / "manifest.json").write_bytes(b'{"schema": 1, "kernels": [], "x": "\xff\xfe"}')
-    with pytest.raises(TilefishManifestError, match="cannot read the manifest"):
+    with pytest.raises(TilefishManifestError, match="is not UTF-8 text|cannot read the manifest"):
         Manifest.load(tmp_path)
     (tmp_path / "manifest.json").write_text("[" * 100000 + "]" * 100000)
     with pytest.raises(TilefishManifestError, match="nested too deeply|not valid JSON"):

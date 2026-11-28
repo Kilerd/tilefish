@@ -173,7 +173,7 @@ def clear_caches() -> None:
     last run on each is done (its order event), and the modules after every context that has one is synchronized (a launch of a kernel may still be running on
     any stream). Call it outside a CUDA graph capture, and only when no graph captured from a plan with ``torch.cuda.graph`` will be replayed again (it holds
     the address of the arena); a :class:`~tilefish._planrun.CapturedPlan` refuses to replay after it."""
-    from . import _planrun
+    from . import _native_runtime, _planrun
 
     with _planrun.exclusive():
         with _lock:
@@ -182,6 +182,7 @@ def clear_caches() -> None:
             _pins.clear()
             _cute_digests.clear()
         _planrun.clear_caches()  # the runners of launch plans, and the arenas they hold
+        _native_runtime.clear_caches()  # cached Rust NativeContext / NativeKernel / NativeGemm / NativeConv handles
         _cuda.unload_all()  # nothing to do (and no driver imported) when no module was loaded
 
 
@@ -933,7 +934,12 @@ def _run_replay(prep: _Prepared, manifest: Manifest, pinned: bool, probes: Any =
             f"has no binary of it: export kernel.unaligned({names}) too (the export of a graph has the specialisations its calls use), or pass a "
             "16-byte aligned tensor"
         )
-    _launch_built(prep, replay_built(prep.target, prep.spec, manifest, pinned, index), index, probes, manifest.digest)
+    built = replay_built(prep.target, prep.spec, manifest, pinned, index)
+    check_launch_config(built, prep.spec)
+    from . import _native_runtime
+
+    if not _native_runtime.replay_kernel(manifest, prep, built, index, probes=probes):
+        _launch_built(prep, built, index, probes, manifest.digest)
 
 
 _library_specs: "weakref.WeakKeyDictionary[LibraryOp, list[Any]]" = weakref.WeakKeyDictionary()  # an op is immutable
@@ -981,15 +987,21 @@ def _run_library(op: LibraryOp, args: "tuple[Any, ...]", kwargs: "dict[str, Any]
     index = _device_index(torch, str(device))
     if mode == "jit":
         built = jit_pin(spec, index)
+        with torch.cuda.device(index):
+            stream = torch.cuda.current_stream(index).cuda_stream
+            if conv:
+                _conv.run_conv(built, call.tensors, out, stream, index)
+            else:
+                _library.run_gemm(spec, built.algo, call.tensors, out, stream, index)
     else:
         assert manifest is not None
-        built = replay_pin(spec, manifest, index)
-    with torch.cuda.device(index):
-        stream = torch.cuda.current_stream(index).cuda_stream
+        replay_pin(spec, manifest, index)
+        from . import _native_runtime
+
         if conv:
-            _conv.run_conv(built, call.tensors, out, stream, index)
+            _native_runtime.replay_conv(manifest, spec, call.tensors, out, index)
         else:
-            _library.run_gemm(spec, built.algo, call.tensors, out, stream, index)
+            _native_runtime.replay_gemm(manifest, spec, call.tensors, out, index)
     return out
 
 

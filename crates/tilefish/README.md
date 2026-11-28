@@ -129,8 +129,8 @@ its partitions in `Entry::total_num_warps` (next to `Entry::num_warps`, the
 declared warps of its default partition), and every launch, step of a plan and
 captured graph takes the block they make (`Plan::block()`: the entry's
 `block`, `32 * total_num_warps`).
-cudarc opens cuBLASLt by name (`libcublasLt.so`, then `libcublasLt.so.13` for the
-default `cuda-13020` bindings, then older majors): where cuBLASLt comes from a Python
+cudarc opens cuBLASLt by name (`libcublasLt.so`, then `libcublasLt.so.12` for the
+default `cuda-12080` bindings, or `libcublasLt.so.13` with `cuda-13000` / `cuda-13020`): where cuBLASLt comes from a Python
 wheel (`nvidia-cublas`, torch's), put that wheel's `nvidia/cublas/lib` on
 `LD_LIBRARY_PATH`. A missing library is an error, and another build of it is
 refused by the version check.
@@ -198,7 +198,7 @@ later 0.19 release: it hands the driver the function a `CudaFunction` holds
 and to launch it on a raw stream) and instantiates captured graphs with no flags
 (`CUgraphInstantiate_flags(0)`), both of which cudarc 0.19.10 added; 0.19.9 does
 not compile it. cudarc builds its bindings for exactly one `cuda-*` feature,
-and this crate enables `cuda-13020` by default: a workspace that picks its own
+and this crate enables `cuda-12080` by default: a workspace that picks its own
 must depend on the crate with the same one, or cudarc is built with two and does
 not compile:
 

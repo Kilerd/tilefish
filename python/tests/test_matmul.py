@@ -185,8 +185,8 @@ def mutated(entry, path, value, also=()):
         (["beta"], True, "beta must be the int 0 or 1"),
         (["beta"], 2, "beta must be the int 0 or 1"),
         (["contract"], "exact", "contract must be one of"),
-        (["contract"], "binary-defined", "contract is 'binary-defined', but the verification found 0 elements that differ"),
-        (["verification", "formula"], "acc + bias", r"verification.formula must be 'relu\(\(acc \+ c\) \+ bias\)'"),
+        (["contract"], "binary-defined", r'''contract is ['"]binary-defined['"], but the verification found 0 elements that differ'''),
+        (["verification", "formula"], "acc + bias", r'''verification.formula must be ['"]relu\(\(acc \+ c\) \+ bias\)['"]'''),
         (["verification", "accumulator"], "torch", "verification.accumulator must be one of"),
         (["verification", "elements"], 0, "verification.elements must be a positive int"),
         (["verification", "differ"], -1, "verification.differ must be an int of at least 0"),
@@ -201,15 +201,15 @@ def mutated(entry, path, value, also=()):
         (["canary", "out_digest"], "AB" * 16, "canary must be"),
         (["canary", "y_digest"], "ab" * 16, "canary must be"),
         (["canary"], {}, "canary must be"),
-        (["algo_source"], "imported", "unknown \\['algo_source'\\]"),
+        (["algo_source"], "imported", r'''unknown \[['"]algo_source['"]\]'''),
         (["allow_f16_reduction"], True, "allow_f16_reduction is the opt-in of f16 operands"),
         (["allow_f32_reduction"], True, "allow_f32_reduction is the opt-in of f32 operands"),
-        (["dtypes", "c"], None, r"dtypes must be \{'a': 'bf16', 'b': 'bf16', 'bias': 'bf16', 'c': 'bf16', 'out': 'bf16'\}"),
+        (["dtypes", "c"], None, r'''dtypes must be \{['"]a['"]: ?['"]bf16['"], ?['"]b['"]: ?['"]bf16['"], ?['"]bias['"]: ?['"]bf16['"], ?['"]c['"]: ?['"]bf16['"], ?['"]out['"]: ?['"]bf16['"]\}'''),
         (["dtypes", "out"], "f32", "dtypes must be"),
         (["abi", "params", 3, "dtype"], "f16", r"abi.params\[3\] must be the bf16 pointer #3"),
         (["abi", "params", 3, "shape"], [32, 256], r"abi.params\[3\].shape\[1\] is 256 = 256, but m, n and k say 512"),
-        (["beta"], 0, r"verification.formula must be 'relu\(acc \+ bias\)'"),
-        (["contract"], None, r"missing \['contract'\]"),
+        (["beta"], 0, r'''verification.formula must be ['"]relu\(acc \+ bias\)['"]'''),
+        (["contract"], None, r'''missing \[['"]contract['"]\]'''),
         (["sm_count_target"], 7, "sm_count_target is absent or an int from 8"),
     ],
 )
@@ -222,12 +222,12 @@ def test_the_reader_refuses_a_matmul_entry_that_breaks_a_rule(path, value, messa
 def test_the_operands_follow_from_the_epilogue_and_beta():
     e = built(library_specs(matmul_op())[0]).entry()
     no_c = [(["verification", "formula"], "relu(acc + bias)")]
-    with pytest.raises(TilefishManifestError, match=r"dtypes must be \{'a': 'bf16', 'b': 'bf16', 'bias': 'bf16', 'out': 'bf16'\}"):
+    with pytest.raises(TilefishManifestError, match=r'''dtypes must be \{['"]a['"]: ?['"]bf16['"], ?['"]b['"]: ?['"]bf16['"], ?['"]bias['"]: ?['"]bf16['"], ?['"]out['"]: ?['"]bf16['"]\}'''):
         validate_entry(mutated(e, ["beta"], 0, no_c))
     with pytest.raises(TilefishManifestError, match=r"abi.params must list 4 pointers"):
         validate_entry(mutated(e, ["beta"], 0, [*no_c, (["dtypes", "c"], None)]))
     no_bias = [(["verification", "formula"], "relu(acc + c)")]
-    with pytest.raises(TilefishManifestError, match=r"dtypes must be \{'a': 'bf16', 'b': 'bf16', 'c': 'bf16', 'out': 'bf16'\}"):
+    with pytest.raises(TilefishManifestError, match=r'''dtypes must be \{['"]a['"]: ?['"]bf16['"], ?['"]b['"]: ?['"]bf16['"], ?['"]c['"]: ?['"]bf16['"], ?['"]out['"]: ?['"]bf16['"]\}'''):
         validate_entry(mutated(e, ["epilogue"], "relu", no_bias))
     with pytest.raises(TilefishManifestError, match=r"abi.params must list 4 pointers \(a, b, c, out in this order\)"):
         validate_entry(mutated(e, ["epilogue"], "relu", [*no_bias, (["dtypes", "bias"], None)]))
@@ -237,7 +237,7 @@ def test_a_binary_defined_entry_records_how_far_it_is():
     e = built(library_specs(matmul_op())[0], contract="binary-defined", differ=17).entry()
     validate_entry(e)
     assert e["verification"]["differ"] == 17 and e["verification"]["max_ulp"] == 3
-    with pytest.raises(TilefishManifestError, match="contract is 'measured-exact', but the verification found 17"):
+    with pytest.raises(TilefishManifestError, match=r'''contract is ['"]measured-exact['"], but the verification found 17'''):
         validate_entry(mutated(e, ["contract"], "measured-exact"))
 
 

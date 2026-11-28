@@ -414,7 +414,7 @@ def test_a_cubin_entry_has_no_toolchain(tmp_path):
     # whatever the declaration says (the replay's comparison with the declaration comes later, and only for its own operator)
     entry["source_digest"] = "ab" * 32
     (tmp_path / "m" / "manifest.json").write_text(json.dumps(doc))
-    with pytest.raises(TilefishManifestError, match=r"'k' \(sm_90\): a cubin used as it is is its own source, so its source_digest is the sha256 of the cubin file"):
+    with pytest.raises(TilefishManifestError, match=r"the source_digest of a cubin used as it is is the sha256 of the cubin file"):
         Manifest.load(tmp_path / "m")
 
 
@@ -423,8 +423,8 @@ def test_a_prebuilt_cubin_must_be_for_the_architecture_of_its_entry_and_say_whic
     manifest_of(tmp_path, op)
     path = tmp_path / "m" / "manifest.json"
     for cubin, message in (
-        (cubin_like(shared=None, **SM103A), r"'axpy' \(sm_90\): 'axpy.sm_90.cubin' is for sm_103 \(its ELF header says so\), but the manifest says sm_90"),
-        (cubin_like(shared=None, osabi=0x07), r"'axpy' \(sm_90\): the ELF header of 'axpy.sm_90.cubin' is not that of a CUDA cubin of a known architecture"),
+        (cubin_like(shared=None, **SM103A), r"'axpy' \(sm_90\): .*axpy\.sm_90\.cubin.* is for sm_103 .* but the manifest says sm_90"),
+        (cubin_like(shared=None, osabi=0x07), r"'axpy' \(sm_90\): the ELF header of .*axpy\.sm_90\.cubin.* is not that of a CUDA cubin"),
     ):
         doc = json.loads(path.read_text())
         (tmp_path / "m" / doc["kernels"][0]["cubin"]).write_bytes(cubin)
@@ -442,15 +442,27 @@ def test_a_replay_refuses_an_entry_built_from_other_bytes_or_for_another_kind(tm
     # the entry of a Triton kernel is not a prebuilt binary's
     doc = json.loads((tmp_path / "m" / "manifest.json").read_text())
     doc["kernels"][0]["kind"] = "triton"
-    doc["kernels"][0]["options"] = {}
+    doc["kernels"][0]["options"] = {"num_warps": 4, "num_stages": 3}
     doc["kernels"][0]["num_warps"] = 4
     doc["kernels"][0]["num_stages"] = 3
+    doc["kernels"][0]["block"] = [128, 1, 1]
+    doc["kernels"][0]["toolchain"] = {"triton": "3.5.1", "ptxas": "12.9"}
     doc["kernels"][0]["abi"]["scratch_slots"] = 2
+    doc["kernels"][0]["abi"]["scratch"] = [
+        {"slot": 5, "name": "global_scratch", "type": "u64", "ptx_type": "u64", "size": 8, "value": 0},
+        {"slot": 6, "name": "profile_scratch", "type": "u64", "ptx_type": "u64", "size": 8, "value": 0},
+    ]
+    doc["kernels"][0].pop("binary", None)
     (tmp_path / "m" / "manifest.json").write_text(json.dumps(doc))
     with pytest.raises(TilefishManifestError, match="parameter alpha: a fixed argument belongs to a prebuilt binary, and this is a triton kernel"):
         Manifest.load(tmp_path / "m")  # its fixed arguments say what it is, to the reader (as to the Rust reader)
     params = doc["kernels"][0]["abi"]["params"]
     doc["kernels"][0]["abi"]["params"] = [p for p in params if p["kind"] != "fixed"]
+    for i, p in enumerate(doc["kernels"][0]["abi"]["params"]):
+        p["slot"] = i
+        p["index"] = i
+    doc["kernels"][0]["abi"]["scratch"][0]["slot"] = len(doc["kernels"][0]["abi"]["params"])
+    doc["kernels"][0]["abi"]["scratch"][1]["slot"] = len(doc["kernels"][0]["abi"]["params"]) + 1
     (tmp_path / "m" / "manifest.json").write_text(json.dumps(doc))
     with pytest.raises(TilefishManifestError, match="is a triton kernel, but the compile spec is for a prebuilt binary"):
         Manifest.load(tmp_path / "m").built_kernel(spec, "sm_90")
@@ -459,11 +471,11 @@ def test_a_replay_refuses_an_entry_built_from_other_bytes_or_for_another_kind(tm
 @pytest.mark.parametrize(
     "change, message",
     [
-        (lambda e: e.update(kind="elf"), "has kind 'elf'"),
-        (lambda e: e.pop("kind"), "has kind None"),
-        (lambda e: e.update(num_warps=4), "prebuilt binary, which has no \\['num_warps'\\]"),
-        (lambda e: e.update(options={}), "prebuilt binary, which has no \\['options'\\]"),
-        (lambda e: e.pop("binary"), "is missing \\['binary'\\]"),
+        (lambda e: e.update(kind="elf"), r'kind must be .*triton.*binary'),
+        (lambda e: e.pop("kind"), r'missing field `kind`'),
+        (lambda e: e.update(num_warps=4), r'a prebuilt binary has no \["num_warps"\]'),
+        (lambda e: e.update(options={}), r'missing field `num_warps`|prebuilt binary has no'),
+        (lambda e: e.pop("binary"), r'a prebuilt binary has a `binary` section'),
         (lambda e: e.update(binary={"source": "elf"}), "binary must be"),
         (lambda e: e.update(binary={"source": "cubin", "ptxas_flags": []}), "binary must be"),
         (lambda e: e.update(binary={"source": "ptx"}), "binary must be"),
@@ -472,7 +484,7 @@ def test_a_replay_refuses_an_entry_built_from_other_bytes_or_for_another_kind(tm
         (lambda e: e.pop("source_digest"), "source_digest and source_digest_kind come together|records the sha256"),
         (lambda e: e.update(source_sha256="0" * 64), "has no source_sha256"),
         (lambda e: e["abi"].update(scratch_slots=2), "a binary kernel has 0 scratch slots, but abi.scratch_slots is 2"),
-        (lambda e: e["abi"].update(scratch_slots="0"), "scratch slots, but abi.scratch_slots is '0'"),
+        (lambda e: e["abi"].update(scratch_slots="0"), r'invalid type: string "0", expected u64'),
     ],
 )
 def test_the_entry_of_a_prebuilt_binary_is_read_strictly(tmp_path, op, change, message):

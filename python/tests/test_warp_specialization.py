@@ -216,12 +216,12 @@ def edited(out, change):
 @pytest.mark.parametrize(
     "change, why",
     [
-        (lambda e: e.update(total_num_warps=4), r"total_num_warps must be an int above num_warps \(4"),
-        (lambda e: e.update(total_num_warps=2), "total_num_warps must be an int above num_warps"),
+        (lambda e: e.update(total_num_warps=4), r"total_num_warps must be more than num_warps \(4"),
+        (lambda e: e.update(total_num_warps=2), "total_num_warps must be more than num_warps"),
         (lambda e: e.update(total_num_warps=33, block=[1056, 1, 1]), "and at most 32, got 33"),
-        (lambda e: e.update(total_num_warps="8"), "total_num_warps must be an int"),
-        (lambda e: e.update(total_num_warps=8.0), "total_num_warps must be an int"),
-        (lambda e: e.update(total_num_warps=True), "total_num_warps must be an int"),
+        (lambda e: e.update(total_num_warps="8"), "invalid type:.*expected u32"),
+        (lambda e: e.update(total_num_warps=8.0), "invalid type:.*expected u32"),
+        (lambda e: e.update(total_num_warps=True), "invalid type:.*expected u32"),
         (lambda e: e.update(block=[128, 1, 1]), r"is \[32 \* total_num_warps, 1, 1\] = \[256, 1, 1\], got \[128, 1, 1\]"),
         (lambda e: e.update(total_num_warps=16), r"= \[512, 1, 1\], got \[256, 1, 1\]"),
     ],
@@ -236,7 +236,7 @@ def test_the_reader_refuses_warps_that_are_not_those_of_a_warp_specialised_kerne
 def test_a_block_of_other_warps_without_total_num_warps_is_not_what_the_spec_asks_for(ws_manifest):
     spec, out = ws_manifest
     edited(out, lambda e: e.update(total_num_warps=None))  # a JSON null is as absent: then the block must be the declared warps'
-    with pytest.raises(TilefishManifestError, match=r"first difference at block\[0\]: the manifest has 256, the spec gives 128"):
+    with pytest.raises(TilefishManifestError, match=r"block must be \[32 \* num_warps, 1, 1\] = \[128, 1, 1\], got \[256, 1, 1\]"):
         Manifest.load(out).built_kernel(spec, f"sm_{ARCH}", pinned=True)
 
 

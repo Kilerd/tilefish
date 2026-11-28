@@ -297,17 +297,15 @@ def test_replay_looks_up_the_binary_of_the_devices_architecture(tmp_path, monkey
     runtime.export(low, tmp_path, arch="sm_90")  # merged into the same manifest
     m = Manifest.load(tmp_path)
     assert sorted(a.arch for a in m.artifacts) == sorted({ARCH, "sm_90"})
+    from tilefish import _native_runtime
+
     seen = []
 
-    class NoLaunch:
-        def launch(self, grid, args, stream):
-            seen.append(grid)
-
-    def fake_load(built, index):
+    def fake_replay_kernel(manifest, prep, built, device_index, *, probes=None):
         seen.append(built.arch)
-        return NoLaunch()
+        return True
 
-    monkeypatch.setattr(runtime._cuda, "load", fake_load)
+    monkeypatch.setattr(_native_runtime, "replay_kernel", fake_replay_kernel)
     for capability, arch in ((90, "sm_90"), (CAP[0] * 10 + CAP[1], ARCH)):
         seen.clear()
         monkeypatch.setattr(runtime, "_capability", lambda torch_, index, c=capability: c)

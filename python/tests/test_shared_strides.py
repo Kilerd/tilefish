@@ -176,9 +176,9 @@ def test_the_manifest_entry_has_the_list_and_both_readers_take_it(tmp_path):
     "stride_of, message",
     [
         ([{"arg": "q", "axis": 0}], "two or more of them"),
-        ([{"arg": "q", "axis": 0}, {"arg": "q", "axis": 0}], "each once"),
+        ([{"arg": "q", "axis": 0}, {"arg": "q", "axis": 0}], "twice|each once"),
         ([{"arg": "q", "axis": 0}, ["k", 0]], "stride_of must be"),
-        ("q", "stride_of must be an object or a list"),
+        ("q", "stride_of must be an object"),
     ],
 )
 def test_the_manifest_reader_refuses_a_malformed_shared_stride(tmp_path, stride_of, message):
