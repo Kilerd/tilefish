@@ -31,6 +31,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(json_elf::elf_uses_shared, m)?)?;
     m.add_function(wrap_pyfunction!(json_elf::elf_shared_sizes, m)?)?;
     m.add_function(wrap_pyfunction!(json_elf::validate_library_entry, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::swizzle_scales_128x4, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::unswizzle_scales_128x4, m)?)?;
 
     // Phase 2: CUDA context & library queries
     m.add_function(wrap_pyfunction!(context::driver_available, m)?)?;

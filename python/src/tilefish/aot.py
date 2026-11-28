@@ -726,15 +726,16 @@ def _canonical_atom(a: DimExpr) -> Any:
 
 def _canonical_dtype(t: Any) -> Any:
     if isinstance(t, BlockScaled):
-        return {
-            "blockscaled": {
-                "elem": _canonical_dtype(t.elem),
-                "scale": _canonical_dtype(t.scale),
-                "block": t.block,
-                "axis": t.axis,
-                "global_scale": None if t.global_scale is None else _canonical_dtype(t.global_scale),
-            }
+        body: "dict[str, Any]" = {
+            "elem": _canonical_dtype(t.elem),
+            "scale": _canonical_dtype(t.scale),
+            "block": t.block,
+            "axis": t.axis,
+            "global_scale": None if t.global_scale is None else _canonical_dtype(t.global_scale),
         }
+        if t.scale_layout != "row_major":
+            body["scale_layout"] = t.scale_layout
+        return {"blockscaled": body}
     return {"name": t.name, "kind": t.kind, "bits": t.bits, "pointer": t.triton_ptr, "scalar": t.triton_scalar}
 
 

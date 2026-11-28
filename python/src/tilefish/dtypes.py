@@ -142,14 +142,17 @@ ALL_DTYPES: Mapping[str, DType] = {
 }
 
 
+SCALE_LAYOUTS = ("row_major", "cublaslt_128x4")
+
+
 @dataclass(frozen=True, repr=False)
 class BlockScaled:
     """A block-scaled quantized format, usable as a tensor dtype.
 
     ``block`` consecutive elements along ``axis`` share one ``scale`` value;
-    ``global_scale`` (optional) is the dtype of one extra per-tensor scale.
-    The scale tensor has the shape of the data tensor with the blocked axis
-    divided by ``block``.
+    ``global_scale`` (optional) is the dtype of one extra per-tensor scale;
+    ``scale_layout`` specifies the physical memory layout of the scale tensor
+    (``"row_major"`` or NVIDIA cuBLASLt's ``"cublaslt_128x4"`` swizzled tile layout).
     """
 
     elem: DType
@@ -157,6 +160,7 @@ class BlockScaled:
     block: int
     axis: int = -1
     global_scale: DType | None = None
+    scale_layout: str = "row_major"
 
     def __post_init__(self) -> None:
         if not isinstance(self.elem, DType):
@@ -176,13 +180,23 @@ class BlockScaled:
                 f"BlockScaled: block {self.block} must be a multiple of "
                 f"{self.elem.elems_per_byte} (elements packed per byte of {self.elem})"
             )
+        if self.scale_layout not in SCALE_LAYOUTS:
+            raise TilefishDeclarationError(
+                f"BlockScaled: scale_layout must be one of {SCALE_LAYOUTS}, got {self.scale_layout!r}"
+            )
+
+    def with_layout(self, scale_layout: str) -> "BlockScaled":
+        """Return the same format with a specific physical ``scale_layout`` contract."""
+        if scale_layout == self.scale_layout:
+            return self
+        return BlockScaled(self.elem, self.scale, self.block, self.axis, self.global_scale, scale_layout)
 
     def normalized(self, rank: int) -> "BlockScaled":
         """Return the same format with ``axis`` made non-negative for a tensor of ``rank``."""
         axis = self.normalized_axis(rank)
         if axis == self.axis:
             return self
-        return BlockScaled(self.elem, self.scale, self.block, axis, self.global_scale)
+        return BlockScaled(self.elem, self.scale, self.block, axis, self.global_scale, self.scale_layout)
 
     def normalized_axis(self, rank: int) -> int:
         if not -rank <= self.axis < rank:
@@ -207,7 +221,7 @@ class BlockScaled:
             )
 
     def scale_shape(self, shape: "tuple[DimExpr, ...]", known: "Mapping[DimExpr, int] | None" = None) -> "tuple[DimExpr, ...]":
-        """Shape of the scale tensor: the blocked axis divided by ``block``."""
+        """Logical shape of the scale tensor: the blocked axis divided by ``block``."""
         from .dims import cdiv
 
         self.check_shape(shape, known)
@@ -216,10 +230,53 @@ class BlockScaled:
         out[axis] = cdiv(shape[axis], self.block)  # exact: divisibility was just checked
         return tuple(out)
 
+    @property
+    def data_storage_dtype(self) -> DType:
+        """Physical storage dtype of the packed element buffer (``u8`` for sub-byte ``e2m1``, else ``elem``)."""
+        return u8 if self.elem.bits < 8 else self.elem
+
+    @property
+    def scale_storage_dtype(self) -> DType:
+        """Physical storage dtype of the scale buffer (``u8`` for ``ue8m0``, else ``scale``)."""
+        return u8 if self.scale == ue8m0 else self.scale
+
+    def data_storage_shape(self, shape: "tuple[int, ...]") -> "tuple[int, ...]":
+        """Concrete storage byte-element shape of the packed data buffer for a concrete logical ``shape``."""
+        axis = self.normalized_axis(len(shape))
+        if shape[axis] % self.block != 0:
+            raise TilefishTypeError(f"{self!r}: axis {axis} size {shape[axis]} is not divisible by block={self.block}")
+        out = list(shape)
+        out[axis] = shape[axis] // self.elem.elems_per_byte
+        return tuple(out)
+
+    def scale_storage_shape(self, shape: "tuple[int, ...]") -> "tuple[int, ...]":
+        """Concrete physical storage shape of the scale buffer (linear or padded ``cublaslt_128x4``)."""
+        axis = self.normalized_axis(len(shape))
+        if shape[axis] % self.block != 0:
+            raise TilefishTypeError(f"{self!r}: axis {axis} size {shape[axis]} is not divisible by block={self.block}")
+        logical = list(shape)
+        logical[axis] = shape[axis] // self.block
+        if self.scale_layout == "row_major":
+            return tuple(logical)
+        # cublaslt_128x4 requires 2-D (or flattened leading rows x k_blocks) padded to multiples of (128, 4).
+        if len(logical) < 2 or axis != len(logical) - 1:
+            raise TilefishTypeError(
+                f"{self!r}: scale_layout='cublaslt_128x4' requires rank >= 2 with blocked last axis, got shape {shape}"
+            )
+        rows = 1
+        for d in logical[:-1]:
+            rows *= d
+        k_blocks = logical[-1]
+        padded_rows = ((rows + 127) // 128) * 128
+        padded_cols = ((k_blocks + 3) // 4) * 4
+        return (padded_rows, padded_cols)
+
     def __repr__(self) -> str:
         parts = f"elem={self.elem}, scale={self.scale}, block={self.block}, axis={self.axis}"
         if self.global_scale is not None:
             parts += f", global_scale={self.global_scale}"
+        if self.scale_layout != "row_major":
+            parts += f", scale_layout={self.scale_layout!r}"
         return f"BlockScaled({parts})"
 
     def __str__(self) -> str:
@@ -229,4 +286,12 @@ class BlockScaled:
             parts += f", axis={self.axis}"
         if self.global_scale is not None:
             parts += f", global_scale={self.global_scale}"
+        if self.scale_layout != "row_major":
+            parts += f", layout={self.scale_layout}"
         return f"blockscaled({parts})"
+
+
+# Standard low-precision block-scaled formats (OCP MX and NVIDIA Blackwell NVFP4).
+MXFP8 = BlockScaled(e4m3, ue8m0, 32)
+MXFP4 = BlockScaled(e2m1, ue8m0, 32)
+NVFP4 = BlockScaled(e2m1, e4m3, 16, global_scale=f32)

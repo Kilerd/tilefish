@@ -88,6 +88,11 @@ impl DType {
             Self::E5m2 => "*fp8e5",
         }
     }
+
+    /// Unified bit-level [`ScalarFormat`](crate::ScalarFormat) descriptor for this physical buffer dtype.
+    pub const fn format(self) -> crate::quant::ScalarFormat {
+        crate::quant::ScalarFormat::from_dtype(self)
+    }
 }
 
 mod element_sealed {
