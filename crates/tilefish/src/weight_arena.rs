@@ -24,6 +24,10 @@ use crate::launch_plan::{ARENA_ALIGNMENT, BufferRole};
 use crate::manifest::ShapeDim;
 use crate::plan_run::{PlanRun, SharedArena, WeightedRun};
 use crate::plan_set::SetRun;
+use crate::quant::{
+    BlockScaledFormat, BlockScaledTensors, ScaleLayout, global_scale_buffer_name, scale_buffer_name,
+    swizzle_scales_128x4,
+};
 use crate::tensor::{DType, TensorArg};
 
 /// Byte alignment of every weight stored in a [`WeightArena`] (256 bytes, matching [`ARENA_ALIGNMENT`]).
@@ -112,6 +116,66 @@ impl WeightArenaBuilder {
             return Err(Error::Launch(format!("weight '{name}' has sha256 {found}, expected {expected_sha256}")));
         }
         self.push(name, dtype, shape, data)
+    }
+
+    /// Append one block-scaled quantized weight (`MXFP8`, `MXFP4`, `NVFP4`, etc.) as paired 256-byte aligned entries:
+    ///
+    /// * `name`: packed element buffer (`e4m3` / `e5m2` / packed `u8` for `e2m1`) with physical shape `format.data_storage_shape(logical_shape)`;
+    /// * `"{name}__scale"`: block scale tensor (`u8` for `ue8m0`, `e4m3` for `NVFP4`). When `format.scale_layout` is
+    ///   [`ScaleLayout::CublasLt128x4`], `scales` may be passed either in unpadded row-major `[rows, k_blocks]` form (automatically swizzled
+    ///   & padded via [`swizzle_scales_128x4`]) or already pre-swizzled to `format.scale_storage_shape(logical_shape)`;
+    /// * `"{name}__global_scale"`: scalar `f32` tensor (`shape = [1]`) when `format.has_global_scale` is `true` (e.g. `NVFP4`).
+    pub fn push_block_scaled(
+        &mut self,
+        name: impl Into<String>,
+        format: BlockScaledFormat,
+        logical_shape: &[usize],
+        data: &[u8],
+        scales: &[u8],
+        global_scale: Option<f32>,
+    ) -> Result<&mut Self> {
+        let name = name.into();
+        let data_shape = format.data_storage_shape(logical_shape)?;
+        let scale_shape = format.scale_storage_shape(logical_shape)?;
+        let scale_expected = expected_bytes(&scale_buffer_name(&name), format.scale_storage_dtype(), &scale_shape)?;
+
+        let scale_bytes: std::borrow::Cow<'_, [u8]> = if scales.len() as u64 == scale_expected {
+            std::borrow::Cow::Borrowed(scales)
+        } else if format.scale_layout == ScaleLayout::CublasLt128x4 {
+            let (rows, k_blocks) = format.logical_scale_dims(logical_shape)?;
+            if scales.len() == rows * k_blocks {
+                std::borrow::Cow::Owned(swizzle_scales_128x4(scales, rows, k_blocks)?)
+            } else {
+                return Err(Error::Launch(format!(
+                    "block-scaled weight '{name}' scales length {} matches neither row-major ({}) nor swizzled cublaslt_128x4 ({scale_expected})",
+                    scales.len(),
+                    rows * k_blocks
+                )));
+            }
+        } else {
+            return Err(Error::Launch(format!(
+                "block-scaled weight '{name}' scales expected {scale_expected} bytes for shape {scale_shape:?}, got {}",
+                scales.len()
+            )));
+        };
+
+        if format.has_global_scale && global_scale.is_none() {
+            return Err(Error::Launch(format!(
+                "block-scaled weight '{name}' uses a format with global_scale (e.g. NVFP4), but global_scale was None"
+            )));
+        }
+        if !format.has_global_scale && global_scale.is_some() {
+            return Err(Error::Launch(format!(
+                "block-scaled weight '{name}' uses a format without global_scale, but global_scale was Some"
+            )));
+        }
+
+        self.push(name.clone(), format.data_storage_dtype(), data_shape, data)?;
+        self.push(scale_buffer_name(&name), format.scale_storage_dtype(), scale_shape, &scale_bytes)?;
+        if let Some(gs) = global_scale {
+            self.push(global_scale_buffer_name(&name), DType::F32, vec![1], &gs.to_le_bytes())?;
+        }
+        Ok(self)
     }
 
     /// Number of weights packed so far.
@@ -230,6 +294,16 @@ impl WeightArena {
     pub fn tensor(&self, name: &str) -> Result<TensorArg<'static>> {
         let entry = self.require_entry(name)?;
         TensorArg::from_shared(Arc::clone(&self.device), entry.offset, entry.shape.clone(), entry.dtype)
+    }
+
+    /// Paired read-only [`BlockScaledTensors<'static>`] (`data`, `scale`, optional `global_scale`) for a block-scaled weight packed via
+    /// [`WeightArenaBuilder::push_block_scaled`].
+    pub fn block_scaled(&self, name: &str) -> Result<BlockScaledTensors<'static>> {
+        let data = self.tensor(name)?;
+        let scale = self.tensor(&scale_buffer_name(name))?;
+        let gs_name = global_scale_buffer_name(name);
+        let global_scale = if self.entry(&gs_name).is_some() { Some(self.tensor(&gs_name)?) } else { None };
+        Ok(BlockScaledTensors { data, scale, global_scale })
     }
 
     /// A read-only [`TensorArg<'static>`] viewing a leading-axis prefix of weight `name`.
@@ -533,5 +607,35 @@ mod tests {
 
         let scalar = WeightEntry { name: "s".into(), dtype: DType::F32, shape: vec![], offset: 0, bytes: 4 };
         assert!(check_prefix(&scalar, &[]).is_err());
+    }
+
+    #[test]
+    fn builder_packs_nvfp4_and_mxfp8_with_auto_128x4_swizzle() {
+        let mut b = WeightArenaBuilder::new();
+        // NVFP4 [135, 64] -> packed data [135, 32] u8, raw scales [135, 4] e4m3 -> auto-swizzled [256, 4] e4m3 + f32 global_scale
+        let nvfp4 = BlockScaledFormat::NVFP4.with_layout(ScaleLayout::CublasLt128x4);
+        let data = vec![0x5Au8; 135 * 32];
+        let raw_scales: Vec<u8> = (0..135 * 4).map(|i| (i % 127) as u8).collect();
+        b.push_block_scaled("w_nvfp4", nvfp4, &[135, 64], &data, &raw_scales, Some(0.25)).unwrap();
+
+        let e_data = b.entry("w_nvfp4").unwrap();
+        let e_scale = b.entry("w_nvfp4__scale").unwrap().clone();
+        let e_gs = b.entry("w_nvfp4__global_scale").unwrap();
+        assert_eq!(e_data.dtype, DType::U8);
+        assert_eq!(e_data.shape, vec![135, 32]);
+        assert_eq!(e_scale.dtype, DType::E4m3);
+        assert_eq!(e_scale.shape, vec![256, 4]);
+        assert_eq!(e_gs.dtype, DType::F32);
+        assert_eq!(e_gs.shape, vec![1]);
+
+        let (packed, entries) = b.finish_packed();
+        validate_packed(packed.len() as u64, &entries).unwrap();
+        // Verify stored swizzled scales roundtrip back to raw_scales!
+        let stored_scales = &packed[e_scale.offset as usize..(e_scale.offset + e_scale.bytes) as usize];
+        assert_eq!(crate::quant::unswizzle_scales_128x4(stored_scales, 135, 4).unwrap(), raw_scales);
+
+        // Missing global_scale on NVFP4 is refused.
+        let mut bad = WeightArenaBuilder::new();
+        assert!(bad.push_block_scaled("w_bad", nvfp4, &[135, 64], &data, &raw_scales, None).is_err());
     }
 }
