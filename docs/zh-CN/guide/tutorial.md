@@ -8,7 +8,7 @@
 
 - **Python 3.10 或更新版本。** macOS 自带的 `python3` 是 3.9，这时 `pip` 找不到 tilefish（"No matching distribution"）：先装一个更新的 Python。
 - **第 2 到 7 步不需要 GPU**（macOS 也可以，第 1 步说明了在那里装什么）。**第 8 到 13 步需要带 NVIDIA GPU 的 Linux**，驱动要足够新，能支持 CUDA 12.8（torch 2.9.1 用的版本）；这些步骤不需要 CUDA toolkit，torch 的 pip wheel 自带所需的库。
-- **第 10 步（Rust）**：用 [rustup](https://rustup.rs) 安装 Rust。crate 默认的 CUDA 绑定要求 CUDA 13.2 或更新的驱动；驱动更旧时怎么办，第 10 步有说明。
+- **第 10 步（Rust）**：用 [rustup](https://rustup.rs) 安装 Rust。crate 默认的 CUDA 绑定要求 CUDA 12.8 或更新的驱动；如需选择其他版本，第 10 步有说明。
 - **第 11 步（C++）**：git、CMake 3.19 或更新版本、支持 C++17 的编译器，以及 CUDA toolkit 或 torch 的 pip wheel 里的 CUDA runtime，二者任选其一（第 11 步两种都有演示）。
 
 ## 基本思路
@@ -422,7 +422,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`instantiate_all` 加载每个 bucket 的二进制文件并分配 arena；启动时按名字传入输入和输出，最后一个参数 `&[]` 给出 plan 的[设备标量](glossary.md#device-scalar)的值，这个 plan 没有设备标量。crate 默认的绑定要求 CUDA 13.2 或更新的驱动；驱动更旧时，这样添加它：`cargo add tilefish@0.0.11 --no-default-features --features cuda-12080`（或 `cuda-12040`、`cuda-13000`）。它在运行时按名字打开 cuBLASLt：如果你的 cuBLASLt 来自 torch 的 pip wheel 而不是 CUDA toolkit，先把它加到库路径里：
+`instantiate_all` 加载每个 bucket 的二进制文件并分配 arena；启动时按名字传入输入和输出，最后一个参数 `&[]` 给出 plan 的[设备标量](glossary.md#device-scalar)的值，这个 plan 没有设备标量。crate 默认的绑定要求 CUDA 12.8 或更新的驱动；如需其他驱动版本，这样添加它：`cargo add tilefish --no-default-features --features cuda-12040`（或 `cuda-13000`、`cuda-13020`）。它在运行时按名字打开 cuBLASLt：如果你的 cuBLASLt 来自 torch 的 pip wheel 而不是 CUDA toolkit，先把它加到库路径里：
 
 ```sh
 export LD_LIBRARY_PATH=$(python -c "import nvidia.cublas as m; print(m.__path__[0])")/lib:$LD_LIBRARY_PATH

@@ -28,7 +28,7 @@ serde_json = "1.0.154"
 [features]
 # Pick exactly one, as for the tilefish crate: the CUDA driver API version the bindings are generated for (the driver found at run time must be at
 # least as new).
-default = ["cuda-13020"]
+default = ["cuda-12080"]
 cuda-12040 = ["tilefish/cuda-12040"]
 cuda-12080 = ["tilefish/cuda-12080"]
 cuda-13000 = ["tilefish/cuda-13000"]
