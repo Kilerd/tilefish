@@ -82,7 +82,7 @@ def mlp(x: Tensor[T, H, bf16], w_gu: Tensor[2 * F, H, bf16], w_d: Tensor[H, F, b
     return gemm(a, w_d)
 ```
 
-> **Note on `BlockScaled` (MXFP8 / MXFP4 / NVFP4):** `BlockScaled` formats and sub-byte dtypes (`e2m1`, `ue8m0`) are currently implemented at the **type-declaration and tracing layer only** — they are not yet wired into AOT compilation specs, library operators, or the Python/Rust/C++ runtime hosts. Runnable builds today use standard dtypes (`bf16`, `f16`, `f32`, `i32`, `i64`, `u8`, and `e4m3` / `e5m2` in externs).
+> **Low-precision & block-scaled quantization (`FP8` / `MXFP8` / `MXFP4` / `NVFP4`):** First-class `MXFP8`, `MXFP4`, and `NVFP4` presets with compile-time scale-layout contracts (`row_major` vs `cublaslt_128x4`), paired `(data, __scale[, __global_scale])` AOT & static-arena `LaunchPlan` lowering, native `WeightArenaBuilder::push_block_scaled` (auto-swizzling 128x4 scales in Rust), and `cublaslt.scaled_gemm` (`scalar_32f`, `vec32_ue8m0`, `vec16_ue4m3`) are supported end-to-end across Python and Rust.
 
 ## How it works
 
@@ -138,20 +138,31 @@ y = tilefish.run(residual_add_rmsnorm, x, residual, w, mode="reference")      # 
 A `@tilefish.graph` exports its launch plan next to the manifest, and `tilefish.run(graph, ..., mode="replay", plan="build/",
 pin=p.digest)` replays it ([build](docs/en/guide/build.md), [plans](docs/en/guide/plans.md)).
 
-### The Rust host
+### The Rust host (10-line zero-`unsafe` runtime)
 
 ```rust
-let manifest = Manifest::load("build/", Pin::Digest("<manifest digest>"))?;
-let kernel = manifest.kernel(&ctx, "gelu_erf", &[], Arch::of_context(&ctx)?)?;
-kernel.launch(&stream, &mut [x.into_arg(), y.into_arg()])?;     // every precondition is checked first
+use tilefish::{GreenContext, LaunchPlan, Pin, PinnedHostBuffer, WeightArenaBuilder, DType};
 
+let gctx = GreenContext::split(&ctx, 32)?;                       // optional SM partition
+let mut wb = WeightArenaBuilder::new();
+wb.push("w", DType::Bf16, vec![1024, 1024], &weight_bytes)?;     // or push_block_scaled(...)
+let weights = wb.upload(&primary_stream)?;                       // zero-copy shared across GreenContexts
 let plan = LaunchPlan::load("build/", Pin::Digest("<plan digest>"))?;
-let run = plan.instantiate_all(&stream)?;
-run.launch(&stream, &mut [("x", x.into_arg()), ("out0", y.into_arg())], &[("n", DevScalar::Int(64))])?;
+let weighted = weights.bind(&plan.instantiate_all(&gctx_stream)?)?;
+let mut graph = weighted.capture(&gctx_stream, io_buffers, &[])?; // owns I/O + Arc<WeightArena>, 'static
+graph.replay(&gctx_stream)?;                                     // zero-overhead CUDA Graph replay
 ```
 
-`tilefish.hosts.rust.emit` writes typed launchers for a pinned manifest ([guide](docs/en/guide/rust.md),
-[`crates/tilefish/README.md`](crates/tilefish/README.md)).
+Downstream Rust crates run with `#![forbid(unsafe_code)]`. `tilefish.hosts.rust.emit` also writes typed launchers for a pinned manifest ([guide](docs/en/guide/rust.md), [`crates/tilefish/README.md`](crates/tilefish/README.md)).
+
+### Agent-first unified CLI
+
+```sh
+tilefish from-torch --load model:Block --shape 64x1024:bf16 --out block_tf.py --json
+tilefish advise build/ --perf-db perf/ --json
+tilefish tune --load race:RACE --arch sm_103 --perf-db perf/ --out-perf perf/team.jsonl --json
+tilefish lock write build/ locks/sm_103.lock.json --json && tilefish verify build/ --lock locks/sm_103.lock.json --json
+```
 
 ### The C++ host
 

@@ -250,10 +250,10 @@ class StepInfo:
 
 def _flops(entry: "Mapping[str, Any]") -> "tuple[int | None, str | None]":
     impl = entry.get("impl")
-    if impl in ("cublaslt.gemm", "cublaslt.gemm_bias", "cublaslt.matmul"):
+    if impl in ("cublaslt.gemm", "cublaslt.gemm_bias", "cublaslt.matmul", "cublaslt.scaled_gemm"):
         m, n, k = int(entry.get("m", 0)), int(entry.get("n", 0)), int(entry.get("k", 0))
         dt = (entry.get("dtypes") or {}).get("a", "bf16")
-        peak = "tensor16" if dt in ("bf16", "f16") else ("tf32" if "TF32" in str(entry.get("compute_type", "")) else "fp32")
+        peak = "tensor16" if dt in ("bf16", "f16", "e4m3", "e5m2", "e2m1") else ("tf32" if "TF32" in str(entry.get("compute_type", "")) else "fp32")
         return 2 * m * n * k, peak
     if impl == "cudnn.conv_fwd":
         out = math.prod(int(x) for x in entry.get("output") or [1])
@@ -269,6 +269,8 @@ def _library_label(entry: "Mapping[str, Any]") -> str:
     impl = entry.get("impl", "")
     if impl.startswith("cublaslt"):
         dt = (entry.get("dtypes") or {}).get("a", "?")
+        if impl == "cublaslt.scaled_gemm":
+            return f"scaled GEMM {entry.get('m')}x{entry.get('n')}x{entry.get('k')} {dt} ({entry.get('scale_mode')})"
         if impl == "cublaslt.matmul":  # the epilogue the library runs on the accumulator (RFC 0003, E2)
             epi = {"none": "", "bias": " + bias", "relu": ", relu", "relu_bias": " + bias, relu"}.get(str(entry.get("epilogue")), "")
             return f"GEMM {entry.get('m')}x{entry.get('n')}x{entry.get('k')} {dt}" + (" + c" if entry.get("beta") else "") + epi + f" ({entry.get('contract')})"
@@ -277,6 +279,102 @@ def _library_label(entry: "Mapping[str, Any]") -> str:
         dt = (entry.get("dtypes") or {}).get("x", "?")
         return f"conv n{entry.get('n')} c{entry.get('c')} k{entry.get('k')} out{entry.get('output')} filter{entry.get('filter')} g{entry.get('groups')} {dt}"
     return str(impl)
+
+
+def match_fusion_pattern(steps: "Sequence[StepInfo]", shape: str, ex: "_Export") -> "dict[str, str] | None":
+    """Match a ranked fusion candidate ``A + B -> C`` against known high-leverage fused backend patterns.
+
+    Returns a structured recommendation ``{"id", "summary", "backend", "how"}`` when a concrete fused pattern matches, or ``None``.
+    """
+    if len(steps) < 2:
+        return None
+    names = [f"{(s.op or s.kind).lower()} {s.label.lower()}" for s in steps]
+    first, last = steps[0], steps[-1]
+    f_txt, l_txt = names[0], names[-1]
+
+    def has_any(text: str, words: "tuple[str, ...]") -> bool:
+        return any(w in text for w in words)
+
+    # 1. Norm -> Dynamic Quantize glue fusion (e.g. RMSNorm/LayerNorm -> MXFP8/MXFP4/NVFP4/FP8 quantize)
+    if (first.cls == "row" or has_any(f_txt, ("rmsnorm", "rms_norm", "layernorm", "layer_norm"))) and has_any(
+        l_txt, ("quant", "mxfp8", "mxfp4", "nvfp4", "fp8", "e4m3", "e2m1")
+    ) and last.cls != "library":
+        return {
+            "id": "norm_quant_glue",
+            "summary": "Row Norm + Dynamic Quantize -> single-pass @tilefish.kernel glue",
+            "backend": "@tilefish.kernel (row glue fusion)",
+            "how": "Fuse the row normalization and block-scaled quantization into one kernel writing paired (data, __scale) buffers directly, avoiding a full bf16 HBM round-trip.",
+        }
+
+    # 2. Residual Add -> RMSNorm/LayerNorm glue fusion
+    if has_any(f_txt, ("residual", "add")) and (
+        last.cls == "row" or has_any(l_txt, ("rmsnorm", "rms_norm", "layernorm", "layer_norm"))
+    ) and first.cls != "library" and last.cls != "library":
+        return {
+            "id": "residual_norm_glue",
+            "summary": "Residual Add + Row Norm -> single row-fused @tilefish.kernel",
+            "backend": "@tilefish.kernel (row glue fusion)",
+            "how": "Combine the residual add and row norm in one @tilefish.kernel (or graph body with order= on sums) to eliminate the intermediate HBM read+write.",
+        }
+
+    # 3. GEMM -> Epilogue (bias / relu / residual / gelu / silu)
+    if shape == "epilogue" and first.cls == "library" and first.sub == "gemm":
+        entry = ex.library.get(first.entry or "") or {}
+        if entry.get("impl") != "cublaslt.scaled_gemm":
+            if has_any(l_txt, ("bias", "relu", "add", "residual")):
+                return {
+                    "id": "gemm_cublaslt_epilogue",
+                    "summary": "GEMM + Bias/ReLU/Residual -> fused cublaslt.matmul epilogue",
+                    "backend": "cublaslt.matmul",
+                    "how": "Enable tilefish.fusion(epilogues='library') or declare @tilefish.library(..., impl='cublaslt.matmul', epilogue=..., beta=...) to fold the epilogue into cuBLASLt.",
+                }
+            if has_any(l_txt, ("gelu", "silu", "swiglu", "act", "mul")):
+                return {
+                    "id": "gemm_hook_epilogue",
+                    "summary": "GEMM + Activation -> Triton/CuTe GEMM with tilefish.hook epilogue",
+                    "backend": "@tilefish.extern + tilefish.hook",
+                    "how": "Race a custom Triton/CuTe GEMM exposing a tilefish.hook epilogue against cuBLASLt + separate activation via `tilefish tune`.",
+                }
+
+    # 4. Quantize -> cublaslt.scaled_gemm prologue
+    if shape == "prologue" and last.cls == "library" and last.sub == "gemm":
+        entry = ex.library.get(last.entry or "") or {}
+        if entry.get("impl") == "cublaslt.scaled_gemm" and has_any(f_txt, ("quant", "mxfp", "nvfp", "fp8")):
+            return {
+                "id": "quant_scaled_gemm",
+                "summary": "Dynamic Quantize -> cublaslt.scaled_gemm (paired 128x4 arena buffers)",
+                "backend": "@tilefish.kernel glue + cublaslt.scaled_gemm",
+                "how": "Fuse the upstream norm/activation into the dynamic quantizer writing cublaslt_128x4 swizzled scales so cublaslt.scaled_gemm reads them directly with zero extra HBM pass.",
+            }
+
+    # 5. Conv -> Bias/Activation epilogue
+    if shape == "epilogue" and first.cls == "library" and first.sub == "conv":
+        return {
+            "id": "conv_epilogue",
+            "summary": "Conv + Bias/Activation -> fused cuDNN graph or hooked conv extern",
+            "backend": "cuDNN fused graph / @tilefish.extern + tilefish.hook",
+            "how": "Eliminate the intermediate activation buffer by fusing bias/activation into a cuDNN backend graph or a tilefish.hook epilogue on a custom conv extern.",
+        }
+
+    # 6. SwiGLU / GeGLU gated activation pair
+    joined = " ".join(names)
+    if all(s.cls != "library" for s in steps) and has_any(joined, ("silu", "swiglu", "gelu")) and has_any(joined, ("mul", "gate", "swiglu")):
+        return {
+            "id": "swiglu_gate_glue",
+            "summary": "Gated Activation (SiLU/GeLU * Gate) -> single elementwise @tilefish.kernel",
+            "backend": "@tilefish.kernel (elementwise glue fusion)",
+            "how": "Write `(tilefish.silu(g.to(f32)) * u.to(f32)).to(bf16)` in the graph body so phase-1 fusion emits one memory-bound glue kernel.",
+        }
+
+    # 7. General adjacent memory-bound elementwise/fused chain
+    if all(s.cls in ("elementwise", "fused") or (s.cls == "opaque" and s.mma is False) for s in steps):
+        return {
+            "id": "elementwise_chain_glue",
+            "summary": f"{len(steps)}-step memory-bound chain -> single glue @tilefish.kernel",
+            "backend": "@tilefish.kernel (glue fusion)",
+            "how": "Inline the elementwise ops into the graph body (or a single @tilefish.kernel) to remove intermediate HBM round-trips and kernel launches.",
+        }
+    return None
 
 
 class _Export:
@@ -1089,6 +1187,7 @@ class Advice:
         # the blocker that decides when it can be one kernel: the one of the latest phase (the others are fixed sooner, or by the user)
         gate = max(blockers, key=lambda b: (_phase_rank(BLOCKERS.get(b, ("", "future"))[1]), -blockers.index(b)), default=None)
         routes = self._routes(steps, es, saved_us)
+        matched = match_fusion_pattern([infos[k] for k in steps], shape, self.ex)
         out = {
             "shape": shape,
             "steps": steps,
@@ -1106,6 +1205,8 @@ class Advice:
         }
         if routes:  # (an epilogue of a GEMM or a convolution: only then, so every other candidate is as it was)
             out["routes"] = routes
+        if matched is not None:
+            out["matched_pattern"] = matched
         return out
 
     def _routes(self, steps: "Sequence[int]", es: "Sequence[Edge]", saved_us: "Mapping[str, float]") -> "list[dict[str, Any]]":
@@ -1352,6 +1453,9 @@ class Advice:
                 lines.append(f"        why not today: {w}")
             for a in c["actions"]:
                 lines.append(f"        do: {a}")
+            mp = c.get("matched_pattern")
+            if mp is not None:
+                lines.append(f"        match [{mp['id']}]: {mp['summary']} (backend: {mp['backend']})")
             for rt in c.get("routes") or []:  # an epilogue's routes, each with its contract (docs/en/rfcs/0003-epilogue-fusion.md)
                 be = f"; worth it while the generated op is under {rt['break_even']}x the pinned op's time" if rt.get("break_even") else ""
                 value = f" ({rt['value']})" if rt.get("value") else ""
@@ -1479,4 +1583,4 @@ def advise(
                    keep=keep, trace=trace)
 
 
-__all__ = ["ADVICE_SCHEMA", "Advice", "BLOCKERS", "MACHINES", "Machine", "TIMING_SCHEMA", "TilefishAdviseError", "advise", "analyse", "graphs_of"]
+__all__ = ["ADVICE_SCHEMA", "Advice", "BLOCKERS", "MACHINES", "Machine", "TIMING_SCHEMA", "TilefishAdviseError", "advise", "analyse", "graphs_of", "match_fusion_pattern"]

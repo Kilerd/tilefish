@@ -53,6 +53,6 @@ What `tilefish` **does NOT do**:
 - [ ] **Second seed workload validation**: Validate the full workflow across `vocoder` and `aligner` (and push downstream boilerplate like multi-profile bundle selection into `tilefish` where general).
 
 ### Stage 3 (`0.1.0`) — Quantization End-to-End & Public Ecosystem Launch
-- [ ] **End-to-end `FP8` / `MXFP8` / `MXFP4` / `NVFP4` (`BlockScaled`)**: Type-checked scale layouts, paired `(data, scale)` plan arena buffers, dynamic activation quantization glue fusion, and `cuBLASLt` / `CUTLASS` / `Triton` backend + Rust host execution.
-- [ ] **Fusion pattern matcher**: Augment `tilefish advise` diagnostics ("saves X us") with matched ready-made fused backend patterns where available.
-- [ ] **Public ecosystem polish**: Modern 10-line Python-export -> safe-Rust-runtime quickstart, up-to-date docs, and first quantized seed model benchmark.
+- [x] **End-to-end `FP8` / `MXFP8` / `MXFP4` / `NVFP4` (`BlockScaled`)** (PR #20, #21, #22): Unified Rust `ScalarFormat` + Python `MXFP8`/`MXFP4`/`NVFP4` presets and compile-time `scale_layout` contracts, paired `(data, __scale[, __global_scale])` AOT & static-arena `LaunchPlan` lowering, safe `WeightArenaBuilder::push_block_scaled` (auto 128x4 swizzle via Rust single source of truth), and end-to-end `cublaslt.scaled_gemm` (`scalar_32f`, `vec32_ue8m0`, `vec16_ue4m3`) across Python and Rust.
+- [x] **Fusion pattern matcher** (PR #23): Augment `tilefish advise` diagnostics ("saves X us") with matched ready-made fused backend patterns (`norm_quant_glue`, `residual_norm_glue`, `gemm_cublaslt_epilogue`, `gemm_hook_epilogue`, `quant_scaled_gemm`, `conv_epilogue`, `swiglu_gate_glue`, `elementwise_chain_glue`).
+- [ ] **Public ecosystem polish & quantized seed benchmark**: Modern 10-line Python-export -> safe-Rust-runtime quickstart & updated READMEs landed (PR #23); remaining: end-to-end real-GPU benchmark on quantized seed model and `aligner`.

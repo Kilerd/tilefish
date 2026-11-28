@@ -69,7 +69,7 @@ def mlp(x: Tensor[T, H, bf16], w_gu: Tensor[2 * F, H, bf16], w_d: Tensor[H, F, b
     return gemm(a, w_d)
 ```
 
-> **关于 `BlockScaled`（MXFP8 / MXFP4 / NVFP4）的说明：** `BlockScaled` 量化格式及子字节 dtype（`e2m1`、`ue8m0`）目前仍处于**类型声明与追踪阶段**，尚未接入 AOT 编译规格、库算子以及 Python / Rust / C++ 运行时 host。当前可直接构建与运行的 dtype 为标准类型（`bf16`、`f16`、`f32`、`i32`、`i64`、`u8`，以及 extern 中的 `e4m3` / `e5m2`）。
+> **低精度与块缩放量化（`FP8` / `MXFP8` / `MXFP4` / `NVFP4`）：** 已端到端支持 `MXFP8`、`MXFP4`、`NVFP4` 预设与编译期 scale 布局契约（`row_major` 与 `cublaslt_128x4`）、AOT 与静态 Arena `LaunchPlan` 的配对 `(data, __scale[, __global_scale])` 缓冲展开、Rust `WeightArenaBuilder::push_block_scaled`（加载时自动完成 128×4 scale 重排），以及 `cublaslt.scaled_gemm`（`scalar_32f`、`vec32_ue8m0`、`vec16_ue4m3`）。
 
 ## 工作原理
 
@@ -110,19 +110,31 @@ y = tilefish.run(residual_add_rmsnorm, x, residual, w, mode="reference")      # 
 
 `@tilefish.graph` 会把它的 launch plan 导出到 manifest 旁边，`tilefish.run(graph, ..., mode="replay", plan="build/", pin=p.digest)` 回放它（[构建](docs/zh-CN/guide/build.md)、[启动计划](docs/zh-CN/guide/plans.md)）。
 
-### Rust host
+### Rust host（10 行零 `unsafe` 安全运行时）
 
 ```rust
-let manifest = Manifest::load("build/", Pin::Digest("<manifest digest>"))?;
-let kernel = manifest.kernel(&ctx, "gelu_erf", &[], Arch::of_context(&ctx)?)?;
-kernel.launch(&stream, &mut [x.into_arg(), y.into_arg()])?;     // every precondition is checked first
+use tilefish::{GreenContext, LaunchPlan, Pin, PinnedHostBuffer, WeightArenaBuilder, DType};
 
+let gctx = GreenContext::split(&ctx, 32)?;                       // optional SM partition
+let mut wb = WeightArenaBuilder::new();
+wb.push("w", DType::Bf16, vec![1024, 1024], &weight_bytes)?;     // or push_block_scaled(...)
+let weights = wb.upload(&primary_stream)?;                       // zero-copy shared across GreenContexts
 let plan = LaunchPlan::load("build/", Pin::Digest("<plan digest>"))?;
-let run = plan.instantiate_all(&stream)?;
-run.launch(&stream, &mut [("x", x.into_arg()), ("out0", y.into_arg())], &[("n", DevScalar::Int(64))])?;
+let weighted = weights.bind(&plan.instantiate_all(&gctx_stream)?)?;
+let mut graph = weighted.capture(&gctx_stream, io_buffers, &[])?; // owns I/O + Arc<WeightArena>, 'static
+graph.replay(&gctx_stream)?;                                     // zero-overhead CUDA Graph replay
 ```
 
-`tilefish.hosts.rust.emit` 为一份已 pin 的 manifest 生成类型化的启动器（[指南](docs/zh-CN/guide/rust.md)、[`crates/tilefish/README.md`](crates/tilefish/README.zh-CN.md)）。
+下游 Rust crate 可直接启用 `#![forbid(unsafe_code)]`。`tilefish.hosts.rust.emit` 同样可为已 pin 的 manifest 生成类型化启动器（[指南](docs/zh-CN/guide/rust.md)、[`crates/tilefish/README.md`](crates/tilefish/README.zh-CN.md)）。
+
+### 面向 AI Agent 的统一 CLI
+
+```sh
+tilefish from-torch --load model:Block --shape 64x1024:bf16 --out block_tf.py --json
+tilefish advise build/ --perf-db perf/ --json
+tilefish tune --load race:RACE --arch sm_103 --perf-db perf/ --out-perf perf/team.jsonl --json
+tilefish lock write build/ locks/sm_103.lock.json --json && tilefish verify build/ --lock locks/sm_103.lock.json --json
+```
 
 ### C++ host
 
