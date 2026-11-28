@@ -150,7 +150,7 @@ def test_native_launch_plan_and_plan_set(tmp_path):
     (d / plan_file_name(g.name)).write_text(p.to_json())
     set_doc = {
         "schema": "tilefish.plan-set.v1",
-        "tilefish": "0.0.15",
+        "tilefish": tilefish.__version__,
         "arch": "sm_90",
         "manifest_digest": m.digest,
         "plans": {g.name: p.digest},
