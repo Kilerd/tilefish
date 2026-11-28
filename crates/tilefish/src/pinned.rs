@@ -262,7 +262,10 @@ fn check_transfer<T>(
             "{op}: the per-thread default stream (`CU_STREAM_PER_THREAD`) is refused; use `ctx.new_stream()` or `ctx.default_stream()`"
         )));
     }
-    if region.context != stream.context().cu_ctx() as usize {
+    let stream_ordinal = stream.context().ordinal() as i32;
+    if region.ordinal != stream_ordinal
+        || !ffi::green::contexts_share_va(stream_ordinal, stream.context().cu_ctx() as usize, region.context)
+    {
         return Err(Error::precondition(
             PreconditionKind::Device,
             None,

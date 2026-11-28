@@ -1,9 +1,16 @@
 //! Immutable, 256-byte aligned device weight arena for launch plans.
 //!
 //! A [`WeightArena`] packs named model weights into one contiguous device allocation (`Arc<CudaSlice<u8>>`), uploaded in a single
-//! host-to-device copy, and hands out read-only [`TensorArg<'static>`] views backed by that shared allocation. Because every tensor holds
-//! a clone of the `Arc<CudaSlice<u8>>`, callers can bind a plan into a [`WeightedRun<'static>`] and capture [`CapturedPlan<'static>`] graphs
-//! inside one struct without self-referential lifetimes or `unsafe`.
+//! synchronized host-to-device copy, and hands out read-only [`TensorArg<'static>`] views backed by that shared allocation. Because every
+//! tensor holds a clone of the `Arc<CudaSlice<u8>>`, callers can bind a plan into a [`WeightedRun<'static>`] and capture
+//! [`CapturedPlan<'static>`] graphs inside one struct without self-referential lifetimes or `unsafe`.
+//!
+//! # Zero-copy sharing across [`crate::GreenContext`]s
+//!
+//! On CUDA 12.4+, a device's primary context and every [`crate::GreenContext`] on the same physical GPU share the primary device virtual
+//! address space. Because [`WeightArena`] synchronizes its upload stream on construction and exposes read-only tensors, a single arena
+//! uploaded on the primary context can be zero-copy bound to plans running on the primary context **and** on any number of
+//! [`crate::GreenContext`] SM partitions on the same device — eliminating duplicate VRAM copies.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -437,11 +444,16 @@ fn validate_packed(total_bytes: u64, entries: &[WeightEntry]) -> Result<HashMap<
 }
 
 fn upload_bytes(stream: &Arc<CudaStream>, bytes: &[u8]) -> Result<CudaSlice<u8>> {
-    if bytes.is_empty() {
+    let slice = if bytes.is_empty() {
         // Keep a valid non-null device allocation even for an empty arena.
-        return stream.alloc_zeros::<u8>(1).map_err(Error::driver("cuMemAllocAsync"));
-    }
-    stream.clone_htod(bytes).map_err(Error::driver("cuMemcpyHtoDAsync"))
+        stream.alloc_zeros::<u8>(1).map_err(Error::driver("cuMemAllocAsync"))?
+    } else {
+        stream.clone_htod(bytes).map_err(Error::driver("cuMemcpyHtoDAsync"))?
+    };
+    // Synchronize the upload stream once at arena creation so immutable weights are immediately visible to every stream and GreenContext
+    // sharing this device's primary virtual address space without cross-stream H2D races.
+    stream.synchronize().map_err(Error::driver("cuStreamSynchronize"))?;
+    Ok(slice)
 }
 
 #[cfg(test)]

@@ -1014,8 +1014,9 @@ impl Plan {
                     ),
                 ));
             }
-            if let (Some(kernel), Some(tensor)) = (device.and_then(|d| d.context), a.context)
-                && kernel != tensor
+            if let (Some(d), Some(tensor)) = (device, a.context)
+                && let Some(kernel) = d.context
+                && !crate::ffi::green::contexts_share_va(d.ordinal, kernel, tensor)
             {
                 return Err(Error::precondition(
                     PreconditionKind::Device,
@@ -1457,8 +1458,9 @@ impl Plan {
                 ),
             ));
         }
-        if let (Some(kernel), Some(tensor)) = (device.and_then(|d| d.context), s.context)
-            && kernel != tensor
+        if let (Some(d), Some(tensor)) = (device, s.context)
+            && let Some(kernel) = d.context
+            && !crate::ffi::green::contexts_share_va(d.ordinal, kernel, tensor)
         {
             return Err(Error::precondition(
                 PreconditionKind::Device,
@@ -1722,6 +1724,26 @@ mod tests {
             plan.prepare(&[arg(&SHAPE, 0x7000_0000_0000, Some(1)), arg(&SHAPE, 0x7000_1000_0000, Some(2))], None)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn memory_shared_between_same_device_green_contexts_is_accepted_while_foreign_is_refused() {
+        let plan = gelu();
+        let g_a = 0xcafe_0001usize;
+        let g_b = 0xcafe_0002usize;
+        let foreign = 0xcafe_0003usize;
+        crate::ffi::green::register_test_green_ctx(g_a, 0);
+        crate::ffi::green::register_test_green_ctx(g_b, 0);
+        let dev = DeviceInfo { ordinal: 0, context: Some(g_a), max_grid: [1 << 20, 65535, 65535] };
+
+        let ok = plan.prepare(&[arg(&SHAPE, 0x7000_0000_0000, Some(g_b)), arg(&SHAPE, 0x7000_1000_0000, Some(g_a))], Some(&dev));
+        let err = plan.prepare(&[arg(&SHAPE, 0x7000_0000_0000, Some(foreign)), arg(&SHAPE, 0x7000_1000_0000, Some(g_a))], Some(&dev));
+
+        crate::ffi::green::unregister_test_green_ctx(g_a);
+        crate::ffi::green::unregister_test_green_ctx(g_b);
+
+        assert!(ok.is_ok(), "same-device green contexts share primary VA space: {ok:?}");
+        assert_eq!(err.unwrap_err().precondition_kind(), Some(PreconditionKind::Device));
     }
 
     #[test]
