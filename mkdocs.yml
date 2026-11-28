@@ -81,6 +81,8 @@ plugins:
             Glossary: 术语表
             The build: 构建
             Operators: 算子
+            Quantization: 量化与分块缩放 GEMM
+            CLI & tuning: 统一 CLI 与后端竞速
             Lowered kernels: 下沉生成的 kernel
             Launch plans: 启动计划
             Locked exports: 锁定导出
@@ -114,6 +116,8 @@ nav:
       - Glossary: guide/glossary.md
       - The build: guide/build.md
       - Operators: guide/operators.md
+      - Quantization: guide/quantization.md
+      - CLI & tuning: guide/cli-and-tune.md
       - Lowered kernels: guide/lowering.md
       - Launch plans: guide/plans.md
       - Locked exports: guide/locked-export.md

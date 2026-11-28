@@ -2,7 +2,7 @@
 
 **English** | [简体中文](../../zh-CN/guide/rust.md)
 
-The `tilefish` crate (`crates/tilefish`, version 0.0.11) is the
+The `tilefish` crate (`crates/tilefish`, version 0.0.19) is the
 host of a manifest directory, without Python or Triton: it reads the manifest as
 strict JSON, recomputes the digests exactly as Python does (the `sha256` of each
 cubin, the `sha256_code` of its machine code, and the digest of the whole
@@ -67,7 +67,7 @@ one that chose it, when the algorithm is not one cuBLASLt would have produced,
 and when the library does not approve it for the problem. Its workspace is the
 caller's last tensor (`Gemm::alloc_workspace` allocates the size the entry says),
 so a launch allocates nothing and can be captured; the slices of a GEMM are
-ordered like a kernel's. Crate 0.0.11 reads manifest schema 3 (and refuses an older one) and plan schema 1 (`tilefish.plan.v1`). `emit`
+ordered like a kernel's. Crate 0.0.19 reads manifest schema 3 (and refuses an older one) and plan schema 1 (`tilefish.plan.v1`). `emit`
 writes typed launchers for all of it; the committed fixtures of the crate are
 schema 3 manifests.
 
@@ -108,3 +108,28 @@ the order of the frees of their slices against other streams. On any machine,
 manifest directory (`sm_103`, and a cross-compiled `sm_120` one) are the ones
 Python computes, that Rust decides the same as Python on a thousand calls, and
 that Rust refuses what Python refuses.
+
+## Safe production serving primitives (`forbid(unsafe_code)`)
+
+Since `0.0.18`–`0.0.19`, downstream Rust inference servers can compile with `#![forbid(unsafe_code)]` while using the full CUDA serving stack through safe `tilefish` primitives:
+
+* **`GreenContext`** (`GreenContext::split`, `split_disjoint`, `split_with_remainder`): safe CUDA 12.4+ hardware SM partitioning with deterministic `cuGreenCtxDestroy` lifecycle management (`Send + Sync`).
+* **Zero-copy cross-`GreenContext` `WeightArena`**: a single immutable 256-byte aligned weight arena uploaded once on the primary context (`WeightArenaBuilder::upload` or `WeightArena::from_packed`) can be bound zero-copy to `PlanRun` / `CapturedPlan<'static>` instances on the primary context **and** on every same-device `GreenContext` SM partition. In production vocoder serving on RTX 5090 (decode 466 MiB + encode 401 MiB across static, dyn, and two encode GreenContexts), cold weight VRAM drops from `1762 MiB` to `930 MiB` (**-832 MiB / -47.2%**), with 100% byte-identical outputs.
+* **Block-scaled weights**: `WeightArenaBuilder::push_block_scaled` (auto `cublaslt_128x4` swizzle from row-major scales) and `push_block_scaled_preswizzled` pack `MXFP8`, `MXFP4`, and `NVFP4` tensors as standard paired buffers; `TensorArg::reborrow` shortens `'static` arena tensors to mix cleanly with local `TensorMut` slices in `Gemm::launch` / `Kernel::launch`.
+* **Owned CUDA graph capture & pinned async DMA**: `TensorArg::from_owned` + `CapturedPlan<'static>::external` / `external_mut` allow self-contained `Send` CUDA graphs with no self-referential lifetimes; `PinnedHostBuffer` provides safe write-combined H2D and cached D2H async transfers.
+
+```rust
+use std::sync::Arc;
+use tilefish::{GreenContext, LaunchPlan, Pin, WeightArenaBuilder};
+
+let (gc1, gc2) = GreenContext::split_with_remainder(0, 64)?;
+let gc2 = gc2.expect("remainder SM partition");
+
+// Upload weights ONCE on the primary context, share zero-copy across both SM partitions
+let shared_weights = Arc::new(weight_builder.upload(&primary_stream)?);
+let plan = LaunchPlan::load("dist/", Pin::Digest(PLAN_DIGEST))?;
+let run1 = plan.instantiate(&gc1.new_stream()?, &[])?;
+let run2 = plan.instantiate(&gc2.new_stream()?, &[])?;
+let weighted1 = shared_weights.bind(&run1)?;
+let weighted2 = shared_weights.bind(&run2)?;
+```
