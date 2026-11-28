@@ -663,9 +663,10 @@ fn validate(doc: &Value, order: &KeyOrder) -> Check<Validated> {
     // -- buckets (counted before they are listed: a document must not make a reader build a list of 10**30 combinations)
     let n_combos = dims.iter().try_fold(1u128, |acc, (_, v)| acc.checked_mul(v.len() as u128)).unwrap_or(u128::MAX);
     let (buckets_doc, combos) = if explicit_buckets {
-        let Some(list) = top["buckets"].as_array().filter(|l| !l.is_empty() && (l.len() as u128) <= MAX_BUCKETS)
-        else {
-            return refuse(format!("buckets must be a non-empty list of at most {MAX_BUCKETS} explicit bucket entries"));
+        let Some(list) = top["buckets"].as_array().filter(|l| !l.is_empty() && (l.len() as u128) <= MAX_BUCKETS) else {
+            return refuse(format!(
+                "buckets must be a non-empty list of at most {MAX_BUCKETS} explicit bucket entries"
+            ));
         };
         if dims.is_empty() || (list.len() as u128) >= n_combos {
             return refuse(
@@ -1781,7 +1782,9 @@ mod tests {
         // unused dim value in dims
         let mut unused = doc.clone();
         unused["dims"]["F"] = serde_json::json!([64, 128, 256]);
-        assert!(validate(&unused, &KeyOrder::default()).unwrap_err().to_string().contains("appear in no explicit bucket"));
+        assert!(
+            validate(&unused, &KeyOrder::default()).unwrap_err().to_string().contains("appear in no explicit bucket")
+        );
 
         // full Cartesian with explicit flag is refused
         let mut full = doc.clone();

@@ -262,16 +262,17 @@
 //!
 //! # `unsafe`
 //!
-//! The CUDA driver is cudarc's safe layer (contexts, modules, functions, attributes, streams, the launch builder, graphs), with four calls to
-//! `cudarc::driver::sys` in this crate, the probe of [`driver_available`], the version of the driver (`cuDriverGetVersion`: a driver older than
+//! The CUDA driver is cudarc's safe layer (contexts, modules, functions, attributes, streams, the launch builder, graphs), with calls to
+//! `cudarc::driver::sys` in this crate for the probe of [`driver_available`], the version of the driver (`cuDriverGetVersion`: a driver older than
 //! 12.4 is refused before a function it lacks is called, which would panic in cudarc), the query of the parameter sizes of a loaded function
-//! (`cuFuncGetParamInfo`) and the eager load of a function of a plan (`cuFuncLoad`), and one to `cudarc::driver::result`, the launch of a
-//! captured graph on another stream than its own; cuBLASLt is cudarc's `cublaslt::result` and `sys` (its safe `CudaBlasLT::matmul` always runs
-//! the heuristic and cannot take a pinned algorithm). There is no hand-written driver FFI. A kernel or a GEMM holds the context it was loaded in
+//! (`cuFuncGetParamInfo`), the eager load of a function of a plan (`cuFuncLoad`), CUDA 12.4+ green context SM partitioning (`src/ffi/green.rs`),
+//! and `cudarc::driver::result` for launching a captured graph on another stream than its own; cuBLASLt is cudarc's `cublaslt::result` and `sys`
+//! (its safe `CudaBlasLT::matmul` always runs the heuristic and cannot take a pinned algorithm). There is no hand-written driver FFI. A kernel or
+//! a GEMM holds the context it was loaded in
 //! ([`Manifest::kernel`] and [`Manifest::gemm`] take an `&Arc<CudaContext>`), and so keeps it, its module (or its cuBLASLt handle) and its
 //! function alive. The host takes on obligations in exactly two places (and the items of `src/region.rs`, `src/ffi.rs`,
-//! `src/ffi/cublaslt.rs`, `src/ffi/plan.rs`, `src/ffi/cudnn.rs` and `src/canary.rs` (the launches of a canary's kernels), and the runs of a canary in
-//! `src/conv.rs` and `src/gemm.rs`, the only ones with `unsafe`, each say why they are sound):
+//! `src/ffi/cublaslt.rs`, `src/ffi/green.rs`, `src/ffi/plan.rs`, `src/ffi/cudnn.rs` and `src/canary.rs` (the launches of a canary's kernels), and
+//! the runs of a canary in `src/conv.rs` and `src/gemm.rs`, the only ones with `unsafe`, each say why they are sound):
 //!
 //! * [`DevicePtr::from_raw`] (`unsafe`): the host vouches for a region of device memory, by address, byte length, device and lifetime:
 //!   that it is allocated there, and stays allocated (and is not raced on) until every launch that was given a tensor made of it has
@@ -299,6 +300,7 @@ mod error;
 mod expr;
 mod ffi;
 mod gemm;
+mod green_ctx;
 pub mod json;
 mod kernel;
 mod launch_plan;
@@ -312,6 +314,7 @@ mod plan_set;
 mod probes;
 mod region;
 mod tensor;
+mod weight_arena;
 
 pub use canary::{canary_bytes, canary_digest};
 pub use conv::{
@@ -323,6 +326,7 @@ pub use cudarc;
 pub use error::{Error, PreconditionKind, Result};
 pub use ffi::driver_available;
 pub use gemm::{Gemm, cublaslt_version};
+pub use green_ctx::GreenContext;
 pub use kernel::{Arch, CUstream, CudaContext, CudaStream, Kernel};
 pub use launch_plan::{
     ARENA_ALIGNMENT, BufferRole, LaunchPlan, PLAN_NAME, PLAN_SCHEMA, PlanArg, PlanBucket, PlanBuffer, PlanStep,
@@ -350,6 +354,7 @@ pub use probes::{
 };
 pub use region::DevicePtr;
 pub use tensor::{Bf16, DType, E4m3, E5m2, Element, F16, F32, I32, I64, Readable, TensorArg, TensorMut, TensorRef, U8};
+pub use weight_arena::{WEIGHT_ALIGNMENT, WeightArena, WeightArenaBuilder, WeightEntry};
 
 /// What the compiler refuses, as tests (`cargo test --doc`): each `compile_fail` block is paired with a `no_run` block that is the
 /// same program without the one line that must not compile, so a failure of the first is about that line.
@@ -692,4 +697,53 @@ mod safety_doctests {
     /// # Ok(()) }
     /// ```
     fn an_external_of_a_captured_plan_is_written_through_it() {}
+
+    /// A [`WeightArena`] hands out `'static` tensors backed by `Arc<CudaSlice<u8>>`: a [`WeightedRun<'static>`] and its
+    /// [`CapturedPlan`] keep the weights alive without borrowing the arena or the weighted run, and all runtime handles are `Send`.
+    ///
+    /// ```no_run
+    /// use tilefish::{Bf16, DType, GreenContext, LaunchPlan, Pin, TensorMut, WeightArenaBuilder};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let gctx = GreenContext::split(0, 8)?;
+    /// let stream = gctx.new_stream()?;
+    /// let plan = LaunchPlan::load("build/", Pin::TrustDirectory)?;
+    /// let run = plan.instantiate_all(&stream)?;
+    /// let mut builder = WeightArenaBuilder::new();
+    /// builder.push("w", DType::Bf16, vec![64, 64], &vec![0u8; 64 * 64 * 2])?;
+    /// let weights = builder.upload(&stream)?;
+    /// let weighted = weights.bind(&run)?;
+    /// drop(weights); // `weighted` keeps the device weight allocation alive via Arc
+    /// let mut y = stream.alloc_zeros::<u8>(64 * 64 * 2)?;
+    /// let shape = [64usize, 64];
+    /// let mut graph = weighted.capture(&stream, vec![("out0", TensorMut::<Bf16>::from_cuda(&mut y, &shape)?.into_arg())], &[])?;
+    /// drop(weighted); // `graph` keeps both the plan run and the shared weight buffer alive
+    /// graph.replay(&stream)?;
+    /// # Ok(()) }
+    /// ```
+    fn a_weight_arena_captures_without_borrowing_itself() {}
+}
+
+#[cfg(test)]
+mod send_sync_tests {
+    use super::*;
+
+    fn assert_send<T: Send>() {}
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn runtime_handles_are_send_and_sync_where_sound() {
+        assert_send::<TensorRef<'_, Bf16>>();
+        assert_send::<TensorMut<'_, Bf16>>();
+        assert_send::<TensorArg<'_>>();
+        assert_send::<Readable<'_, Bf16>>();
+        assert_send_sync::<PlanRun>();
+        assert_send_sync::<SharedArena>();
+        assert_send_sync::<WeightedRun<'_>>();
+        assert_send_sync::<WeightedRun<'static>>();
+        assert_send::<CapturedPlan<'_>>();
+        assert_send::<CapturedPlan<'static>>();
+        assert_send_sync::<WeightArena>();
+        assert_send_sync::<WeightArenaBuilder>();
+        assert_send_sync::<GreenContext>();
+    }
 }

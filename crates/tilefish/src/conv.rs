@@ -1554,11 +1554,11 @@ impl ConvChecks<'_> {
         // (the entry's shapes agree with the problem, and its dimensions are bucketed to them: a defense for the memory the library reads)
         for (arg, name) in operands.iter().zip(["x", "w", "y"]) {
             let want: Vec<usize> = self.problem.tilefish_shape(name).iter().map(|d| *d as usize).collect();
-            if arg.shape != want.as_slice() {
+            if arg.shape() != want.as_slice() {
                 return Err(Error::precondition(
                     PreconditionKind::Shape,
                     None,
-                    format!("'{stem}': a tensor has shape {:?}, but the problem's {name} is {want:?}", arg.shape),
+                    format!("'{stem}': a tensor has shape {:?}, but the problem's {name} is {want:?}", arg.shape()),
                 ));
             }
         }

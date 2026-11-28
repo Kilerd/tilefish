@@ -218,18 +218,31 @@ pub(crate) fn enqueue_steps(stream: &CudaStream, steps: &[Ready<'_>]) -> Result<
     Ok(())
 }
 
+/// A [`CudaGraph`] that may be moved across OS threads (`Send`).
+///
+/// CUDA graph and executable graph handles (`CUgraph`, `CUgraphExec`) belong to their CUDA context, not to the OS thread that instantiated
+/// them. Every launch through [`launch_graph`] binds the stream's context to the calling thread first, and [`crate::CapturedPlan::replay`]
+/// takes `&mut self`, serializing launches on the executable graph.
+pub(crate) struct SendGraph(pub(crate) CudaGraph);
+
+// SAFETY: `CUgraph` and `CUgraphExec` handles are context-scoped rather than thread-affine; all driver calls bind the context to the current
+// thread first and are serialized by `&mut CapturedPlan`.
+#[allow(unsafe_code)]
+unsafe impl Send for SendGraph {}
+
 /// Launch a captured graph on `stream`: cudarc's `CudaGraph::launch` when `stream` is the one it was captured on (`captured_on`), and
 /// `cuGraphLaunch` on the handle of `stream` otherwise (cudarc launches a graph on its capture stream only).
 #[allow(unsafe_code)]
-pub(crate) fn launch_graph(graph: &CudaGraph, captured_on: &CudaStream, stream: &CudaStream) -> Result<()> {
-    if stream.cu_stream() == captured_on.cu_stream() {
-        return graph.launch().map_err(Error::driver("cuGraphLaunch"));
-    }
+pub(crate) fn launch_graph(graph: &SendGraph, captured_on: &CudaStream, stream: &CudaStream) -> Result<()> {
     stream.context().bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
+    if stream.cu_stream() == captured_on.cu_stream() {
+        return graph.0.launch().map_err(Error::driver("cuGraphLaunch"));
+    }
     // SAFETY: the executable graph is owned by `graph`, which is borrowed for the call (so it is alive and not destroyed meanwhile, and the
     // `&mut` of the replay that calls this serializes the uses of it); `stream` is a live cudarc stream of the same context (checked by the
     // caller), current on this thread. What the graph does with its addresses is argued where it is captured (`enqueue_steps`).
-    unsafe { result::graph::launch(graph.cu_graph_exec(), stream.cu_stream()) }.map_err(Error::driver("cuGraphLaunch"))
+    unsafe { result::graph::launch(graph.0.cu_graph_exec(), stream.cu_stream()) }
+        .map_err(Error::driver("cuGraphLaunch"))
 }
 
 /// Load a function of a module now (`cuFuncLoad`), and not at its first launch: under lazy loading (`CUDA_MODULE_LOADING=LAZY`, the

@@ -85,7 +85,7 @@ pub(crate) mod sealed {
     }
 
     /// Memory a launch reads.
-    pub trait Read: Memory {
+    pub trait Read: Memory + Send + Sync {
         /// Hand the memory to `launch` as a read, on the stream `launch` is for.
         fn push<'b>(&'b self, launch: &mut LaunchArgs<'b>);
 
@@ -100,7 +100,7 @@ pub(crate) mod sealed {
     }
 
     /// Memory a launch writes.
-    pub trait Write: Memory {
+    pub trait Write: Memory + Send {
         /// Hand the memory to `launch` as a write, on the stream `launch` is for.
         fn push<'b>(&'b mut self, launch: &mut LaunchArgs<'b>);
 
@@ -160,7 +160,7 @@ impl<E> sealed::Memory for CudaViewMut<'_, E> {
     }
 }
 
-impl<E> sealed::Read for CudaSlice<E> {
+impl<E: Send + Sync> sealed::Read for CudaSlice<E> {
     fn push<'b>(&'b self, launch: &mut LaunchArgs<'b>) {
         launch.arg(self);
     }
@@ -174,7 +174,7 @@ impl<E> sealed::Read for CudaSlice<E> {
     }
 }
 
-impl<E> sealed::Read for CudaView<'_, E> {
+impl<E: Send + Sync> sealed::Read for CudaView<'_, E> {
     fn push<'b>(&'b self, launch: &mut LaunchArgs<'b>) {
         launch.arg(self);
     }
@@ -188,7 +188,7 @@ impl<E> sealed::Read for CudaView<'_, E> {
     }
 }
 
-impl<E> sealed::Write for CudaSlice<E> {
+impl<E: Send + Sync> sealed::Write for CudaSlice<E> {
     fn push<'b>(&'b mut self, launch: &mut LaunchArgs<'b>) {
         launch.arg(self);
     }
@@ -210,7 +210,7 @@ impl<E> sealed::Write for CudaSlice<E> {
     }
 }
 
-impl<E> sealed::Write for CudaViewMut<'_, E> {
+impl<E: Send + Sync> sealed::Write for CudaViewMut<'_, E> {
     fn push<'b>(&'b mut self, launch: &mut LaunchArgs<'b>) {
         launch.arg(self);
     }

@@ -11,10 +11,11 @@
 //! in Python); the view must fit its memory (its *extent*, one more than the largest element offset it reaches, from its first element on).
 //! A tensor borrows what it is made of, for as long as it lives, and what it turns into for a launch ([`TensorArg`]) does too.
 
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use cudarc::driver::CudaStream;
+use cudarc::driver::{CudaSlice, CudaStream};
 
 use crate::error::{Error, Result};
 use crate::manifest::Access;
@@ -190,8 +191,93 @@ pub(crate) enum Backing<'a> {
     Raw,
     /// A cudarc slice or view that is read: the launch gives it to cudarc's launch builder.
     Read(&'a dyn sealed::Read),
+    /// A shared, immutable cudarc byte buffer (`Arc<CudaSlice<u8>>`) that is read: lets a `'static` tensor (e.g. from [`crate::WeightArena`])
+    /// keep its device memory alive without borrowing a local slice.
+    Shared(Arc<CudaSlice<u8>>),
     /// A cudarc slice or view that is written.
     Write(&'a mut dyn sealed::Write),
+}
+
+/// The read-only subset of [`Backing`], which is both `Send` and `Sync`: held by [`crate::WeightedRun`] so a weighted run can be shared across
+/// threads without `unsafe`.
+pub(crate) enum ReadBacking<'a> {
+    Raw,
+    Read(&'a dyn sealed::Read),
+    Shared(Arc<CudaSlice<u8>>),
+}
+
+/// A read-only [`TensorArg`] (`Send + Sync`): what [`crate::WeightedRun`] stores for each bound weight.
+pub(crate) struct ReadTensorArg<'a> {
+    ptr: u64,
+    shape: Cow<'a, [usize]>,
+    strides: Option<Cow<'a, [usize]>>,
+    byte_offset: u64,
+    dtype: DType,
+    device: i32,
+    context: Option<usize>,
+    owner: Option<Arc<CudaStream>>,
+    backing: ReadBacking<'a>,
+}
+
+impl<'a> ReadTensorArg<'a> {
+    /// The same tensor, sharing this one as a [`TensorArg`].
+    pub(crate) fn share(&self) -> TensorArg<'_> {
+        let backing = match &self.backing {
+            ReadBacking::Raw => Backing::Raw,
+            ReadBacking::Read(memory) => Backing::Read(*memory),
+            ReadBacking::Shared(slice) => Backing::Shared(Arc::clone(slice)),
+        };
+        TensorArg {
+            ptr: self.ptr,
+            shape: Cow::Borrowed(&self.shape),
+            strides: self.strides.as_deref().map(Cow::Borrowed),
+            byte_offset: self.byte_offset,
+            dtype: self.dtype,
+            device: self.device,
+            context: self.context,
+            owner: self.owner.clone(),
+            access: Access::In,
+            backing,
+        }
+    }
+
+    /// The same tensor, sharing this one as a [`TensorArg`] with the weight's own lifetime `'a` (not borrowing `self`): lets
+    /// [`crate::WeightedRun::capture`] capture a plan without borrowing the `WeightedRun` itself when `'a` is `'static`.
+    pub(crate) fn share_owned(&self) -> TensorArg<'a> {
+        let backing = match &self.backing {
+            ReadBacking::Raw => Backing::Raw,
+            ReadBacking::Read(memory) => Backing::Read(*memory),
+            ReadBacking::Shared(slice) => Backing::Shared(Arc::clone(slice)),
+        };
+        TensorArg {
+            ptr: self.ptr,
+            shape: self.shape.clone(),
+            strides: self.strides.clone(),
+            byte_offset: self.byte_offset,
+            dtype: self.dtype,
+            device: self.device,
+            context: self.context,
+            owner: self.owner.clone(),
+            access: Access::In,
+            backing,
+        }
+    }
+
+    /// The facts of this tensor with no hold on its memory: for a check that launches nothing.
+    pub(crate) fn facts(&self) -> TensorArg<'_> {
+        TensorArg {
+            ptr: self.ptr,
+            shape: Cow::Borrowed(&self.shape),
+            strides: self.strides.as_deref().map(Cow::Borrowed),
+            byte_offset: self.byte_offset,
+            dtype: self.dtype,
+            device: self.device,
+            context: self.context,
+            owner: None,
+            access: Access::In,
+            backing: Backing::Raw,
+        }
+    }
 }
 
 /// The facts about one tensor that a launch checks, without the element type in the Rust type (what [`TensorRef`] and
@@ -203,9 +289,9 @@ pub(crate) enum Backing<'a> {
 pub struct TensorArg<'a> {
     /// The address of the first element (for a view, `base + offset * itemsize`).
     pub(crate) ptr: u64,
-    pub(crate) shape: &'a [usize],
+    pub(crate) shape: Cow<'a, [usize]>,
     /// The element strides of a view; `None` is a dense, row-major tensor.
-    pub(crate) strides: Option<&'a [usize]>,
+    pub(crate) strides: Option<Cow<'a, [usize]>>,
     /// Bytes from the start of the cudarc slice to the first element (0 unless it is a view): the launch hands cudarc a view of the bytes
     /// from there, so that the kernel is given this tensor's address and cudarc still tracks the slice.
     pub(crate) byte_offset: u64,
@@ -225,8 +311,8 @@ impl std::fmt::Debug for TensorArg<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TensorArg")
             .field("addr", &format_args!("{:#x}", self.ptr))
-            .field("shape", &self.shape)
-            .field("strides", &self.strides)
+            .field("shape", &self.shape.as_ref())
+            .field("strides", &self.strides.as_deref())
             .field("dtype", &self.dtype)
             .field("device", &self.device)
             .field("access", &self.access)
@@ -235,6 +321,7 @@ impl std::fmt::Debug for TensorArg<'_> {
                 &match self.backing {
                     Backing::Raw => "a region the host vouched for",
                     Backing::Read(_) => "a cudarc slice, read",
+                    Backing::Shared(_) => "a shared cudarc byte buffer, read",
                     Backing::Write(_) => "a cudarc slice, written",
                 },
             )
@@ -252,7 +339,7 @@ impl<'a> TensorArg<'a> {
         check_fits(shape, None, 0, dtype, ptr.len_bytes())?;
         Ok(Self {
             ptr: ptr.addr(),
-            shape,
+            shape: Cow::Borrowed(shape),
             strides: None,
             byte_offset: 0,
             dtype,
@@ -288,8 +375,8 @@ impl<'a> TensorArg<'a> {
             .ok_or_else(|| Error::Launch("an offset past the end of the address space".to_owned()))?;
         Ok(Self {
             ptr: addr,
-            shape,
-            strides: Some(strides),
+            shape: Cow::Borrowed(shape),
+            strides: Some(Cow::Borrowed(strides)),
             byte_offset: 0, // a region has nothing cudarc tracks: the address is all
             dtype,
             device: ptr.device(),
@@ -297,6 +384,49 @@ impl<'a> TensorArg<'a> {
             owner: None,
             access,
             backing: Backing::Raw,
+        })
+    }
+
+    /// A contiguous row-major read-only tensor of `dtype` and `shape` starting at `byte_offset` inside a shared immutable cudarc byte buffer
+    /// (`Arc<CudaSlice<u8>>`), with `'static` lifetime: the tensor holds a clone of the `Arc`, keeping the device memory alive without
+    /// borrowing a local slice (and tracked by cudarc and this crate's stream ordering exactly like [`TensorRef::from_cuda`]).
+    ///
+    /// Refused when `byte_offset` is past the end of `slice` or when the tensor needs more bytes than remain from `byte_offset` on.
+    pub fn from_shared(
+        slice: Arc<CudaSlice<u8>>,
+        byte_offset: u64,
+        shape: Vec<usize>,
+        dtype: DType,
+    ) -> Result<TensorArg<'static>> {
+        let region = sealed::Memory::region(&*slice);
+        if byte_offset > region.len_bytes {
+            return Err(Error::Launch(format!(
+                "the byte offset {byte_offset} is past the end of a shared buffer of {} bytes",
+                region.len_bytes
+            )));
+        }
+        check_fits(&shape, None, 0, dtype, region.len_bytes - byte_offset)?;
+        if byte_offset != 0 && sealed::Read::bytes_from(&*slice, byte_offset).is_none() {
+            return Err(Error::Launch(format!(
+                "a tensor that starts at byte offset {byte_offset} has no bytes in a shared buffer of {} bytes",
+                region.len_bytes
+            )));
+        }
+        let ptr = region
+            .addr
+            .checked_add(byte_offset)
+            .ok_or_else(|| Error::Launch("an offset past the end of the address space".to_owned()))?;
+        Ok(TensorArg {
+            ptr,
+            shape: Cow::Owned(shape),
+            strides: None,
+            byte_offset,
+            dtype,
+            device: region.ordinal,
+            context: Some(region.context),
+            owner: Some(region.owner),
+            access: Access::In,
+            backing: Backing::Shared(slice),
         })
     }
 
@@ -309,8 +439,8 @@ impl<'a> TensorArg<'a> {
     pub(crate) fn reborrow(&mut self) -> TensorArg<'_> {
         TensorArg {
             ptr: self.ptr,
-            shape: self.shape,
-            strides: self.strides,
+            shape: Cow::Borrowed(&self.shape),
+            strides: self.strides.as_deref().map(Cow::Borrowed),
             byte_offset: self.byte_offset,
             dtype: self.dtype,
             device: self.device,
@@ -320,20 +450,24 @@ impl<'a> TensorArg<'a> {
             backing: match &mut self.backing {
                 Backing::Raw => Backing::Raw,
                 Backing::Read(memory) => Backing::Read(*memory),
+                Backing::Shared(slice) => Backing::Shared(Arc::clone(slice)),
                 Backing::Write(memory) => Backing::Write(&mut **memory),
             },
         }
     }
 
-    /// The same tensor, sharing this one, when it is only read (a `TensorRef` of cudarc memory, or a region): what a launch is given each time
-    /// for a tensor that is bound once and never written (a weight, `PlanRun::bind_weights`). `None` for a tensor that is written.
-    pub(crate) fn share(&self) -> Option<TensorArg<'_>> {
-        let backing = match &self.backing {
-            Backing::Raw => Backing::Raw,
-            Backing::Read(memory) => Backing::Read(*memory),
+    /// Convert a read-only tensor into a `Send + Sync` [`ReadTensorArg`] (used by [`crate::WeightedRun`]). `None` for a writable tensor.
+    pub(crate) fn into_read_only(self) -> Option<ReadTensorArg<'a>> {
+        if self.access != Access::In {
+            return None;
+        }
+        let backing = match self.backing {
+            Backing::Raw => ReadBacking::Raw,
+            Backing::Read(memory) => ReadBacking::Read(memory),
+            Backing::Shared(slice) => ReadBacking::Shared(slice),
             Backing::Write(_) => return None,
         };
-        Some(TensorArg {
+        Some(ReadTensorArg {
             ptr: self.ptr,
             shape: self.shape,
             strides: self.strides,
@@ -341,8 +475,7 @@ impl<'a> TensorArg<'a> {
             dtype: self.dtype,
             device: self.device,
             context: self.context,
-            owner: self.owner.clone(),
-            access: self.access,
+            owner: self.owner,
             backing,
         })
     }
@@ -351,8 +484,8 @@ impl<'a> TensorArg<'a> {
     pub(crate) fn facts(&self) -> TensorArg<'_> {
         TensorArg {
             ptr: self.ptr,
-            shape: self.shape,
-            strides: self.strides,
+            shape: Cow::Borrowed(&self.shape),
+            strides: self.strides.as_deref().map(Cow::Borrowed),
             byte_offset: self.byte_offset,
             dtype: self.dtype,
             device: self.device,
@@ -364,13 +497,13 @@ impl<'a> TensorArg<'a> {
     }
 
     /// The shape.
-    pub fn shape(&self) -> &'a [usize] {
-        self.shape
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
     }
 
     /// The element strides of a view (`None`: a dense, row-major tensor).
-    pub fn strides(&self) -> Option<&'a [usize]> {
-        self.strides
+    pub fn strides(&self) -> Option<&[usize]> {
+        self.strides.as_deref()
     }
 
     /// The element type.
@@ -433,13 +566,13 @@ macro_rules! tensor_type {
             }
 
             /// The shape.
-            pub fn shape(&self) -> &'a [usize] {
-                self.arg.shape
+            pub fn shape(&self) -> &[usize] {
+                self.arg.shape()
             }
 
             /// The element strides of a view (`None`: a dense, row-major tensor).
-            pub fn strides(&self) -> Option<&'a [usize]> {
-                self.arg.strides
+            pub fn strides(&self) -> Option<&[usize]> {
+                self.arg.strides()
             }
 
             /// The device ordinal.
@@ -451,7 +584,7 @@ macro_rules! tensor_type {
             /// many (one broadcast along huge axes, `[usize::MAX, 2]` with strides `[0, 0]`, fits in an element of memory); a dense tensor
             /// fits its memory, so its count always fits.
             pub fn elements(&self) -> Option<usize> {
-                let shape = self.arg.shape;
+                let shape = self.arg.shape();
                 if shape.contains(&0) {
                     return Some(0); // whatever the other sizes are
                 }
@@ -506,6 +639,16 @@ impl<'a, T: Element> TensorRef<'a, T> {
         Self::over(slice, shape, Some(strides), offset)
     }
 
+    /// A contiguous row-major read-only tensor starting at `byte_offset` inside a shared immutable cudarc byte buffer
+    /// (`Arc<CudaSlice<u8>>`), with `'static` lifetime; see [`TensorArg::from_shared`].
+    pub fn from_shared(
+        slice: Arc<CudaSlice<u8>>,
+        byte_offset: u64,
+        shape: Vec<usize>,
+    ) -> Result<TensorRef<'static, T>> {
+        Ok(TensorRef { arg: TensorArg::from_shared(slice, byte_offset, shape, T::DTYPE)?, _marker: PhantomData })
+    }
+
     fn over<S: CudaRead + 'a>(
         slice: &'a S,
         shape: &'a [usize],
@@ -520,8 +663,8 @@ impl<'a, T: Element> TensorRef<'a, T> {
         }
         let arg = TensorArg {
             ptr: region.addr + byte_offset,
-            shape,
-            strides,
+            shape: Cow::Borrowed(shape),
+            strides: strides.map(Cow::Borrowed),
             byte_offset,
             dtype: T::DTYPE,
             device: region.ordinal,
@@ -566,8 +709,8 @@ impl<'a, T: Element> TensorMut<'a, T> {
         }
         let arg = TensorArg {
             ptr: region.addr + byte_offset,
-            shape,
-            strides,
+            shape: Cow::Borrowed(shape),
+            strides: strides.map(Cow::Borrowed),
             byte_offset,
             dtype: T::DTYPE,
             device: region.ordinal,

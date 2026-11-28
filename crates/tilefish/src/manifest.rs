@@ -3184,10 +3184,9 @@ impl Manifest {
     /// Validate a single schema-3 `library` entry JSON document (cuBLASLt GEMM/matmul or cuDNN
     /// `conv_fwd`) using the exact same rules and file key order as [`Manifest::load`].
     pub fn validate_library_entry(json_text: &str, index: usize) -> Result<()> {
-        let (value, order) = parse_strict_keeping(json_text, |path| {
-            matches!(path, [PathStep::Key(k)] if k == "buckets" || k == "dims")
-        })
-        .map_err(|e| Error::manifest(format!("library entry #{index} is not strict JSON: {e}")))?;
+        let (value, order) =
+            parse_strict_keeping(json_text, |path| matches!(path, [PathStep::Key(k)] if k == "buckets" || k == "dims"))
+                .map_err(|e| Error::manifest(format!("library entry #{index} is not strict JSON: {e}")))?;
         let what = |e: serde_json::Error| {
             Error::manifest(format!("library entry #{index} ({:?}): {e}", value.get("stem").and_then(Value::as_str)))
         };
@@ -3206,7 +3205,12 @@ impl Manifest {
         Ok(())
     }
 
-    fn from_embedded_variant(manifest: &[u8], cubins: &[(&str, &[u8])], pin: Pin<'_>, instrumented: bool) -> Result<Self> {
+    fn from_embedded_variant(
+        manifest: &[u8],
+        cubins: &[(&str, &[u8])],
+        pin: Pin<'_>,
+        instrumented: bool,
+    ) -> Result<Self> {
         Self::from_parts("<embedded>", manifest, pin, instrumented, |name| {
             cubins
                 .iter()

@@ -1,0 +1,484 @@
+//! Immutable, 256-byte aligned device weight arena for launch plans.
+//!
+//! A [`WeightArena`] packs named model weights into one contiguous device allocation (`Arc<CudaSlice<u8>>`), uploaded in a single
+//! host-to-device copy, and hands out read-only [`TensorArg<'static>`] views backed by that shared allocation. Because every tensor holds
+//! a clone of the `Arc<CudaSlice<u8>>`, callers can bind a plan into a [`WeightedRun<'static>`] and capture [`CapturedPlan<'static>`] graphs
+//! inside one struct without self-referential lifetimes or `unsafe`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use sha2::{Digest as _, Sha256};
+
+use crate::error::{Error, Result};
+use crate::ffi;
+use crate::launch_plan::{ARENA_ALIGNMENT, BufferRole};
+use crate::manifest::ShapeDim;
+use crate::plan_run::{PlanRun, WeightedRun};
+use crate::tensor::{DType, TensorArg};
+
+/// Byte alignment of every weight stored in a [`WeightArena`] (256 bytes, matching [`ARENA_ALIGNMENT`]).
+pub const WEIGHT_ALIGNMENT: usize = ARENA_ALIGNMENT as usize;
+
+/// Metadata of one weight packed into a [`WeightArena`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeightEntry {
+    /// Name of the weight buffer (as declared in `@tilefish.graph(weights=...)`).
+    pub name: String,
+    /// Element dtype.
+    pub dtype: DType,
+    /// Dense row-major tensor shape.
+    pub shape: Vec<usize>,
+    /// 256-byte aligned byte offset from the start of the arena.
+    pub offset: u64,
+    /// Exact byte length of the tensor (`elements * dtype.size()`).
+    pub bytes: u64,
+}
+
+/// Host-side builder that packs named weights into a 256-byte aligned byte buffer before uploading a [`WeightArena`].
+#[derive(Debug, Default, Clone)]
+pub struct WeightArenaBuilder {
+    bytes: Vec<u8>,
+    entries: Vec<WeightEntry>,
+    by_name: HashMap<String, usize>,
+}
+
+impl WeightArenaBuilder {
+    /// An empty builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// An empty builder with pre-reserved host byte capacity and entry count.
+    pub fn with_capacity(bytes: usize, count: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(bytes),
+            entries: Vec::with_capacity(count),
+            by_name: HashMap::with_capacity(count),
+        }
+    }
+
+    /// Append one contiguous row-major weight tensor to the arena, zero-padding to [`WEIGHT_ALIGNMENT`] first.
+    ///
+    /// Refused when `name` was already pushed or when `data.len()` does not match `elements(shape) * dtype.size()`.
+    pub fn push(&mut self, name: impl Into<String>, dtype: DType, shape: Vec<usize>, data: &[u8]) -> Result<&mut Self> {
+        let name = name.into();
+        if self.by_name.contains_key(&name) {
+            return Err(Error::Launch(format!("weight '{name}' was added to the weight arena twice")));
+        }
+        let expected = expected_bytes(&name, dtype, &shape)?;
+        if data.len() as u64 != expected {
+            return Err(Error::Launch(format!(
+                "weight '{name}' of shape {shape:?} and dtype {} needs {expected} bytes, got {}",
+                dtype.name(),
+                data.len()
+            )));
+        }
+        let aligned = align_up(self.bytes.len(), WEIGHT_ALIGNMENT)?;
+        self.bytes.resize(aligned, 0);
+        let offset = self.bytes.len() as u64;
+        self.bytes.extend_from_slice(data);
+        let idx = self.entries.len();
+        self.by_name.insert(name.clone(), idx);
+        self.entries.push(WeightEntry { name, dtype, shape, offset, bytes: expected });
+        Ok(self)
+    }
+
+    /// Like [`WeightArenaBuilder::push`], additionally verifying the raw bytes of the tensor against `expected_sha256` (64 lowercase hex
+    /// digits) before appending them.
+    pub fn push_checked(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: Vec<usize>,
+        data: &[u8],
+        expected_sha256: &str,
+    ) -> Result<&mut Self> {
+        let name = name.into();
+        if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(Error::BadPin(expected_sha256.to_owned()));
+        }
+        let found = sha256_hex(data);
+        if found != expected_sha256 {
+            return Err(Error::Launch(format!("weight '{name}' has sha256 {found}, expected {expected_sha256}")));
+        }
+        self.push(name, dtype, shape, data)
+    }
+
+    /// Number of weights packed so far.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no weights have been pushed yet.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Total host byte length of the packed arena so far.
+    pub fn total_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Metadata of the weights packed so far, in insertion order.
+    pub fn entries(&self) -> &[WeightEntry] {
+        &self.entries
+    }
+
+    /// Look up an entry by name.
+    pub fn entry(&self, name: &str) -> Option<&WeightEntry> {
+        self.by_name.get(name).map(|&i| &self.entries[i])
+    }
+
+    /// SHA-256 digest (lowercase hex) of the packed host byte buffer.
+    pub fn sha256(&self) -> String {
+        sha256_hex(&self.bytes)
+    }
+
+    /// Consume the builder and return its packed bytes and entry table without uploading to a GPU.
+    pub fn finish_packed(self) -> (Vec<u8>, Vec<WeightEntry>) {
+        (self.bytes, self.entries)
+    }
+
+    /// Upload the packed arena onto `stream` in a single host-to-device copy.
+    ///
+    /// Refuses the per-thread default stream (`ctx.per_thread_stream()`), as every safe launch does.
+    pub fn upload(self, stream: &Arc<CudaStream>) -> Result<WeightArena> {
+        ffi::refuse_per_thread(stream, std::iter::empty())?;
+        let total_bytes = self.bytes.len() as u64;
+        let device = upload_bytes(stream, &self.bytes)?;
+        Ok(WeightArena {
+            device: Arc::new(device),
+            entries: Arc::from(self.entries),
+            by_name: Arc::new(self.by_name),
+            total_bytes,
+        })
+    }
+}
+
+/// An immutable, 256-byte aligned device weight arena (`Send + Sync`, cheap `Clone`).
+///
+/// Every tensor returned by [`WeightArena::tensor`] or [`WeightArena::tensor_prefix`] is a [`TensorArg<'static>`] holding a clone of the
+/// underlying `Arc<CudaSlice<u8>>`, so [`WeightedRun<'static>`] and [`crate::CapturedPlan<'static>`] keep the weight memory alive safely
+/// without borrowing the `WeightArena`.
+#[derive(Debug, Clone)]
+pub struct WeightArena {
+    device: Arc<CudaSlice<u8>>,
+    entries: Arc<[WeightEntry]>,
+    by_name: Arc<HashMap<String, usize>>,
+    total_bytes: u64,
+}
+
+impl WeightArena {
+    /// Validate a pre-packed byte buffer and entry table and upload them onto `stream` in one host-to-device copy.
+    ///
+    /// Every entry must have a unique name, a [`WEIGHT_ALIGNMENT`]-aligned offset, a byte length matching `elements(shape) * dtype.size()`,
+    /// lie within `packed.len()`, and not overlap any other entry.
+    pub fn from_packed(stream: &Arc<CudaStream>, packed: &[u8], entries: Vec<WeightEntry>) -> Result<Self> {
+        ffi::refuse_per_thread(stream, std::iter::empty())?;
+        let by_name = validate_packed(packed.len() as u64, &entries)?;
+        let total_bytes = packed.len() as u64;
+        let device = upload_bytes(stream, packed)?;
+        Ok(Self { device: Arc::new(device), entries: Arc::from(entries), by_name: Arc::new(by_name), total_bytes })
+    }
+
+    /// Number of weights in the arena.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the arena holds no weights.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Total packed byte length of the arena.
+    pub fn bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// CUDA device ordinal the arena resides on.
+    pub fn device_ordinal(&self) -> i32 {
+        self.device.ordinal() as i32
+    }
+
+    /// CUDA context the arena was allocated in.
+    pub fn context(&self) -> &Arc<CudaContext> {
+        self.device.context()
+    }
+
+    /// All weight entries in the arena.
+    pub fn entries(&self) -> &[WeightEntry] {
+        &self.entries
+    }
+
+    /// Metadata for weight `name`, if present.
+    pub fn entry(&self, name: &str) -> Option<&WeightEntry> {
+        self.by_name.get(name).map(|&i| &self.entries[i])
+    }
+
+    /// A read-only [`TensorArg<'static>`] for weight `name` with its stored shape and dtype.
+    pub fn tensor(&self, name: &str) -> Result<TensorArg<'static>> {
+        let entry = self.require_entry(name)?;
+        TensorArg::from_shared(Arc::clone(&self.device), entry.offset, entry.shape.clone(), entry.dtype)
+    }
+
+    /// A read-only [`TensorArg<'static>`] viewing a leading-axis prefix of weight `name`.
+    ///
+    /// `shape` must have the same rank and trailing dimensions (`shape[1..] == entry.shape[1..]`) as the stored weight, with
+    /// `shape[0] <= entry.shape[0]`. Useful for static prefix-sliced tables (such as positional encodings).
+    pub fn tensor_prefix(&self, name: &str, shape: &[usize]) -> Result<TensorArg<'static>> {
+        let entry = self.require_entry(name)?;
+        check_prefix(entry, shape)?;
+        TensorArg::from_shared(Arc::clone(&self.device), entry.offset, shape.to_vec(), entry.dtype)
+    }
+
+    /// Bind all `BufferRole::Weight` buffers of `run` from this arena by exact shape, returning a `'static`, `Send + Sync`
+    /// [`WeightedRun<'static>`].
+    pub fn bind(&self, run: &PlanRun) -> Result<WeightedRun<'static>> {
+        self.bind_with_prefixes(run, &[])
+    }
+
+    /// Like [`WeightArena::bind`], allowing leading-axis prefix slicing ([`WeightArena::tensor_prefix`]) for weight names listed in
+    /// `allow_prefix` whenever the plan's buffer has a static shape.
+    pub fn bind_with_prefixes(&self, run: &PlanRun, allow_prefix: &[&str]) -> Result<WeightedRun<'static>> {
+        let plan = run.plan();
+        if !plan.roles_declared() {
+            // Delegate to `bind_weights` so the caller gets the canonical error message.
+            return run.bind_weights(Vec::new());
+        }
+        let mut weights = Vec::new();
+        for buf in plan.buffers() {
+            if buf.role != BufferRole::Weight {
+                continue;
+            }
+            let arg = if allow_prefix.contains(&buf.name.as_str())
+                && let Some(want) = static_shape(&buf.shape)
+            {
+                self.tensor_prefix(&buf.name, &want)?
+            } else {
+                self.tensor(&buf.name)?
+            };
+            weights.push((buf.name.as_str(), arg));
+        }
+        run.bind_weights(weights)
+    }
+
+    fn require_entry(&self, name: &str) -> Result<&WeightEntry> {
+        self.entry(name).ok_or_else(|| Error::Launch(format!("weight '{name}' is not in the weight arena")))
+    }
+}
+
+fn static_shape(dims: &[ShapeDim]) -> Option<Vec<usize>> {
+    let mut out = Vec::with_capacity(dims.len());
+    for dim in dims {
+        match dim {
+            ShapeDim::Static(n) => out.push(usize::try_from(*n).ok()?),
+            ShapeDim::Expr(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn expected_bytes(name: &str, dtype: DType, shape: &[usize]) -> Result<u64> {
+    let elements = shape
+        .iter()
+        .try_fold(1u128, |acc, &d| acc.checked_mul(d as u128))
+        .ok_or_else(|| Error::Launch(format!("weight '{name}' of shape {shape:?} overflows element count")))?;
+    let bytes = elements.checked_mul(dtype.size() as u128).ok_or_else(|| {
+        Error::Launch(format!("weight '{name}' of shape {shape:?} and dtype {} overflows byte size", dtype.name()))
+    })?;
+    u64::try_from(bytes).map_err(|_| {
+        Error::Launch(format!(
+            "weight '{name}' of shape {shape:?} and dtype {} does not fit in u64 bytes",
+            dtype.name()
+        ))
+    })
+}
+
+fn align_up(len: usize, align: usize) -> Result<usize> {
+    debug_assert!(align.is_power_of_two());
+    let mask = align - 1;
+    len.checked_add(mask)
+        .map(|n| n & !mask)
+        .ok_or_else(|| Error::Launch("weight arena size overflows address space".to_owned()))
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn check_prefix(entry: &WeightEntry, shape: &[usize]) -> Result<()> {
+    if entry.shape.is_empty() {
+        return Err(Error::Launch(format!(
+            "weight '{}' is a scalar (shape []) and cannot be prefix-sliced to {shape:?}",
+            entry.name
+        )));
+    }
+    if shape.len() != entry.shape.len() {
+        return Err(Error::Launch(format!(
+            "weight '{}' has shape {:?} (rank {}), cannot prefix-slice to {shape:?} (rank {})",
+            entry.name,
+            entry.shape,
+            entry.shape.len(),
+            shape.len()
+        )));
+    }
+    if shape[1..] != entry.shape[1..] {
+        return Err(Error::Launch(format!(
+            "weight '{}' has trailing dimensions {:?}, cannot prefix-slice to {shape:?}",
+            entry.name,
+            &entry.shape[1..]
+        )));
+    }
+    if shape[0] > entry.shape[0] {
+        return Err(Error::Launch(format!(
+            "weight '{}' has leading dimension {}, cannot prefix-slice to {}",
+            entry.name, entry.shape[0], shape[0]
+        )));
+    }
+    Ok(())
+}
+
+fn validate_packed(total_bytes: u64, entries: &[WeightEntry]) -> Result<HashMap<String, usize>> {
+    let mut by_name = HashMap::with_capacity(entries.len());
+    let mut spans: Vec<(u64, u64, &str)> = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        if by_name.insert(entry.name.clone(), idx).is_some() {
+            return Err(Error::Launch(format!("weight '{}' appears twice in the packed weight arena", entry.name)));
+        }
+        if !entry.offset.is_multiple_of(WEIGHT_ALIGNMENT as u64) {
+            return Err(Error::Launch(format!(
+                "weight '{}' offset {} is not aligned to {WEIGHT_ALIGNMENT} bytes",
+                entry.name, entry.offset
+            )));
+        }
+        let expected = expected_bytes(&entry.name, entry.dtype, &entry.shape)?;
+        if entry.bytes != expected {
+            return Err(Error::Launch(format!(
+                "weight '{}' of shape {:?} and dtype {} declares {} bytes, expected {expected}",
+                entry.name,
+                entry.shape,
+                entry.dtype.name(),
+                entry.bytes
+            )));
+        }
+        let end = entry
+            .offset
+            .checked_add(entry.bytes)
+            .ok_or_else(|| Error::Launch(format!("weight '{}' range overflows u64", entry.name)))?;
+        if end > total_bytes {
+            return Err(Error::Launch(format!(
+                "weight '{}' range [{}..{end}) exceeds packed buffer length {total_bytes}",
+                entry.name, entry.offset
+            )));
+        }
+        spans.push((entry.offset, end, entry.name.as_str()));
+    }
+    spans.sort_by_key(|(start, end, _)| (*start, *end));
+    for pair in spans.windows(2) {
+        let (a_start, a_end, a_name) = pair[0];
+        let (b_start, _b_end, b_name) = pair[1];
+        if a_end > b_start && a_end > a_start {
+            return Err(Error::Launch(format!(
+                "weights '{a_name}' ([{a_start}..{a_end})) and '{b_name}' (starting at {b_start}) overlap in the packed weight arena"
+            )));
+        }
+    }
+    Ok(by_name)
+}
+
+fn upload_bytes(stream: &Arc<CudaStream>, bytes: &[u8]) -> Result<CudaSlice<u8>> {
+    if bytes.is_empty() {
+        // Keep a valid non-null device allocation even for an empty arena.
+        return stream.alloc_zeros::<u8>(1).map_err(Error::driver("cuMemAllocAsync"));
+    }
+    stream.clone_htod(bytes).map_err(Error::driver("cuMemcpyHtoDAsync"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builder_packs_256_byte_aligned_entries_and_verifies_sha256() {
+        let mut b = WeightArenaBuilder::new();
+        let w0 = vec![1u8; 6]; // [3] bf16 -> 6 bytes
+        let w1 = vec![2u8; 16]; // [4] f32 -> 16 bytes
+        let w2 = vec![3u8; 4]; // [] f32 scalar -> 4 bytes
+        let w0_sha = sha256_hex(&w0);
+        b.push_checked("w0", DType::Bf16, vec![3], &w0, &w0_sha).unwrap();
+        b.push("w1", DType::F32, vec![4], &w1).unwrap();
+        b.push("w2", DType::F32, vec![], &w2).unwrap();
+
+        assert_eq!(b.len(), 3);
+        assert!(!b.is_empty());
+        assert_eq!(b.entry("w0").unwrap().offset, 0);
+        assert_eq!(b.entry("w0").unwrap().bytes, 6);
+        assert_eq!(b.entry("w1").unwrap().offset, 256);
+        assert_eq!(b.entry("w1").unwrap().bytes, 16);
+        assert_eq!(b.entry("w2").unwrap().offset, 512);
+        assert_eq!(b.entry("w2").unwrap().bytes, 4);
+        assert_eq!(b.total_bytes(), 516);
+
+        let (packed, entries) = b.finish_packed();
+        assert_eq!(packed.len(), 516);
+        assert_eq!(&packed[0..6], &w0[..]);
+        assert!(packed[6..256].iter().all(|&x| x == 0));
+        assert_eq!(&packed[256..272], &w1[..]);
+        assert_eq!(&packed[512..516], &w2[..]);
+        validate_packed(packed.len() as u64, &entries).unwrap();
+    }
+
+    #[test]
+    fn builder_refuses_duplicate_size_mismatch_and_bad_sha256() {
+        let mut b = WeightArenaBuilder::new();
+        b.push("a", DType::F32, vec![2], &[0u8; 8]).unwrap();
+        assert!(b.push("a", DType::F32, vec![2], &[0u8; 8]).is_err());
+        assert!(b.push("bad_size", DType::F32, vec![2], &[0u8; 4]).is_err());
+        assert!(matches!(b.push_checked("bad_pin", DType::U8, vec![1], &[1], "not-hex"), Err(Error::BadPin(_))));
+        let wrong_sha = "0".repeat(64);
+        assert!(b.push_checked("mismatch", DType::U8, vec![1], &[1], &wrong_sha).is_err());
+    }
+
+    #[test]
+    fn validate_packed_refuses_unaligned_oob_and_overlap() {
+        let unaligned = vec![WeightEntry { name: "u".into(), dtype: DType::U8, shape: vec![4], offset: 16, bytes: 4 }];
+        assert!(validate_packed(512, &unaligned).is_err());
+
+        let oob = vec![WeightEntry { name: "o".into(), dtype: DType::U8, shape: vec![16], offset: 256, bytes: 16 }];
+        assert!(validate_packed(260, &oob).is_err());
+
+        let overlap = vec![
+            WeightEntry { name: "a".into(), dtype: DType::U8, shape: vec![300], offset: 0, bytes: 300 },
+            WeightEntry { name: "b".into(), dtype: DType::U8, shape: vec![16], offset: 256, bytes: 16 },
+        ];
+        assert!(validate_packed(512, &overlap).is_err());
+    }
+
+    #[test]
+    fn prefix_validation_accepts_leading_slice_and_refuses_mismatches() {
+        let entry = WeightEntry {
+            name: "pe".into(),
+            dtype: DType::Bf16,
+            shape: vec![4096, 512],
+            offset: 0,
+            bytes: 4096 * 512 * 2,
+        };
+        check_prefix(&entry, &[128, 512]).unwrap();
+        check_prefix(&entry, &[4096, 512]).unwrap();
+        assert!(check_prefix(&entry, &[4097, 512]).is_err());
+        assert!(check_prefix(&entry, &[128, 256]).is_err());
+        assert!(check_prefix(&entry, &[128]).is_err());
+
+        let scalar = WeightEntry { name: "s".into(), dtype: DType::F32, shape: vec![], offset: 0, bytes: 4 };
+        assert!(check_prefix(&scalar, &[]).is_err());
+    }
+}

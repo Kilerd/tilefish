@@ -58,7 +58,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use cudarc::driver::sys::{CUevent_flags, CUgraphInstantiate_flags, CUstreamCaptureMode, CUstreamCaptureStatus};
-use cudarc::driver::{CudaContext, CudaEvent, CudaGraph, CudaSlice, CudaStream, CudaView, CudaViewMut};
+use cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream, CudaView, CudaViewMut};
 
 use crate::conv::{Conv, ConvCall};
 use crate::error::{Error, PreconditionKind, Result};
@@ -71,7 +71,7 @@ use crate::manifest::{Access, ParamKind, ShapeDim};
 use crate::memory::sealed;
 use crate::plan::Prepared;
 use crate::probes::{ProbeLaunch, ProbeMeta};
-use crate::tensor::{Backing, DType, TensorArg};
+use crate::tensor::{Backing, DType, ReadTensorArg, TensorArg};
 
 /// The value of a device scalar (a buffer of role `devscalar`), which a launch writes into its slot of the arena.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -867,6 +867,7 @@ fn tracked(
         match &mut tensor.backing {
             Backing::Raw => {}
             Backing::Read(memory) => guards.push(memory.sync_read(stream)),
+            Backing::Shared(slice) => guards.push(crate::memory::sealed::Read::sync_read(&**slice, stream)),
             Backing::Write(memory) => guards.push(memory.sync_write(stream)),
         }
     }
@@ -1430,14 +1431,14 @@ impl PlanRun {
         let mut ranges: Vec<(usize, u128, u128)> = Vec::new();
         for (i, b) in buffers.iter().enumerate().filter(|(_, b)| b.role.is_external()) {
             let t = tensor(i);
-            if t.shape != shapes[i].as_slice() {
+            if t.shape() != shapes[i].as_slice() {
                 return Err(Error::precondition(
                     PreconditionKind::Shape,
                     Some(&b.name),
                     format!(
                         "the external '{}' has shape {:?}, but at {} the plan has {:?}",
                         b.name,
-                        t.shape,
+                        t.shape(),
                         describe_values(&plan.buckets()[index].values),
                         shapes[i]
                     ),
@@ -1508,28 +1509,28 @@ impl PlanRun {
                 format!("the external '{name}' has dtype {}, but the plan has {}", t.dtype.name(), b.dtype.name()),
             ));
         }
-        if t.shape.len() != b.shape.len() {
+        if t.shape().len() != b.shape.len() {
             return Err(Error::precondition(
                 PreconditionKind::Rank,
                 Some(name),
                 format!(
                     "the external '{name}' has rank {} (shape {:?}), but the plan has rank {} ({})",
-                    t.shape.len(),
-                    t.shape,
+                    t.shape().len(),
+                    t.shape(),
                     b.shape.len(),
                     b.shape.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
                 ),
             ));
         }
-        if let Some(strides) = t.strides
-            && !dense(t.shape, strides)
+        if let Some(strides) = t.strides()
+            && !dense(t.shape(), strides)
         {
             return Err(Error::precondition(
                 PreconditionKind::Contiguous,
                 Some(name),
                 format!(
                     "the external '{name}' is not contiguous (shape {:?}, strides {strides:?}): a tensor of a plan is dense and row-major",
-                    t.shape
+                    t.shape()
                 ),
             ));
         }
@@ -1588,7 +1589,7 @@ impl PlanRun {
                 ));
             }
             self.check_external(b, &t)?;
-            for (axis, (want, size)) in b.shape.iter().zip(t.shape).enumerate() {
+            for (axis, (want, size)) in b.shape.iter().zip(t.shape()).enumerate() {
                 if let ShapeDim::Static(n) = want
                     && *n != *size as u64
                 {
@@ -1606,7 +1607,13 @@ impl PlanRun {
                 "the weight '{missing}' of graph '{graph}' is missing: bind_weights takes every one of {all:?}"
             )));
         }
-        let weights = buffers.iter().zip(given).filter_map(|(b, t)| t.map(|t| (b.name.clone(), t))).collect();
+        let weights = buffers
+            .iter()
+            .zip(given)
+            .filter_map(|(b, t)| {
+                t.map(|t| (b.name.clone(), t.into_read_only().expect("a weight is a read-only tensor")))
+            })
+            .collect();
         Ok(WeightedRun { run: self.clone(), weights })
     }
 
@@ -1829,14 +1836,14 @@ impl PlanRun {
                     format!("its tensor is {}, the buffer {}", t.dtype.name(), buf.dtype.name()),
                 );
             }
-            let scalar = buf.role == BufferRole::Devscalar && t.shape.iter().product::<usize>() == 1;
-            if t.shape != shapes[i].as_slice() && !scalar {
+            let scalar = buf.role == BufferRole::Devscalar && t.shape().iter().product::<usize>() == 1;
+            if t.shape() != shapes[i].as_slice() && !scalar {
                 return refuse(
                     PreconditionKind::Shape,
-                    format!("its tensor has shape {:?}, the buffer at this bucket {:?}", t.shape, shapes[i]),
+                    format!("its tensor has shape {:?}, the buffer at this bucket {:?}", t.shape(), shapes[i]),
                 );
             }
-            if t.strides.is_some_and(|s| !dense(t.shape, s)) {
+            if t.strides().is_some_and(|s| !dense(t.shape(), s)) {
                 return refuse(PreconditionKind::Contiguous, "its tensor is not contiguous".to_owned());
             }
             if st.written.contains(&i) && t.access == Access::In {
@@ -2022,7 +2029,7 @@ impl PlanRun {
             taken.push((start, end, format!("the arena of the plan{}", inner.arena.shared_note())));
         }
         for (name, t) in externals {
-            let bytes = elements(t.shape) * t.dtype.size() as u128;
+            let bytes = elements(t.shape()) * t.dtype.size() as u128;
             taken.push((u128::from(t.ptr), u128::from(t.ptr) + bytes, format!("the external '{name}'")));
         }
         let mut copies = Vec::with_capacity(taps.len());
@@ -2069,13 +2076,13 @@ impl PlanRun {
                     format!("its tensor is {}, the buffer {}", t.dtype.name(), b.dtype.name()),
                 );
             }
-            if t.shape != want {
+            if t.shape() != want {
                 return refuse(
                     PreconditionKind::Shape,
-                    format!("its tensor has shape {:?}, the buffer at this bucket {want:?}", t.shape),
+                    format!("its tensor has shape {:?}, the buffer at this bucket {want:?}", t.shape()),
                 );
             }
-            if t.strides.is_some_and(|s| !dense(t.shape, s)) {
+            if t.strides().is_some_and(|s| !dense(t.shape(), s)) {
                 return refuse(PreconditionKind::Contiguous, "its tensor is not contiguous".to_owned());
             }
             if t.access == Access::In {
@@ -2161,7 +2168,7 @@ impl PlanRun {
         drop(ready);
         let id = self.inner.arena.captures.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(CapturedPlan {
-            graph,
+            graph: ffi::plan::SendGraph(graph),
             captured_on: Arc::clone(stream),
             run: self.clone(),
             bucket: bound.bucket,
@@ -2181,7 +2188,7 @@ impl PlanRun {
 /// It borrows the weights for `'w` (a capture made through it borrows them for its own lifetime), and holds the instantiation.
 pub struct WeightedRun<'w> {
     run: PlanRun,
-    weights: Vec<(String, TensorArg<'w>)>,
+    weights: Vec<(String, ReadTensorArg<'w>)>,
 }
 
 impl std::fmt::Debug for WeightedRun<'_> {
@@ -2216,7 +2223,7 @@ impl<'w> WeightedRun<'w> {
     }
 
     fn shared(&self) -> impl Iterator<Item = (&str, TensorArg<'_>)> {
-        self.weights.iter().map(|(n, t)| (n.as_str(), t.share().expect("a weight is a read-only tensor")))
+        self.weights.iter().map(|(n, t)| (n.as_str(), t.share()))
     }
 
     /// Check a call as [`WeightedRun::launch`] does, and launch nothing.
@@ -2251,27 +2258,34 @@ impl<'w> WeightedRun<'w> {
         self.run.launch_tapped(stream, &mut all, devscalars, taps)
     }
 
-    /// [`PlanRun::capture`] with the weights bound: the [`CapturedPlan`] borrows the weights (through this `WeightedRun`) and the externals given
-    /// for `'ext`.
+    /// [`PlanRun::capture`] with the weights bound: the [`CapturedPlan`] keeps the weights alive for `'ext` (where `'w: 'ext`, so a
+    /// `WeightedRun<'static>` from [`crate::WeightArena::bind`] can capture without borrowing itself).
     pub fn capture<'ext>(
-        &'ext self,
+        &self,
         stream: &Arc<CudaStream>,
         externals: Vec<(&str, TensorArg<'ext>)>,
         devscalars: &[(&str, DevScalar)],
-    ) -> Result<CapturedPlan<'ext>> {
+    ) -> Result<CapturedPlan<'ext>>
+    where
+        'w: 'ext,
+    {
         self.capture_tapped(stream, externals, devscalars, Vec::new())
     }
 
     /// [`PlanRun::capture_tapped`] with the weights bound.
     pub fn capture_tapped<'ext>(
-        &'ext self,
+        &self,
         stream: &Arc<CudaStream>,
         externals: Vec<(&str, TensorArg<'ext>)>,
         devscalars: &[(&str, DevScalar)],
         taps: Vec<Tap<'ext>>,
-    ) -> Result<CapturedPlan<'ext>> {
+    ) -> Result<CapturedPlan<'ext>>
+    where
+        'w: 'ext,
+    {
         self.refuse_weights(externals.iter().map(|(n, _)| *n))?;
-        let mut all: Vec<(&str, TensorArg<'ext>)> = self.shared().collect();
+        let mut all: Vec<(&str, TensorArg<'ext>)> =
+            self.weights.iter().map(|(n, t)| (n.as_str(), t.share_owned())).collect();
         all.extend(externals);
         self.run.capture_tapped(stream, all, devscalars, taps)
     }
@@ -2300,7 +2314,7 @@ fn dense(shape: &[usize], strides: &[usize]) -> bool {
 /// [`CapturedPlan::external_mut`], for an external given as a `TensorMut`), and set the device scalars with [`CapturedPlan::set_devscalar`].
 pub struct CapturedPlan<'ext> {
     // the graph first: it is destroyed before the instantiation it captured (and the borrows end after both)
-    graph: CudaGraph,
+    graph: ffi::plan::SendGraph,
     captured_on: Arc<CudaStream>,
     run: PlanRun,
     bucket: usize,
@@ -2403,6 +2417,7 @@ impl<'ext> CapturedPlan<'ext> {
         match &t.backing {
             Backing::Write(memory) => memory.bytes().ok_or_else(missing),
             Backing::Read(memory) => memory.bytes_from(0).ok_or_else(missing),
+            Backing::Shared(slice) => shared_bytes(slice, t).ok_or_else(missing),
             Backing::Raw => Err(Error::Launch(format!(
                 "the tap '{buffer}' is a region the host vouched for (DevicePtr::from_raw): its memory is the host's"
             ))),
@@ -2420,8 +2435,10 @@ impl<'ext> CapturedPlan<'ext> {
     /// it through cudarc on any stream is ordered after the replays by cudarc's tracking (the replays record their use on the slice).
     pub fn external(&self, name: &str) -> Result<CudaView<'_, u8>> {
         let missing = || Error::Launch(format!("the memory of the external '{name}' has no bytes to view"));
-        match &self.external_arg(name)?.backing {
+        let arg = self.external_arg(name)?;
+        match &arg.backing {
             Backing::Read(memory) => memory.bytes_from(0).ok_or_else(missing),
+            Backing::Shared(slice) => shared_bytes(slice, arg).ok_or_else(missing),
             Backing::Write(memory) => memory.bytes().ok_or_else(missing),
             Backing::Raw => Err(Error::Launch(format!(
                 "the external '{name}' is a region the host vouched for (DevicePtr::from_raw): its memory is the host's"
@@ -2439,7 +2456,7 @@ impl<'ext> CapturedPlan<'ext> {
             Backing::Write(memory) => memory
                 .bytes_mut()
                 .ok_or_else(|| Error::Launch(format!("the memory of the external '{name}' has no bytes to view"))),
-            Backing::Read(_) => Err(Error::Launch(format!(
+            Backing::Read(_) | Backing::Shared(_) => Err(Error::Launch(format!(
                 "the external '{name}' was given read-only (a TensorRef: a shared borrow, which other code may read too): give a TensorMut to \
                  write it between replays"
             ))),
@@ -2448,4 +2465,12 @@ impl<'ext> CapturedPlan<'ext> {
             ))),
         }
     }
+}
+
+/// The bytes of a `Backing::Shared` tensor inside its backing `CudaSlice<u8>`.
+fn shared_bytes<'a>(slice: &'a CudaSlice<u8>, arg: &TensorArg<'_>) -> Option<CudaView<'a, u8>> {
+    let start = usize::try_from(arg.byte_offset).ok()?;
+    let len = usize::try_from(crate::tensor::reach(arg.shape(), arg.strides()).checked_mul(arg.dtype.size() as u128)?)
+        .ok()?;
+    slice.try_slice(start..start.checked_add(len)?)
 }
