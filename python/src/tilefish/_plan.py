@@ -259,6 +259,7 @@ class _Walk:
     steps: "list[_SymStep]"
     outputs: "list[_Buffer]"
     dims: "tuple[Dim, ...]"
+    paired_names: "dict[_Buffer, tuple[_Buffer, str]]" = field(default_factory=dict)
 
 
 def _brief(value: Any, limit: int = 12) -> str:
@@ -398,6 +399,8 @@ def _walk(gop: GraphOp, *, prune_weights: bool = False) -> _Walk:
     sig = gop.signature
     buffers: "list[_Buffer]" = []
     loc: "dict[Value, _Loc]" = {}
+    aux_locs: "dict[Value, tuple[tuple[str, _Loc], ...]]" = {}
+    paired_names: "dict[_Buffer, tuple[_Buffer, str]]" = {}
     steps: "list[_SymStep]" = []
     roots, last_use = _storage_uses(g)
 
@@ -410,6 +413,9 @@ def _walk(gop: GraphOp, *, prune_weights: bool = False) -> _Walk:
         buffers.append(b)
         return b
 
+    def make_loc(b: _Buffer, shape: "tuple[DimExpr, ...]", version: int = 0) -> _Loc:
+        return _Loc(b, tuple(shape), row_major_strides(shape), DimExpr.const(0), True, version)  # type: ignore[arg-type]
+
     for p in sig.params:
         if p.kind == "dim":
             _fail(name, f"the runtime scalar parameter '{p.name}' is not planned (pass sizes as tensor shapes; a value the host writes is a DevScalar)")
@@ -418,8 +424,6 @@ def _walk(gop: GraphOp, *, prune_weights: bool = False) -> _Walk:
     for v in g.inputs:
         if not _NAME.match(v.name):
             _fail(name, f"the parameter name {v.name!r} is not an ASCII identifier, which a plan needs for the name of its buffer")
-        if isinstance(v.type.dtype, BlockScaled):
-            _fail(name, f"the parameter '{v.name}' is block-scaled ({v.type}); block-scaled tensors are not planned yet")
         if v.type.devscalar:
             role = "devscalar"
         elif v.name in gop.carried:  # the arena holds it (section 15.2): read (In) or read and written (InOut), never the caller's
@@ -437,17 +441,40 @@ def _walk(gop: GraphOp, *, prune_weights: bool = False) -> _Walk:
                 f"the parameter '{v.name}' has the type {v.type} ({v.type.layout_text()}), which is not a contiguous tensor: a plan binds a parameter as a "
                 "contiguous row-major tensor, and a run checks that it is one (a parameter that is a view is declared Strided[...], which a graph does not take)",
             )
-        b = new_buffer(role, v.type.dtype, v.type.shape, v.name)
-        loc[v] = _Loc(b, tuple(v.type.shape), row_major_strides(v.type.shape), DimExpr.const(0), True)  # type: ignore[arg-type]
+        if isinstance(v.type.dtype, BlockScaled):
+            specs = v.type.dtype.buffer_specs(v.name, v.type.shape)
+            d_name, d_dt, d_shape = specs[0]
+            b = new_buffer(role, d_dt, d_shape, d_name)
+            loc[v] = make_loc(b, d_shape)
+            comps: "list[tuple[str, _Loc]]" = []
+            for c_name, c_dt, c_shape in specs[1:]:
+                suffix = c_name[len(v.name) :]
+                cb = new_buffer(role, c_dt, c_shape, c_name)
+                comps.append((suffix, make_loc(cb, c_shape)))
+            aux_locs[v] = tuple(comps)
+        else:
+            b = new_buffer(role, v.type.dtype, v.type.shape, v.name)
+            loc[v] = make_loc(b, tuple(v.type.shape))
 
     def fresh(value: Value, role: str = "intermediate") -> _Loc:
         t = value.type
         if isinstance(t.dtype, BlockScaled):
-            _fail(name, f"{value.ref} is block-scaled ({t}); block-scaled tensors are not planned yet")
+            specs = t.dtype.buffer_specs("", t.shape)
+            _, d_dt, d_shape = specs[0]
+            b = new_buffer(role, d_dt, d_shape, "")
+            b.version = 1
+            comps: "list[tuple[str, _Loc]]" = []
+            for suffix, c_dt, c_shape in specs[1:]:
+                cb = new_buffer(role, c_dt, c_shape, "")
+                cb.version = 1
+                paired_names[cb] = (b, suffix)
+                comps.append((suffix, make_loc(cb, c_shape, 1)))
+            aux_locs[value] = tuple(comps)
+            return make_loc(b, d_shape, 1)
         b = new_buffer(role, t.dtype, t.shape, "")
         b.version = 1  # the step that makes it writes it once
         # (the row-major strides of [H, L, L] are (L*L, L, 1): a product of sizes, which the plan writes per bucket as a number)
-        return _Loc(b, tuple(t.shape), row_major_strides(t.shape), DimExpr.const(0), True, 1)  # type: ignore[arg-type]
+        return make_loc(b, tuple(t.shape), 1)
 
     makers: "dict[Value, int]" = {}  # a value a step made in a buffer of its own (a fresh one) -> the index of that step
     for index, n in enumerate(g.nodes):
@@ -455,17 +482,24 @@ def _walk(gop: GraphOp, *, prune_weights: bool = False) -> _Walk:
         where = f"the call to '{n.op}' (node #{index})" if kind else f"the op '{n.op}' (node #{index})"
         if kind is None:
             if n.op in _VIEW_OPS:
+                if n.inputs[0] in aux_locs:
+                    _fail(name, f"{where}: views of block-scaled tensors are not planned")
                 parent = loc[n.inputs[0]]  # type: ignore[index]
                 for out in n.outputs:
                     strides, offset = _layout(name, f"the view {out.ref} made by {n.op} (node #{index})", out.type)
                     loc[out] = _Loc(parent.buffer, tuple(out.type.shape), strides, offset, False, parent.version)
                 continue
             if n.op == "zeros":  # tilefish.zeros_like: a memset step into a buffer of its own
-                dst = loc[n.outputs[0]] = fresh(n.outputs[0])
-                makers[n.outputs[0]] = len(steps)
+                out_v = n.outputs[0]
+                dst = loc[out_v] = fresh(out_v)
+                makers[out_v] = len(steps)
                 steps.append(_SymStep(None, [_Arg("dst", dst, "out")], where, memset=True))
+                for _, aloc in aux_locs.get(out_v, ()):
+                    steps.append(_SymStep(None, [_Arg("dst", aloc, "out")], where, memset=True))
                 continue
             if n.op == "store" and n.inputs[1] is not n.inputs[0]:
+                if n.inputs[0] in aux_locs or n.inputs[1] in aux_locs:
+                    _fail(name, f"{where}: in-place store on block-scaled tensors is not planned")
                 target = loc[n.inputs[0]]  # type: ignore[index]
                 if _store_in_place(n.inputs[1], target, loc, makers, steps, buffers, roots, last_use, index):  # type: ignore[arg-type]
                     target.buffer.version += 1
@@ -486,11 +520,16 @@ def _walk(gop: GraphOp, *, prune_weights: bool = False) -> _Walk:
                     current = loc[n.inputs[0]]  # type: ignore[index]
                     if value is n.inputs[0]:  # `x[...] = x`: a copy onto itself, no step
                         loc[n.outputs[0]] = current
+                        if value in aux_locs:
+                            aux_locs[n.outputs[0]] = aux_locs[value]
                         continue
                     if src.buffer is current.buffer:
                         _fail(name, f"{where} stores a view of '{n.attrs.get('target')}' into it: the source and the destination of a copy overlap")
                     dst = current
                 steps.append(_SymStep(None, [_Arg("src", src, "in"), _Arg("dst", dst, "out")], where, copy=True))  # type: ignore[arg-type]
+                if n.op == "copy" and value in aux_locs:
+                    for (_, saloc), (_, daloc) in zip(aux_locs[value], aux_locs[n.outputs[0]]):
+                        steps.append(_SymStep(None, [_Arg("src", saloc, "in"), _Arg("dst", daloc, "out")], where, copy=True))
                 if n.op == "store":
                     dst.buffer.version += 1
                     loc[n.outputs[0]] = replace(dst, version=dst.buffer.version)
@@ -522,7 +561,7 @@ def _walk(gop: GraphOp, *, prune_weights: bool = False) -> _Walk:
             out_locs[o] = loc[o] = fresh(o)
             makers[o] = len(steps)
         for p, o in zip(sig_op.tensor_outputs, outs):
-            over = _in_place(p, ins, loc, roots, last_use, n, index)
+            over = None if isinstance(o.type.dtype, BlockScaled) else _in_place(p, ins, loc, roots, last_use, n, index)
             if over is not None:  # Out[..., MayAlias(r)]: the result is written over r, whose storage nothing reads after this call
                 over.buffer.version += 1
                 out_locs[o] = loc[o] = replace(over, version=over.buffer.version)
@@ -530,20 +569,33 @@ def _walk(gop: GraphOp, *, prune_weights: bool = False) -> _Walk:
                 out_locs[o] = loc[o] = fresh(o)
                 makers[o] = len(steps)
         for p, version in zip((p for p in sig_op.tensor_inputs if p.access == "inout"), inouts):
-            src = loc[ins[p.name]]
+            src_val = ins[p.name]
+            src = loc[src_val]
             if not src.whole:
                 _fail(
                     name,
-                    f"{where} updates '{p.name}' in place, but the argument is a view of another tensor ({ins[p.name].ref}: {ins[p.name].type}); the IR says "
+                    f"{where} updates '{p.name}' in place, but the argument is a view of another tensor ({src_val.ref}: {src_val.type}); the IR says "
                     "updating a view does not change its parent, and a plan has no copy to make that true: pass a whole tensor",
                 )
             src.buffer.version += 1
             loc[version] = replace(src, version=src.buffer.version)
+            if src_val in aux_locs:
+                updated_aux: "list[tuple[str, _Loc]]" = []
+                for suffix, aloc in aux_locs[src_val]:
+                    aloc.buffer.version += 1
+                    updated_aux.append((suffix, replace(aloc, version=aloc.buffer.version)))
+                aux_locs[version] = tuple(updated_aux)
         args: "list[_Arg]" = []
+
+        def append_arg(pname: str, val: Value, access: str) -> None:
+            args.append(_Arg(pname, loc[val], access))
+            for suffix, aloc in aux_locs.get(val, ()):
+                args.append(_Arg(f"{pname}{suffix}", aloc, access))
+
         if callee.kind == "library":
             for p in sig_op.params:
-                args.append(_Arg(p.name, loc[ins[p.name]], "in"))
-            args.append(_Arg("out", loc[returned[0]], "out"))
+                append_arg(p.name, ins[p.name], "in")
+            append_arg("out", returned[0], "out")
         else:
             assert callee.extern is not None
             user = len(sig_op.params)
@@ -555,11 +607,11 @@ def _walk(gop: GraphOp, *, prune_weights: bool = False) -> _Walk:
                 if i < user:
                     pp = sig_op.params[i]
                     if pp.access == "out":
-                        args.append(_Arg(q.name, loc[next(outs_iter)], "out"))
+                        append_arg(q.name, next(outs_iter), "out")
                     else:
-                        args.append(_Arg(q.name, loc[ins[pp.name]], pp.access))
+                        append_arg(q.name, ins[pp.name], pp.access)
                 else:
-                    args.append(_Arg(q.name, loc[next(appended)], "out"))
+                    append_arg(q.name, next(appended), "out")
         given = n.attrs.get("consts") or {}
         changed = {p.name: given[p.name] for p in sig_op.consts if p.name in given and given[p.name] is not p.default}
         steps.append(_SymStep(callee, args, where, library=callee.kind == "library", consts=changed))
@@ -578,16 +630,33 @@ def _walk(gop: GraphOp, *, prune_weights: bool = False) -> _Walk:
         made = l.buffer.role == "intermediate" and not any(l.buffer is o for o in outputs)
         if made and l.whole:  # a tensor a call made: the caller's output buffer is where the call writes it
             l.buffer.role = "output"
-            outputs.append(l.buffer)
+            primary_out = l.buffer
+            outputs.append(primary_out)
         elif made and _whole_reshape(l):  # a dense view of all of it from its first element (a reshape): the same bytes in the returned shape
             l.buffer.shape = tuple(v.type.shape)
             l.buffer.role = "output"
-            outputs.append(l.buffer)
+            primary_out = l.buffer
+            outputs.append(primary_out)
         else:  # a parameter, a part of a tensor, a value returned twice: a copy step at the end into a buffer of the caller's
-            out = new_buffer("output", v.type.dtype, tuple(v.type.shape), "")
-            dst = _Loc(out, tuple(v.type.shape), row_major_strides(v.type.shape), DimExpr.const(0), True, 1)  # type: ignore[arg-type]
+            out_dtype = v.type.dtype.data_storage_dtype if isinstance(v.type.dtype, BlockScaled) else v.type.dtype
+            out_shape = v.type.dtype.data_storage_shape_expr(v.type.shape) if isinstance(v.type.dtype, BlockScaled) else tuple(v.type.shape)
+            out = new_buffer("output", out_dtype, out_shape, "")
+            dst = make_loc(out, out_shape, 1)
             steps.append(_SymStep(None, [_Arg("src", l, "in"), _Arg("dst", dst, "out")], f"the return of {v.ref} ({v.type})", copy=True))
-            outputs.append(out)
+            primary_out = out
+            outputs.append(primary_out)
+        for suffix, aloc in aux_locs.get(v, ()):
+            c_made = aloc.buffer.role == "intermediate" and not any(aloc.buffer is o for o in outputs)
+            if c_made and aloc.whole:
+                aloc.buffer.role = "output"
+                paired_names[aloc.buffer] = (primary_out, suffix)
+                outputs.append(aloc.buffer)
+            else:
+                cb = new_buffer("output", aloc.buffer.dtype, aloc.shape, "")
+                cdst = make_loc(cb, aloc.shape, 1)
+                steps.append(_SymStep(None, [_Arg("src", aloc, "in"), _Arg("dst", cdst, "out")], f"the return of {v.ref}{suffix} ({v.type})", copy=True))
+                paired_names[cb] = (primary_out, suffix)
+                outputs.append(cb)
     if any(s.library or _has_scratch(s.callee) for s in steps):  # a GEMM's workspace, a kernel's global scratch: one buffer of the arena
         # (sized for the GEMMs here, and for the global scratch of every kernel step at every bucket once the steps are resolved: plan())
         words = max((s.callee.op.workspace_bytes for s in steps if s.library), default=1)
@@ -597,7 +666,7 @@ def _walk(gop: GraphOp, *, prune_weights: bool = False) -> _Walk:
         used_buffers = {a.loc.buffer for s in steps for a in s.args}
         buffers = [b for b in buffers if b.role != "weight" or b in used_buffers]
     dims = g.symbols
-    return _Walk(buffers, steps, outputs, dims)
+    return _Walk(buffers, steps, outputs, dims, paired_names)
 
 
 def _has_scratch(callee: "Callee | None") -> bool:
@@ -614,10 +683,16 @@ def _scratch_bytes(bound: "Bound") -> int:
     return bound.spec.global_scratch * math.prod(bound.grid) * bound.spec.num_ctas
 
 
-def _name_buffers(buffers: "list[_Buffer]", outputs: "Sequence[_Buffer]", names: "Sequence[str] | None" = None) -> None:
+def _name_buffers(
+    buffers: "list[_Buffer]",
+    outputs: "Sequence[_Buffer]",
+    names: "Sequence[str] | None" = None,
+    paired_names: "Mapping[_Buffer, tuple[_Buffer, str]] | None" = None,
+) -> None:
     """Names: a parameter keeps its own, the returned values the names the graph gives them (``@tilefish.graph(outputs=...)``) or ``out0``, ``out1``,
     ... in the order the graph returns them, the rest ``t0``, ``t1``, ... in the order they are made, and the workspace ``workspace`` (a name that a
-    parameter or a returned value already has gets underscores)."""
+    parameter or a returned value already has gets underscores). Companion buffers of a block-scaled tensor inherit ``f"{parent.name}{suffix}"``."""
+    paired = paired_names or {}
     used = {b.name for b in buffers if b.name}
 
     def unique(base: str) -> str:
@@ -626,17 +701,26 @@ def _name_buffers(buffers: "list[_Buffer]", outputs: "Sequence[_Buffer]", names:
         used.add(base)
         return base
 
-    for i, b in enumerate(outputs):
-        b.name = unique(names[i] if names is not None else f"out{i}")
+    out_idx = 0
+    for b in outputs:
+        if b in paired:
+            continue
+        b.name = unique(names[out_idx] if names is not None else f"out{out_idx}")
+        out_idx += 1
     count = 0
     for b in buffers:
-        if b.name:
+        if b.name or b in paired:
             continue
         if b.role == "workspace":
             b.name = unique("workspace")
         else:
             b.name = unique(f"t{count}")
             count += 1
+    for b in buffers:
+        if b.name or b not in paired:
+            continue
+        parent, suffix = paired[b]
+        b.name = unique(f"{parent.name}{suffix}")
 
 
 _LEGACY_OUTPUT = re.compile(r"out(0|[1-9][0-9]*)\Z")
@@ -992,14 +1076,43 @@ def resolve_step(
         check_dim_constraints(dims)
         spec = select_spec(callee.name, callee.specs, dims)
         for q in extern.signature.params:  # a result is allocated by the callee's signature: the plan's buffer must be that
-            if q.kind == "tensor" and q.access == "out":
-                want = tuple(eval_dim(d, dims) for d in q.type.shape)  # type: ignore[union-attr]
+            if q.kind != "tensor":
+                continue
+            assert q.type is not None
+            if isinstance(q.type.dtype, BlockScaled):
+                fmt = q.type.dtype
+                logical = tuple(eval_dim(d, dims) for d in q.type.shape)
+                if any(v is None for v in logical):
+                    raise TilefishPlanError(f"{where}: cannot evaluate logical shape of block-scaled parameter '{q.name}'")
+                logical_ints = tuple(int(v) for v in logical)  # type: ignore[arg-type]
+                want_data = fmt.data_storage_shape(logical_ints)
+                want_scale = fmt.scale_storage_shape(logical_ints)
+                if infos[q.name].shape != want_data:
+                    raise TilefishPlanError(
+                        f"{where}: parameter '{q.name}' of '{callee.name}' has data storage shape {list(want_data)}, "
+                        f"but the buffer it is bound to has {list(infos[q.name].shape)}"
+                    )
+                sname = f"{q.name}__scale"
+                if infos[sname].shape != want_scale:
+                    raise TilefishPlanError(
+                        f"{where}: parameter '{sname}' of '{callee.name}' has scale storage shape {list(want_scale)}, "
+                        f"but the buffer it is bound to has {list(infos[sname].shape)}"
+                    )
+                if fmt.global_scale is not None:
+                    gname = f"{q.name}__global_scale"
+                    if infos[gname].shape != (1,):
+                        raise TilefishPlanError(
+                            f"{where}: parameter '{gname}' of '{callee.name}' has shape [1], "
+                            f"but the buffer it is bound to has {list(infos[gname].shape)}"
+                        )
+            elif q.access == "out":
+                want = tuple(eval_dim(d, dims) for d in q.type.shape)
                 if infos[q.name].shape != want:
                     raise TilefishPlanError(f"{where}: the result '{q.name}' of '{callee.name}' has shape {list(want)}, but the buffer it is bound to has {list(infos[q.name].shape)}")
         from .runtime import _finish_launch
 
         scalars, grid = _finish_launch(extern, spec, dims, infos, given)
-        written = frozenset(p.name for p in extern.signature.params if p.kind == "tensor" and p.access != "in")
+        written = frozenset(a.name for a in spec.args if a.kind in ("pointer", "tensordesc") and a.access != "in")
         aliases = {p.name: p.alias for p in extern.signature.params if p.alias is not None}
         return Bound(callee, spec, dims, scalars, grid, tuple(names), tuple(bindings), tuple(offsets), infos, written, aliases)
     except TilefishPreconditionError as e:
@@ -1350,7 +1463,7 @@ def plan(graph: Any, buckets: Any = None, *, reuse: bool = False, prune_weights:
     name = graph.graph.name
     prune = graph.prune_weights if prune_weights is None else prune_weights
     w = _walk(graph, prune_weights=prune)
-    _name_buffers(w.buffers, w.outputs, graph.output_names)
+    _name_buffers(w.buffers, w.outputs, graph.output_names, w.paired_names)
     dims, combos, is_explicit = _resolve_buckets(name, w.dims, buckets)
     by_name = {d.name: d for d in w.dims}
     # a copy of a view that is not dense at some bucket (a permutation, a column block: what a returned value, tilefish.copy or a store may be) is

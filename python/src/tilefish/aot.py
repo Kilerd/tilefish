@@ -983,6 +983,7 @@ def _tensordesc_arg(
     preconditions: "list[Precondition]",
     args: "list[ArgSpec]",
     note: Any,
+    slot: "int | None" = None,
 ) -> None:
     """The argument of a ``TensorDesc`` parameter: a ``tensordesc`` whose type is Triton's signature entry (with the shared layout of the tile for a
     Gluon kernel), with the pointer facts of its tensor (access, dtype, declared shape, a view's strides and offset), a pointer alignment of 16
@@ -1004,7 +1005,7 @@ def _tensordesc_arg(
         for s in t.strides:
             note(s)
         note(t.offset)
-    i = p.index
+    i = p.index if slot is None else slot
     preconditions.append(Precondition("pointer_alignment", arg=p.name, index=i, bytes=ALIGNMENT))
     for axis, d in enumerate(t.shape):
         if d.is_static:
@@ -1048,18 +1049,51 @@ def _build(op: ExternOp, mapping: dict[Dim, int], digest: str) -> CompileSpec:
                     f"({dims[d.name]} and {found}); a host binds a dimension by its name"
                 )
 
+    slot = 0
     for p in op.signature.params:
-        i = p.index
+        i = slot
         if p.kind == "tensor":
             t = p.type
             assert t is not None
             if isinstance(t.dtype, BlockScaled):
-                raise TilefishSpecError(
-                    f"extern op '{op.name}': parameter '{p.name}' is {t}; block-scaled tensors (data plus scale "
-                    "pointers) are not supported in AOT specs yet"
-                )
+                if p.tensor_map is not None or p.strided:
+                    raise TilefishSpecError(
+                        f"extern op '{op.name}': parameter '{p.name}' is {t}; block-scaled tensors cannot be strided or TMA descriptors"
+                    )
+                for d in t.shape:
+                    note(d)
+                for buf_name, buf_dtype, buf_shape_expr in t.dtype.buffer_specs(p.name, t.shape):
+                    ptr = buf_dtype.triton_ptr
+                    signature[buf_name] = ptr
+                    aligned_bytes = max(1, buf_dtype.bits // 8) if p.unaligned else ALIGNMENT
+                    if not p.unaligned:
+                        attrs[(slot,)] = [["tt.divisibility", ALIGNMENT]]
+                    preconditions.append(Precondition("pointer_alignment", arg=buf_name, index=slot, bytes=aligned_bytes))
+                    for axis, d in enumerate(buf_shape_expr):
+                        df = d.folded()
+                        if df.is_static:
+                            preconditions.append(Precondition("static_size", arg=buf_name, index=slot, axis=axis, value=df.value))
+                        note(d)
+                    shape = tuple(str(d.subst(mapping).folded()) for d in buf_shape_expr)
+                    shape_dims = tuple(_shape_entry(d) for d in buf_shape_expr)
+                    args.append(
+                        ArgSpec(
+                            slot,
+                            buf_name,
+                            "pointer",
+                            ptr,
+                            access=p.access,
+                            dtype=str(buf_dtype),
+                            shape=shape,
+                            shape_dims=shape_dims,
+                            alias=p.alias if buf_name == p.name else None,
+                        )
+                    )
+                    slot += 1
+                continue
             if p.tensor_map is not None:  # a TMA descriptor of the tensor: Triton's ``tensordesc<...>`` parameter
-                _tensordesc_arg(op, p, mapping, signature, preconditions, args, note)
+                _tensordesc_arg(op, p, mapping, signature, preconditions, args, note, slot=slot)
+                slot += 1
                 continue
             ptr = t.dtype.triton_ptr
             signature[p.name] = ptr
@@ -1113,6 +1147,7 @@ def _build(op: ExternOp, mapping: dict[Dim, int], digest: str) -> CompileSpec:
                     alias=p.alias,
                 )
             )
+            slot += 1
         elif p.kind == "dim":
             assert p.dim is not None
             scalar_type = stride_scalar_type(op, p) if p.stride_of is not None else dim_scalar_type(p)
@@ -1134,11 +1169,13 @@ def _build(op: ExternOp, mapping: dict[Dim, int], digest: str) -> CompileSpec:
                     stride_of=p.stride_of,
                 )
             )
+            slot += 1
         elif p.kind == "null":  # a pointer that every launch passes as null: no tensor, no attribute (nothing is loaded through it), no precondition
             assert p.null_dtype is not None
             ptr = p.null_dtype.triton_ptr
             signature[p.name] = ptr
             args.append(ArgSpec(i, p.name, "null", ptr, dtype=str(p.null_dtype)))
+            slot += 1
         elif op.binary is not None:  # a prebuilt binary has no constexprs: a const is a fixed argument of its C ABI, with its value
             assert p.const_dtype is not None
             ty = p.const_dtype.name
@@ -1147,6 +1184,7 @@ def _build(op: ExternOp, mapping: dict[Dim, int], digest: str) -> CompileSpec:
                 args.append(ArgSpec(i, p.name, "given", ty, dtype=ty))
             else:
                 args.append(ArgSpec(i, p.name, "fixed", ty, dtype=ty, value=p.default))
+            slot += 1
         else:
             assert p.default is not MISSING
             value = chosen_consts.get(p.name, p.default)
@@ -1160,6 +1198,7 @@ def _build(op: ExternOp, mapping: dict[Dim, int], digest: str) -> CompileSpec:
             constants[(i,)] = value
             dtype = None if p.const_dtype is None else str(p.const_dtype)  # the declared const[dtype], if any
             args.append(ArgSpec(i, p.name, "constexpr", "constexpr", dtype=dtype, value=value))
+            slot += 1
 
     for d, v in mapping.items():
         preconditions.append(Precondition("bucket", dim=d.name, value=v, buckets=d.buckets))

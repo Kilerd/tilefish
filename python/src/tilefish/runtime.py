@@ -586,7 +586,7 @@ def _finish_launch(
     check_dim_constraints(dims)
     check_scalar_ranges(spec, scalars)
     scalars.update(given_values(spec, given or {}))  # a fixed argument per call: an int of its type, any sign
-    written = {p.name for p in extern.signature.params if p.kind == "tensor" and p.access != "in"}
+    written = {a.name for a in spec.args if a.kind in ("pointer", "tensordesc") and a.access != "in"}
     check_no_alias(infos, written, {p.name: p.alias for p in extern.signature.params if p.alias is not None})
     check_spec_preconditions(spec, infos, scalars, dims)
     check_tensor_maps(spec, infos)
