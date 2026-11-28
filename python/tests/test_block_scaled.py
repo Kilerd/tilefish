@@ -208,3 +208,80 @@ def test_plan_returning_block_scaled_output_names_paired_outputs():
     assert p.outputs == ["q", "q__scale"]
     assert p.shape_of("q", M=64) == (64, 128)
     assert p.shape_of("q__scale", M=64) == (128, 4)
+
+
+def test_cublaslt_scaled_gemm_specs_validate_in_rust_and_plan_end_to_end():
+    from tilefish._library import library_specs, validate_entry
+
+    M = Dim("M", buckets=[64, 200])
+    mx8 = MXFP8.with_layout("cublaslt_128x4")
+    mx4 = MXFP4.with_layout("cublaslt_128x4")
+    nv4 = BlockScaled(e2m1, e4m3, 16, scale_layout="cublaslt_128x4")
+
+    # row_major scales are refused at declaration time for cublaslt.scaled_gemm.
+    with pytest.raises(TilefishDeclarationError, match="cublaslt_128x4"):
+        @tilefish.library("bad_row_major", acc=f32, impl="cublaslt.scaled_gemm")
+        def bad_rm(a: Tensor[M, 128, MXFP8], b: Tensor[256, 128, MXFP8]) -> Tensor[M, 256, tilefish.bf16]: ...
+
+    @tilefish.library("mm_mxfp8", acc=f32, impl="cublaslt.scaled_gemm")
+    def mm_mxfp8(a: Tensor[M, 128, mx8], b: Tensor[256, 128, mx8]) -> Tensor[M, 256, tilefish.bf16]: ...
+
+    @tilefish.library("mm_mxfp4", acc=f32, impl="cublaslt.scaled_gemm")
+    def mm_mxfp4(a: Tensor[M, 128, mx4], b: Tensor[256, 128, mx4]) -> Tensor[M, 256, tilefish.bf16]: ...
+
+    @tilefish.library("mm_nvfp4", acc=f32, impl="cublaslt.scaled_gemm")
+    def mm_nvfp4(a: Tensor[M, 144, nv4], b: Tensor[256, 144, nv4]) -> Tensor[M, 256, tilefish.bf16]: ...
+
+    @tilefish.library("mm_fp8", acc=f32, impl="cublaslt.scaled_gemm")
+    def mm_fp8(
+        a: Tensor[M, 128, e4m3],
+        a__scale: Tensor[1, f32],
+        b: Tensor[256, 128, e4m3],
+        b__scale: Tensor[1, f32],
+    ) -> Tensor[M, 256, tilefish.bf16]: ...
+
+    dummy_algo = "00" * 64
+    for op, want_mode, want_elem, want_scale_dt in (
+        (mm_mxfp8, "vec32_ue8m0", "e4m3", "u8"),
+        (mm_mxfp4, "vec32_ue8m0", "e2m1", "u8"),
+        (mm_nvfp4, "vec16_ue4m3", "e2m1", "e4m3"),
+        (mm_fp8, "scalar_32f", "e4m3", "f32"),
+    ):
+        specs = library_specs(op)
+        assert len(specs) == 2
+        for spec in specs:
+            entry = spec.entry(sm_count=148)
+            entry.update({"arch": "sm_103", "algo": dummy_algo, "cublaslt_version": 120804})
+            assert entry["scale_mode"] == want_mode
+            assert entry["dtypes"] == {
+                "a": want_elem,
+                "a__scale": want_scale_dt,
+                "b": want_elem,
+                "b__scale": want_scale_dt,
+                "out": "bf16",
+            }
+            # Validate through Rust single-source-of-truth validator!
+            validate_entry(entry, 0)
+
+    # Full end-to-end @tilefish.graph: quant_mxfp8 -> cublaslt.scaled_gemm(MXFP8) -> LaunchPlan!
+    @tilefish.extern(triton="q:quant_mx8", grid=lambda M: (M,))
+    def quant_mx8(x: Tensor[M, 128, tilefish.bf16], y: tilefish.Out[Tensor[M, 128, mx8]]): ...
+
+    @tilefish.graph(inputs=("x",), weights=("w",), outputs=("y",))
+    def mxfp8_linear(x: Tensor[M, 128, tilefish.bf16], w: Tensor[256, 128, mx8]) -> Tensor[M, 256, tilefish.bf16]:
+        xq = quant_mx8(x)
+        return mm_mxfp8(xq, w)
+
+    p = tilefish.plan(mxfp8_linear)
+    assert p.weights == ["w", "w__scale"]
+    s1 = p.steps(M=200)[1]
+    assert s1["kind"] == "library"
+    assert s1["entry"] == "mm_mxfp8.M200"
+    assert [(a["name"], a["binding"]) for a in s1["args"]] == [
+        ("a", "t0"),
+        ("a__scale", "t0__scale"),
+        ("b", "w"),
+        ("b__scale", "w__scale"),
+        ("out", "y"),
+    ]
+    assert "workspace" in s1

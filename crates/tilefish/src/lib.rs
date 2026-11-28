@@ -336,7 +336,7 @@ pub use launch_plan::{
 };
 pub use library::{
     AlgoSource, GemmEpilogue, GemmLayout, Heuristic, LibraryEntry, LibraryImpl, MatmulAccumulator, MatmulCanary,
-    MatmulContract, MatmulVerification,
+    MatmulContract, MatmulVerification, ScaleMode,
 };
 pub use manifest::{
     Access, BinarySource, CUTE_ADDRESS_LIMIT, Constexpr, CudaMath, DimInfo, Entry, EntryKind, FixedValue,

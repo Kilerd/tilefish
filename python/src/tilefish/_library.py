@@ -64,11 +64,14 @@ IMPLS = {IMPL_GEMM: False, IMPL_GEMM_BIAS: True}  # impl -> whether it has a bia
 # library's bytes under the pin (contract (iii)), each pin verified at the build against contract (ii) and recorded "measured-exact" or
 # "binary-defined", with a canary.
 IMPL_MATMUL = "cublaslt.matmul"
+IMPL_SCALED_GEMM = "cublaslt.scaled_gemm"
 MATMUL_EPILOGUES = ("none", "bias", "relu", "relu_bias")  # cuBLASLt's DEFAULT, BIAS, RELU, RELU_BIAS
 MATMUL_WITH_BIAS = ("bias", "relu_bias")
 MATMUL_DTYPES = ("bf16", "f16")  # of a and b, and of the result, a bias and c (the same type): an f32 accumulator, one rounding to it
 CONTRACTS = ("measured-exact", "binary-defined")  # what an entry's verification found (contract (iii) either way)
-CUBLASLT_IMPLS = (IMPL_GEMM, IMPL_GEMM_BIAS, IMPL_MATMUL)
+SCALE_MODES = ("scalar_32f", "vec16_ue4m3", "vec32_ue8m0")
+SCALED_OUT_DTYPES = ("bf16", "f16", "f32", "e4m3")
+CUBLASLT_IMPLS = (IMPL_GEMM, IMPL_GEMM_BIAS, IMPL_MATMUL, IMPL_SCALED_GEMM)
 
 
 def formula(epilogue: str, beta: int) -> str:
@@ -83,6 +86,8 @@ def formula(epilogue: str, beta: int) -> str:
 
 def bias_of(impl: str, epilogue: "str | None") -> bool:
     """Whether an entry of ``impl`` (with ``epilogue``, for ``cublaslt.matmul``) has a ``bias`` operand."""
+    if impl == IMPL_SCALED_GEMM:
+        return False
     return epilogue in MATMUL_WITH_BIAS if impl == IMPL_MATMUL else IMPLS[impl]
 DEFAULT_WORKSPACE_BYTES = 8_519_680  # torch's default CUBLAS_WORKSPACE_CONFIG (":4096:2:16:8": 4096 KiB * 2 + 16 KiB * 8)
 TORCH_LT_WORKSPACE_BYTES = 1_048_576  # torch's default CUBLASLT_WORKSPACE_SIZE (1024 KiB): the limit its addmm asks the heuristic under
@@ -357,6 +362,73 @@ def check_options(
     return None if algos is None else _check_tables(where, algos)
 
 
+def _scaled_sig_info(where: str, sig: "Signature", layout: str) -> "tuple[str, str, str, Any, Any]":
+    """Validate and inspect a ``cublaslt.scaled_gemm`` signature.
+
+    Returns ``(elem_name, scale_dtype_name, scale_mode, a_type, b_type)``.
+    Supports:
+    - Block-scaled (2 params): ``(a: Tensor[M, K, fmt], b: Tensor[N, K, fmt]) -> Tensor[M, N, D]`` where ``fmt`` is
+      ``MXFP8.with_layout("cublaslt_128x4")``, ``MXFP4.with_layout("cublaslt_128x4")``, or
+      ``BlockScaled(e2m1, e4m3, 16, scale_layout="cublaslt_128x4")``.
+    - Per-tensor FP8 (4 params): ``(a: Tensor[M, K, e4m3|e5m2], a__scale: Tensor[1, f32], b: Tensor[N, K, e4m3|e5m2], b__scale: Tensor[1, f32]) -> Tensor[M, N, D]``.
+    """
+    from .dtypes import BlockScaled, e2m1, e4m3, e5m2, ue8m0
+
+    params = list(sig.params)
+    if any(p.kind != "tensor" or p.access != "in" or p.strided or p.is_devscalar for p in params):
+        raise TilefishDeclarationError(f"{where}: {IMPL_SCALED_GEMM} takes contiguous input tensors only; got {sig}")
+    if len(sig.returns) != 1 or sig.tensor_outputs:
+        raise TilefishDeclarationError(f"{where}: {IMPL_SCALED_GEMM} returns exactly one tensor Tensor[M, N, D]")
+    out = sig.returns[0]
+    if out.rank != 2 or not out.contiguous or isinstance(out.dtype, BlockScaled) or out.dtype.name not in SCALED_OUT_DTYPES:
+        raise TilefishDeclarationError(
+            f"{where}: {IMPL_SCALED_GEMM} result must be a contiguous 2-D tensor of {list(SCALED_OUT_DTYPES)}, got {out}"
+        )
+    if len(params) == 2:
+        a, b = params[0].type, params[1].type
+        assert a is not None and b is not None
+        if not isinstance(a.dtype, BlockScaled) or not isinstance(b.dtype, BlockScaled) or a.dtype != b.dtype:
+            raise TilefishDeclarationError(
+                f"{where}: 2-argument {IMPL_SCALED_GEMM} requires matching BlockScaled operands (MXFP8 / MXFP4 / NVFP4), got {a} and {b}"
+            )
+        fmt = a.dtype
+        if fmt.scale_layout != "cublaslt_128x4":
+            raise TilefishDeclarationError(
+                f"{where}: {IMPL_SCALED_GEMM} requires scale_layout='cublaslt_128x4' (use .with_layout('cublaslt_128x4')), got {fmt}"
+            )
+        if fmt.global_scale is not None:
+            raise TilefishDeclarationError(
+                f"{where}: {IMPL_SCALED_GEMM} takes block-scale pointers directly (use BlockScaled(e2m1, e4m3, 16, scale_layout='cublaslt_128x4') without global_scale)"
+            )
+        if layout != "TN":
+            raise TilefishDeclarationError(f"{where}: block-scaled {IMPL_SCALED_GEMM} requires layout='TN', got {layout!r}")
+        if fmt.elem in (e4m3, e5m2, e2m1) and fmt.scale == ue8m0 and fmt.block == 32:
+            scale_mode, scale_dt = "vec32_ue8m0", "u8"
+        elif fmt.elem == e2m1 and fmt.scale == e4m3 and fmt.block == 16:
+            scale_mode, scale_dt = "vec16_ue4m3", "e4m3"
+        else:
+            raise TilefishDeclarationError(
+                f"{where}: unsupported cuBLASLt block-scaled format {fmt} (supported: MXFP8, MXFP4, or NVFP4 block=16 e4m3)"
+            )
+        return fmt.elem.name, scale_dt, scale_mode, a, b
+    if len(params) == 4:
+        a, a_s, b, b_s = (p.type for p in params)
+        assert a is not None and a_s is not None and b is not None and b_s is not None
+        if isinstance(a.dtype, BlockScaled) or isinstance(b.dtype, BlockScaled):
+            raise TilefishDeclarationError(f"{where}: 4-argument {IMPL_SCALED_GEMM} is for per-tensor FP8 (e4m3/e5m2) + f32 scales")
+        if a.dtype.name not in ("e4m3", "e5m2") or b.dtype.name != a.dtype.name:
+            raise TilefishDeclarationError(
+                f"{where}: per-tensor {IMPL_SCALED_GEMM} requires both a and b to be e4m3 or both e5m2, got {a} and {b}"
+            )
+        for s_label, st in (("a__scale", a_s), ("b__scale", b_s)):
+            if st.rank != 1 or not st.contiguous or st.dtype.name != "f32" or not (st.shape[0].is_static and st.shape[0].value == 1):
+                raise TilefishDeclarationError(f"{where}: {s_label} must be Tensor[1, f32], got {st}")
+        return a.dtype.name, "f32", "scalar_32f", a, b
+    raise TilefishDeclarationError(
+        f"{where}: {IMPL_SCALED_GEMM} takes either 2 BlockScaled tensors (a, b) or 4 per-tensor FP8 tensors (a, a__scale, b, b__scale); got {sig}"
+    )
+
+
 def check_declaration(
     name: str,
     impl: Any,
@@ -375,11 +447,32 @@ def check_declaration(
     (:func:`check_matmul_options`)."""
     where = f"library op '{name}'"
     if impl not in CUBLASLT_IMPLS:
-        raise TilefishDeclarationError(f"{where}: impl must be one of {sorted(IMPLS)}, got {impl!r}")
+        raise TilefishDeclarationError(f"{where}: impl must be one of {sorted(CUBLASLT_IMPLS)}, got {impl!r}")
     if acc is not None and getattr(acc, "name", None) != "f32":
         raise TilefishDeclarationError(f"{where}: {impl} accumulates in f32 (acc=f32), got acc={acc!r}")
     if isinstance(workspace_bytes, bool) or not isinstance(workspace_bytes, int) or not 1 <= workspace_bytes <= MAX_WORKSPACE_BYTES:
         raise TilefishDeclarationError(f"{where}: workspace_bytes must be an int from 1 to 2**40, got {workspace_bytes!r}")
+    if impl == IMPL_SCALED_GEMM:
+        if allow_bf16_reduction or allow_f16_reduction or allow_f32_reduction:
+            raise TilefishDeclarationError(f"{where}: {IMPL_SCALED_GEMM} does not take allow_*_reduction flags")
+        _, _, _, a, b = _scaled_sig_info(where, sig, layout)
+        out = sig.returns[0]
+        for label, t in (("a", a), ("b", b)):
+            if t.rank != 2 or not t.contiguous:
+                raise TilefishDeclarationError(f"{where}: {label} must be a contiguous tensor of rank 2, got {t}")
+        m, k = (a.shape[0], a.shape[1]) if layout[1] == "N" else (a.shape[1], a.shape[0])
+        n, b_k = (b.shape[0], b.shape[1]) if layout[0] == "T" else (b.shape[1], b.shape[0])
+        if b_k != k:
+            raise TilefishDeclarationError(f"{where}: a and b K dimensions must match ({k} vs {b_k})")
+        if tuple(out.shape) != (m, n):
+            raise TilefishDeclarationError(f"{where}: the result must be [M, N] = [{m}, {n}], got {out}")
+        for label, d in (("M", m), ("N", n), ("K", k)):
+            loose = sorted(f.name for f in d.free_dims() if not f.buckets)
+            if loose:
+                raise TilefishDeclarationError(
+                    f"{where}: {label} = {d} depends on the dynamic dimension {', '.join(loose)} without buckets; give it Dim(name, buckets=[...]) or a static value"
+                )
+        return
     matmul = impl == IMPL_MATMUL
     bias = bias_of(impl, epilogue)
     with_c = matmul and beta == 1
@@ -492,7 +585,8 @@ def _mnk_exprs(op: "LibraryOp") -> "tuple[DimExpr, DimExpr, DimExpr]":
     layout = layout_of(op)
     a_shape = sig.params[0].type.shape  # type: ignore[union-attr]
     m_expr, k_expr = (a_shape[0], a_shape[1]) if layout[1] == "N" else (a_shape[1], a_shape[0])
-    b_shape = sig.params[1].type.shape  # type: ignore[union-attr]
+    b_idx = 2 if op.impl == IMPL_SCALED_GEMM and len(sig.params) == 4 else 1
+    b_shape = sig.params[b_idx].type.shape  # type: ignore[union-attr]
     n_expr = b_shape[0] if layout[0] == "T" else b_shape[1]
     return m_expr, n_expr, k_expr
 
@@ -502,6 +596,9 @@ def form_of(op: "LibraryOp") -> Any:
     from ._cublaslt import Form
 
     sig = op.signature
+    if op.impl == IMPL_SCALED_GEMM:
+        elem_name, _, scale_mode, _, _ = _scaled_sig_info(f"library op '{op.name}'", sig, layout_of(op))
+        return Form(elem_name, sig.returns[0].dtype.name, layout_of(op), scale_mode=scale_mode)  # type: ignore[union-attr]
     return Form(sig.params[0].type.dtype.name, sig.returns[0].dtype.name, layout_of(op))  # type: ignore[union-attr]
 
 
@@ -527,14 +624,16 @@ def _canonical(op: "LibraryOp") -> "dict[str, Any]":
     ``"torch"``, the opt-in to split-K partial sums in the output type, imported algorithms: the rows of each table that the declaration uses, the
     layout ``NN``) are keys only then, so the digest of a declaration without them is the one tilefish 0.0.4 computed. (The types of the operands
     and of the result are in the signature, which is always there.)"""
-    from .aot import _canonical_dim
+    from .aot import _canonical_dim, _canonical_dtype
+    from .dtypes import BlockScaled
 
     sig = op.signature
     params = []
     for p in sig.params:
         t = p.type
         assert t is not None
-        params.append({"name": p.name, "dtype": t.dtype.name, "shape": [_canonical_dim(d) for d in t.shape]})  # type: ignore[union-attr]
+        dt_val: Any = _canonical_dtype(t.dtype) if isinstance(t.dtype, BlockScaled) else t.dtype.name
+        params.append({"name": p.name, "dtype": dt_val, "shape": [_canonical_dim(d) for d in t.shape]})
     out = {
         "format": DIGEST_FORMAT,
         "op": op.name,
@@ -544,6 +643,9 @@ def _canonical(op: "LibraryOp") -> "dict[str, Any]":
         "params": params,
         "returns": [{"dtype": r.dtype.name, "shape": [_canonical_dim(d) for d in r.shape]} for r in sig.returns],  # type: ignore[union-attr]
     }
+    if op.impl == IMPL_SCALED_GEMM:
+        _, _, scale_mode, _, _ = _scaled_sig_info(f"library op '{op.name}'", sig, layout_of(op))
+        out["scale_mode"] = scale_mode
     if getattr(op, "heuristic", "tilefish") != "tilefish":
         out["heuristic"] = op.heuristic
     if getattr(op, "allow_bf16_reduction", False):
@@ -619,6 +721,8 @@ class LibrarySpec:
     beta: int = 0  # of a cublaslt.matmul: 1 when it reads c (out = epilogue(acc + c))
     canary: bool = False  # whether export records a canary (a cublaslt.matmul's declaration: on by default)
     contract: "str | None" = None  # "measured-exact": a pin that is not is refused at the build; None: either is recorded
+    scale_mode: "str | None" = None  # of a cublaslt.scaled_gemm ("scalar_32f" | "vec16_ue4m3" | "vec32_ue8m0")
+    scale_dtype: "str | None" = None  # physical buffer dtype of a__scale / b__scale ("f32" | "e4m3" | "u8")
 
     @property
     def bias(self) -> bool:
@@ -630,6 +734,11 @@ class LibrarySpec:
         return self.impl == IMPL_MATMUL
 
     @property
+    def scaled(self) -> bool:
+        """Whether the spec is a ``cublaslt.scaled_gemm``."""
+        return self.impl == IMPL_SCALED_GEMM
+
+    @property
     def call_epilogue(self) -> "str | None":
         """The ``epilogue=`` the binding is called with: the declaration's for a ``cublaslt.matmul``, ``None`` (by the bias) for the others."""
         return self.epilogue if self.matmul else None
@@ -639,7 +748,7 @@ class LibrarySpec:
         """The :class:`tilefish._cublaslt.Form`: the types and the layout."""
         from ._cublaslt import Form
 
-        return Form(self.dtype, self.out_dtype, self.layout)
+        return Form(self.dtype, self.out_dtype, self.layout, scale_mode=self.scale_mode)
 
     @property
     def opt_ins(self) -> "dict[str, bool]":
@@ -663,14 +772,25 @@ class LibrarySpec:
         """The fields of the library entry that the declaration and the SM count of the device determine (a replay checks the manifest's entry
         against them); the build adds ``arch``, ``algo`` and ``cublaslt_version`` (and, for a ``cublaslt.matmul``, ``contract``, ``verification`` and
         ``canary``)."""
-        dtypes = {
-            "a": self.dtype,
-            "b": self.dtype,
-            **({"bias": self.out_dtype} if self.bias else {}),
-            **({"c": self.out_dtype} if self.beta else {}),
-            "out": self.out_dtype,
-        }
-        extra = {"beta": self.beta} if self.matmul else {}
+        if self.scaled:
+            assert self.scale_mode is not None and self.scale_dtype is not None
+            dtypes = {
+                "a": self.dtype,
+                "a__scale": self.scale_dtype,
+                "b": self.dtype,
+                "b__scale": self.scale_dtype,
+                "out": self.out_dtype,
+            }
+            extra: "dict[str, Any]" = {"scale_mode": self.scale_mode}
+        else:
+            dtypes = {
+                "a": self.dtype,
+                "b": self.dtype,
+                **({"bias": self.out_dtype} if self.bias else {}),
+                **({"c": self.out_dtype} if self.beta else {}),
+                "out": self.out_dtype,
+            }
+            extra = {"beta": self.beta} if self.matmul else {}
         return {
             "stem": self.stem,
             "op": self.op,
@@ -751,30 +871,58 @@ def library_specs(op: "LibraryOp") -> "list[LibrarySpec]":
                         f"({table[f.name]} and {found})"
                     )
 
+        from .dtypes import BlockScaled
+
         params: "list[dict[str, Any]]" = []
         pres: "list[Any]" = []
-        for i, (name, t, access) in enumerate(tensors):
+        slot = 0
+        for name, t, access in tensors:
             assert t is not None
             for d in t.shape:
                 note(d)
-            params.append(
-                {
-                    "index": i,
-                    "name": name,
-                    "kind": "pointer",
-                    "dtype": t.dtype.name,  # type: ignore[union-attr]
-                    "access": access,
-                    "shape": [_shape_entry(d) for d in t.shape],
-                }
-            )
-            pres.append(Precondition("pointer_alignment", arg=name, index=i, bytes=ALIGNMENT))
-            for axis, d in enumerate(t.shape):
-                if d.is_static:
-                    pres.append(Precondition("static_size", arg=name, index=i, axis=axis, value=d.folded().value))
+            if isinstance(t.dtype, BlockScaled):
+                for buf_name, buf_dt, buf_shape in t.dtype.buffer_specs(name, t.shape):
+                    for d in buf_shape:
+                        note(d)
+                    params.append(
+                        {
+                            "index": slot,
+                            "name": buf_name,
+                            "kind": "pointer",
+                            "dtype": buf_dt.name,
+                            "access": access,
+                            "shape": [_shape_entry(d) for d in buf_shape],
+                        }
+                    )
+                    pres.append(Precondition("pointer_alignment", arg=buf_name, index=slot, bytes=ALIGNMENT))
+                    for axis, d in enumerate(buf_shape):
+                        df = d.folded()
+                        if df.is_static:
+                            pres.append(Precondition("static_size", arg=buf_name, index=slot, axis=axis, value=df.value))
+                    slot += 1
+            else:
+                params.append(
+                    {
+                        "index": slot,
+                        "name": name,
+                        "kind": "pointer",
+                        "dtype": t.dtype.name,  # type: ignore[union-attr]
+                        "access": access,
+                        "shape": [_shape_entry(d) for d in t.shape],
+                    }
+                )
+                pres.append(Precondition("pointer_alignment", arg=name, index=slot, bytes=ALIGNMENT))
+                for axis, d in enumerate(t.shape):
+                    if d.is_static:
+                        pres.append(Precondition("static_size", arg=name, index=slot, axis=axis, value=d.folded().value))
+                slot += 1
         for d, v in mapping.items():
             pres.append(Precondition("bucket", dim=d.name, value=v, buckets=d.buckets))
             table[d.name]["bucket"] = v
         stem = op.name + "".join(f".{d.name}{v}" for d, v in mapping.items())
+        scale_dtype = None
+        if op.impl == IMPL_SCALED_GEMM:
+            _, scale_dtype, _, _, _ = _scaled_sig_info(f"library op '{op.name}'", sig, layout_of(op))
         specs.append(
             LibrarySpec(
                 stem=stem,
@@ -803,6 +951,8 @@ def library_specs(op: "LibraryOp") -> "list[LibrarySpec]":
                 beta=getattr(op, "beta", 0) if op.impl == IMPL_MATMUL else 0,
                 canary=bool(getattr(op, "canary", False)) if op.impl == IMPL_MATMUL else False,
                 contract=getattr(op, "contract", None) if op.impl == IMPL_MATMUL else None,
+                scale_mode=form.scale_mode,
+                scale_dtype=scale_dtype,
             )
         )
     return specs
@@ -1075,6 +1225,8 @@ def run_gemm_ptrs(
     device_index: int,
     workspace_ptr: "int | None" = None,
     c_ptr: "int | None" = None,
+    a_scale_ptr: "int | None" = None,
+    b_scale_ptr: "int | None" = None,
 ) -> None:
     """:func:`run_gemm` on device addresses. With ``workspace_ptr`` (``spec.workspace_bytes`` bytes, 256-byte aligned: a buffer of a launch plan's
     arena) the workspace is that memory and the call allocates nothing; without it the workspace comes from torch's caching allocator. ``c_ptr`` is
@@ -1100,6 +1252,7 @@ def run_gemm_ptrs(
         sm_count_target=spec.sm_count_target,
         **spec.opt_ins,
         **({"epilogue": spec.epilogue, "c_ptr": c_ptr} if spec.matmul else {}),
+        **({"a_scale_ptr": a_scale_ptr, "b_scale_ptr": b_scale_ptr} if spec.scaled else {}),
     )
 
 

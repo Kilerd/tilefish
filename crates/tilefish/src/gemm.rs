@@ -32,11 +32,14 @@ use std::sync::{Arc, Weak};
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 
 use crate::error::{Error, PreconditionKind, Result};
-use crate::ffi::cublaslt::{self, Algo, AlgoConfig, Handle};
+use crate::ffi::cublaslt::{self, Algo, AlgoConfig, Handle, ScalePointers};
 use crate::kernel::Arch;
-use crate::library::{GemmEpilogue, GemmForm, GemmLayout, LibraryEntry, LibraryImpl, MatmulCanary, MatmulContract};
+use crate::library::{
+    GemmEpilogue, GemmForm, GemmLayout, LibraryEntry, LibraryImpl, MatmulCanary, MatmulContract, ScaleMode,
+};
 use crate::manifest::{Access, Manifest};
 use crate::plan::{DeviceInfo, Plan};
+use crate::quant::ScalarFormat;
 use crate::tensor::{DType, TensorArg};
 
 /// The alignment of the workspace pointer (cuBLASLt asks for 16 bytes at least, and recommends 256: cudarc's allocations are).
@@ -127,6 +130,8 @@ pub struct Gemm {
 pub(crate) struct Call {
     pub a: u64,
     pub b: u64,
+    pub a_scale: Option<u64>,
+    pub b_scale: Option<u64>,
     pub bias: Option<u64>,
     /// `c` of a `cublaslt.matmul` with `beta` 1.
     pub c: Option<u64>,
@@ -454,6 +459,7 @@ fn load(entry: &LibraryEntry, ctx: &Arc<CudaContext>) -> Result<LoadedGemm> {
     let form = entry.form();
     vet(&handle, &algo, &who, entry.allows_output_type_reduction(), entry.epilogue, &form)?;
     // the bias pointer the check is given: a 16-byte aligned dummy (what Python's check gives), never read
+    let scales = entry.scale_mode.map(|_| ScalePointers { a_scale: 16, b_scale: 16 });
     let problem = cublaslt::Problem::new(
         entry.m,
         entry.n,
@@ -462,6 +468,7 @@ fn load(entry: &LibraryEntry, ctx: &Arc<CudaContext>) -> Result<LoadedGemm> {
         entry.has_bias().then_some(16),
         &form,
         entry.sm_count_target,
+        scales,
     )?;
     let what = problem_words(entry);
     let checked = cublaslt::check(&handle, &problem, &algo)
@@ -588,7 +595,8 @@ impl LoadedGemm {
             }
             let address = |tag: u8| pointers.iter().find(|(t, _, _)| *t == tag).map(|(_, _, (ptr, _))| *ptr);
             let (a, b) = (address(0).expect("a"), address(1).expect("b"));
-            let problem = cublaslt::Problem::new(m, n, k, self.epilogue, address(2), &self.form, self.sm_count_target)?;
+            let problem =
+                cublaslt::Problem::new(m, n, k, self.epilogue, address(2), &self.form, self.sm_count_target, None)?;
             let addresses = cublaslt::Addresses {
                 a,
                 b,
@@ -773,6 +781,8 @@ impl Gemm {
             bias: loaded.epilogue.has_bias(),
             has_c: loaded.has_c,
             layout: loaded.form.layout,
+            elem_format: loaded.form.elem,
+            scale_mode: loaded.form.scale_mode,
             required: loaded.required,
             workspace_bytes: loaded.workspace_bytes,
         }
@@ -827,6 +837,8 @@ pub(crate) struct Checks<'a> {
     /// Whether the call has `c` (`beta` 1).
     has_c: bool,
     layout: GemmLayout,
+    elem_format: ScalarFormat,
+    scale_mode: Option<ScaleMode>,
     /// What the library says the algorithm needs for the problem.
     required: usize,
     workspace_bytes: u64,
@@ -851,16 +863,28 @@ impl Checks<'_> {
         self.plan.prepare(operand_args, Some(self.device))?;
         // (the entry's shapes agree with m, n, k, and its dimensions are bucketed to them: a defense for the memory the library reads)
         let (m, n) = (self.m as usize, self.n as usize);
-        let a_shape = self.layout.a_shape(self.m, self.k).map(|d| d as usize).to_vec();
-        let b_shape = self.layout.b_shape(self.n, self.k).map(|d| d as usize).to_vec();
-        let mut wanted: Vec<Vec<usize>> = vec![a_shape.clone(), b_shape.clone()];
-        if self.bias {
-            wanted.push(vec![n]);
+        let mut a_shape = self.layout.a_shape(self.m, self.k).map(|d| d as usize).to_vec();
+        let mut b_shape = self.layout.b_shape(self.n, self.k).map(|d| d as usize).to_vec();
+        let epb = self.elem_format.elems_per_byte();
+        if epb > 1 {
+            *a_shape.last_mut().unwrap() /= epb;
+            *b_shape.last_mut().unwrap() /= epb;
         }
-        if self.has_c {
-            wanted.push(vec![m, n]);
-        }
-        wanted.push(vec![m, n]);
+        let wanted: Vec<Vec<usize>> = if let Some(mode) = self.scale_mode {
+            let a_scale_shape = mode.scale_shape(self.m, self.k).into_iter().map(|d| d as usize).collect();
+            let b_scale_shape = mode.scale_shape(self.n, self.k).into_iter().map(|d| d as usize).collect();
+            vec![a_shape.clone(), a_scale_shape, b_shape.clone(), b_scale_shape, vec![m, n]]
+        } else {
+            let mut w: Vec<Vec<usize>> = vec![a_shape.clone(), b_shape.clone()];
+            if self.bias {
+                w.push(vec![n]);
+            }
+            if self.has_c {
+                w.push(vec![m, n]);
+            }
+            w.push(vec![m, n]);
+            w
+        };
         for (arg, want) in operand_args.iter().zip(&wanted) {
             if arg.shape() != want.as_slice() {
                 return Err(Error::precondition(
@@ -887,13 +911,28 @@ impl Checks<'_> {
             self.workspace_bytes,
             &format!("the pinned algorithm of '{stem}'"),
         )?;
-        // a, b, [bias], [c], out
         let address = |i: usize| operand_args[i].ptr;
-        let (a, b) = (address(0), address(1));
-        let bias = self.bias.then(|| address(2));
-        let c = self.has_c.then(|| address(2 + usize::from(self.bias)));
-        let out = address(operands - 1);
-        Ok(Call { a, b, bias, c, out, workspace: if self.required == 0 { 0 } else { workspace.ptr } })
+        let ws = if self.required == 0 { 0 } else { workspace.ptr };
+        if self.scale_mode.is_some() {
+            // a, a__scale, b, b__scale, out
+            Ok(Call {
+                a: address(0),
+                a_scale: Some(address(1)),
+                b: address(2),
+                b_scale: Some(address(3)),
+                bias: None,
+                c: None,
+                out: address(4),
+                workspace: ws,
+            })
+        } else {
+            // a, b, [bias], [c], out
+            let (a, b) = (address(0), address(1));
+            let bias = self.bias.then(|| address(2));
+            let c = self.has_c.then(|| address(2 + usize::from(self.bias)));
+            let out = address(operands - 1);
+            Ok(Call { a, b, a_scale: None, b_scale: None, bias, c, out, workspace: ws })
+        }
     }
 }
 
@@ -1054,6 +1093,8 @@ mod tests {
             bias: entry.has_bias(),
             has_c: entry.has_c(),
             layout: entry.layout,
+            elem_format: entry.elem_format,
+            scale_mode: entry.scale_mode,
             required,
             workspace_bytes: entry.workspace_bytes,
         }
@@ -1437,7 +1478,7 @@ mod tests {
     /// with f32 partial sums, as `cublaslt.gemm` does.
     #[test]
     fn every_epilogue_but_none_has_no_split_k_unless_the_entry_opts_in() {
-        let f16 = GemmForm { dtype: DType::F16, out: DType::F16, layout: GemmLayout::Tn };
+        let f16 = GemmForm::plain(DType::F16, DType::F16, GemmLayout::Tn);
         for (epilogue, form, out, opt_in) in [
             (GemmEpilogue::Relu, GemmForm::DEFAULT, "bf16", "allow_bf16_reduction"),
             (GemmEpilogue::ReluBias, f16, "f16", "allow_f16_reduction"),
@@ -1622,7 +1663,7 @@ mod tests {
     /// The rule in the words of the form, as Python's `reduction_problem` says them for f16 operands and for an f32 result.
     #[test]
     fn the_reduction_rule_speaks_of_the_output_type_and_the_opt_in_of_the_operands() {
-        let f16 = GemmForm { dtype: DType::F16, out: DType::F16, layout: GemmLayout::Nn };
+        let f16 = GemmForm::plain(DType::F16, DType::F16, GemmLayout::Nn);
         assert_eq!(
             reduction_problem(4, REDUCTION_OUTPUT_TYPE, false, GemmEpilogue::None, &f16).unwrap(),
             "reduction scheme 4 adds the split-K partial sums in f16, which rounds more than once (only no split-K, 0, and f32 partial sums, 2, \
@@ -1634,7 +1675,7 @@ mod tests {
                 && biased.ends_with("opts in with allow_f16_reduction=True"),
             "{biased}"
         );
-        let f32_out = GemmForm { dtype: DType::F16, out: DType::F32, layout: GemmLayout::Tn };
+        let f32_out = GemmForm::plain(DType::F16, DType::F32, GemmLayout::Tn);
         assert_eq!(
             reduction_problem(4, REDUCTION_INPLACE, false, GemmEpilogue::None, &f32_out).unwrap(),
             "reduction scheme 1 adds the split-K partial sums in the output (f32), not in a workspace of the compute type (only no split-K, 0, \
@@ -1654,7 +1695,7 @@ mod tests {
     /// `CUBLAS_COMPUTE_32F` encoded as itself and, where the flags are reported, f32 inputs.
     #[test]
     fn f32_operands_are_multiplied_as_f32_and_tf32_or_an_emulation_is_refused() {
-        let f32_tn = GemmForm { dtype: DType::F32, out: DType::F32, layout: GemmLayout::Tn };
+        let f32_tn = GemmForm::plain(DType::F32, DType::F32, GemmLayout::Tn);
         let (fma_f32, hmma_tf32, fma_tf32) = (0x80201u64, 0x40202u64, 0x40201u64);
         assert!(numerics_problems(fma_f32, COMPUTE_32F, &f32_tn).is_empty());
         assert!(
@@ -1717,5 +1758,83 @@ mod tests {
             e.to_string(),
             "'gemm_1024_1024.M32': an operand has shape [1024, 1024], but the problem is a [32, 1024] by [1024, 2048] GEMM"
         );
+    }
+
+    #[test]
+    fn a_call_of_a_scaled_gemm_checks_128x4_scales_and_extracts_scale_pointers() {
+        let json = serde_json::json!({
+            "stem": "mm_nvfp4.M200",
+            "op": "mm_nvfp4",
+            "arch": "sm_103",
+            "impl": "cublaslt.scaled_gemm",
+            "scale_mode": "vec16_ue4m3",
+            "abi": {
+                "params": [
+                    {"index": 0, "name": "a", "kind": "pointer", "dtype": "u8", "access": "in", "shape": ["M", 72]},
+                    {"index": 1, "name": "a__scale", "kind": "pointer", "dtype": "e4m3", "access": "in", "shape": ["128*cdiv(M, 128)", 12]},
+                    {"index": 2, "name": "b", "kind": "pointer", "dtype": "u8", "access": "in", "shape": [256, 72]},
+                    {"index": 3, "name": "b__scale", "kind": "pointer", "dtype": "e4m3", "access": "in", "shape": [256, 12]},
+                    {"index": 4, "name": "out", "kind": "pointer", "dtype": "bf16", "access": "out", "shape": ["M", 256]}
+                ]
+            },
+            "buckets": {"M": 200},
+            "dims": {"M": {"buckets": [64, 200], "bucket": 200}},
+            "preconditions": [
+                {"kind": "pointer_alignment", "arg": "a", "index": 0, "bytes": 16},
+                {"kind": "static_size", "arg": "a", "index": 0, "axis": 1, "value": 72},
+                {"kind": "pointer_alignment", "arg": "a__scale", "index": 1, "bytes": 16},
+                {"kind": "static_size", "arg": "a__scale", "index": 1, "axis": 1, "value": 12},
+                {"kind": "pointer_alignment", "arg": "b", "index": 2, "bytes": 16},
+                {"kind": "static_size", "arg": "b", "index": 2, "axis": 0, "value": 256},
+                {"kind": "static_size", "arg": "b", "index": 2, "axis": 1, "value": 72},
+                {"kind": "pointer_alignment", "arg": "b__scale", "index": 3, "bytes": 16},
+                {"kind": "static_size", "arg": "b__scale", "index": 3, "axis": 0, "value": 256},
+                {"kind": "static_size", "arg": "b__scale", "index": 3, "axis": 1, "value": 12},
+                {"kind": "pointer_alignment", "arg": "out", "index": 4, "bytes": 16},
+                {"kind": "static_size", "arg": "out", "index": 4, "axis": 1, "value": 256},
+                {"kind": "bucket", "dim": "M", "value": 200, "buckets": [64, 200]}
+            ],
+            "dtypes": {"a": "e2m1", "a__scale": "e4m3", "b": "e2m1", "b__scale": "e4m3", "out": "bf16"},
+            "compute_type": "CUBLAS_COMPUTE_32F",
+            "scale_type": "CUDA_R_32F",
+            "transa": "T",
+            "transb": "N",
+            "m": 200,
+            "n": 256,
+            "k": 144,
+            "lda": 144,
+            "ldb": 144,
+            "ldc": 256,
+            "ldd": 256,
+            "epilogue": "none",
+            "workspace_bytes": 1048576,
+            "algo": "00".repeat(64),
+            "cublaslt_version": 120804,
+            "sm_count": 148,
+            "declaration_digest": "a".repeat(64)
+        });
+        let raw: crate::library::RawLibrary = serde_json::from_value(json).unwrap();
+        let entry = LibraryEntry::from_raw(raw, 0).unwrap();
+        assert_eq!(entry.implementation, LibraryImpl::ScaledGemm);
+        assert_eq!(entry.scale_mode, Some(ScaleMode::Vec16Ue4m3));
+        assert_eq!(entry.elem_format, ScalarFormat::E2M1);
+        assert_eq!(entry.dtype, DType::U8);
+
+        let plan = Plan::for_library(&entry).unwrap();
+        let chk = checks(&entry, &plan, 4096);
+        let a = TensorArg::new(region(0x7000_0000_0000, 200 * 72, 0), &[200, 72], DType::U8, Access::In).unwrap();
+        let a_s = TensorArg::new(region(0x7000_0010_0000, 256 * 12, 0), &[256, 12], DType::E4m3, Access::In).unwrap();
+        let b = TensorArg::new(region(0x7000_0020_0000, 256 * 72, 0), &[256, 72], DType::U8, Access::In).unwrap();
+        let b_s = TensorArg::new(region(0x7000_0030_0000, 256 * 12, 0), &[256, 12], DType::E4m3, Access::In).unwrap();
+        let out =
+            TensorArg::new(region(0x7000_0040_0000, 200 * 256 * 2, 0), &[200, 256], DType::Bf16, Access::Out).unwrap();
+        let ws = TensorArg::new(region(0x7000_0050_0000, 4096, 0), &[4096], DType::U8, Access::Out).unwrap();
+        let call = chk.check_call(&[a, a_s, b, b_s, out, ws]).unwrap();
+        assert_eq!(call.a, 0x7000_0000_0000);
+        assert_eq!(call.a_scale, Some(0x7000_0010_0000));
+        assert_eq!(call.b, 0x7000_0020_0000);
+        assert_eq!(call.b_scale, Some(0x7000_0030_0000));
+        assert_eq!(call.out, 0x7000_0040_0000);
+        assert_eq!(call.workspace, 0x7000_0050_0000);
     }
 }

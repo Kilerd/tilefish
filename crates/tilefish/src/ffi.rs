@@ -916,8 +916,12 @@ impl Gemm {
     pub(crate) unsafe fn run(&self, stream: sys::CUstream, call: &Call) -> Result<()> {
         let engine = self.engine();
         let [m, n, k] = engine.sizes;
+        let scales = match (call.a_scale, call.b_scale) {
+            (Some(a_scale), Some(b_scale)) => Some(cublaslt::ScalePointers { a_scale, b_scale }),
+            _ => None,
+        };
         let problem =
-            cublaslt::Problem::new(m, n, k, engine.epilogue, call.bias, &engine.form, engine.sm_count_target)?;
+            cublaslt::Problem::new(m, n, k, engine.epilogue, call.bias, &engine.form, engine.sm_count_target, scales)?;
         let addresses =
             cublaslt::Addresses { a: call.a, b: call.b, c: call.c, out: call.out, workspace: call.workspace };
         // SAFETY: the contract of this function.

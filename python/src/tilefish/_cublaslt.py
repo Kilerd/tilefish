@@ -167,15 +167,46 @@ ALGO_COMPUTE_TYPE_OFFSET = 52
 CUDA_R_32F = 0
 CUDA_R_16F = 2
 CUDA_R_16BF = 14
-CUDA_TYPES = {"bf16": CUDA_R_16BF, "f16": CUDA_R_16F, "f32": CUDA_R_32F}  # tilefish's dtype -> cudaDataType_t
-CUDA_TYPE_NAMES = {"bf16": "CUDA_R_16BF", "f16": "CUDA_R_16F", "f32": "CUDA_R_32F"}
-# cublasLt.h, cublasLtMatmulDescAttributes_t (types: TRANSA/TRANSB/BIAS_DATA_TYPE/SM_COUNT_TARGET int32_t, EPILOGUE uint32_t, BIAS_POINTER const void*)
+CUDA_R_8F_E4M3 = 28
+CUDA_R_8F_E5M2 = 29
+CUDA_R_8F_UE8M0 = 30
+CUDA_R_4F_E2M1 = 33
+CUDA_TYPES = {
+    "bf16": CUDA_R_16BF,
+    "f16": CUDA_R_16F,
+    "f32": CUDA_R_32F,
+    "e4m3": CUDA_R_8F_E4M3,
+    "e5m2": CUDA_R_8F_E5M2,
+    "e2m1": CUDA_R_4F_E2M1,
+}  # tilefish's dtype -> cudaDataType_t
+CUDA_TYPE_NAMES = {
+    "bf16": "CUDA_R_16BF",
+    "f16": "CUDA_R_16F",
+    "f32": "CUDA_R_32F",
+    "e4m3": "CUDA_R_8F_E4M3",
+    "e5m2": "CUDA_R_8F_E5M2",
+    "e2m1": "CUDA_R_4F_E2M1",
+}
+# cublasLt.h, cublasLtMatmulDescAttributes_t
 CUBLASLT_MATMUL_DESC_TRANSA = 3
 CUBLASLT_MATMUL_DESC_TRANSB = 4
 CUBLASLT_MATMUL_DESC_EPILOGUE = 7
 CUBLASLT_MATMUL_DESC_BIAS_POINTER = 8
 CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET = 15
+CUBLASLT_MATMUL_DESC_A_SCALE_POINTER = 17
+CUBLASLT_MATMUL_DESC_B_SCALE_POINTER = 18
 CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE = 26
+CUBLASLT_MATMUL_DESC_A_SCALE_MODE = 31
+CUBLASLT_MATMUL_DESC_B_SCALE_MODE = 32
+# cublasLt.h, cublasLtMatmulMatrixScale_t
+CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F = 0
+CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 = 1
+CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0 = 2
+SCALE_MODES = {
+    "scalar_32f": CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F,
+    "vec16_ue4m3": CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
+    "vec32_ue8m0": CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0,
+}
 # The smallest SM count a pin may target: cuBLASLt 12.8.4 kills the process with SIGFPE inside cublasLtMatmulAlgoGetHeuristic for the targets 1 to
 # 7 (measured on sm_103), and 8 is the smallest partition a green context has there.
 MIN_SM_COUNT_TARGET = 8
@@ -219,6 +250,8 @@ BF16_REDUCTION_SCHEMES = (CUBLASLT_REDUCTION_SCHEME_INPLACE, CUBLASLT_REDUCTION_
 
 
 OPERAND_DTYPES = ("bf16", "f16", "f32")  # the types of A and B (both the same); f32 operands have an f32 result
+SCALED_OPERAND_DTYPES = ("e4m3", "e5m2", "e2m1")
+SCALED_OUT_DTYPES = ("bf16", "f16", "f32", "e4m3")
 # the transposes as cuBLASLt is called (transa, transb): B is [N, K] for a first T, [K, N] for a first N; A is [M, K] for a second N, [K, M] for a
 # second T (tilefish 0.0.5 had TN only, 0.0.6 added NN, then TT and NT)
 LAYOUTS = ("TN", "NN", "TT", "NT")
@@ -226,24 +259,39 @@ LAYOUTS = ("TN", "NN", "TT", "NT")
 
 @dataclass(frozen=True)
 class Form:
-    """What a GEMM is besides its sizes and its bias: the type of ``A`` and ``B`` (``dtype``, ``"bf16"``, ``"f16"`` or ``"f32"``), the type of ``C``
-    and ``D`` (``out``: ``dtype``, or ``"f32"``; ``"f32"`` for f32 operands; a bias has this type too) and the layout (``"TN"``: ``B`` is ``[N, K]``;
-    ``"NN"``: ``B`` is ``[K, N]``; ``"TT"`` and ``"NT"``: the same ``B``, and ``A`` is ``[K, M]``). The default is tilefish 0.0.5's only GEMM, bf16
-    in and out, ``TN``."""
+    """What a GEMM is besides its sizes and its bias: the type of ``A`` and ``B`` (``dtype``), the type of ``C`` and ``D`` (``out``), the
+    layout (``TN``, ``NN``, ``TT``, ``NT``), and optional ``scale_mode`` (``scalar_32f``, ``vec16_ue4m3``, ``vec32_ue8m0`` for scaled FP8/FP4)."""
 
     dtype: str = "bf16"
     out: str = "bf16"
     layout: str = "TN"
+    scale_mode: "str | None" = None
 
     def __post_init__(self) -> None:
+        if self.layout not in LAYOUTS:
+            raise TilefishRuntimeError(f"cuBLASLt matmul: the layout is one of {list(LAYOUTS)}, got {self.layout!r}")
+        if self.scale_mode is not None:
+            if self.scale_mode not in SCALE_MODES:
+                raise TilefishRuntimeError(f"cuBLASLt matmul: scale_mode must be one of {list(SCALE_MODES)}, got {self.scale_mode!r}")
+            if self.dtype not in SCALED_OPERAND_DTYPES:
+                raise TilefishRuntimeError(
+                    f"cuBLASLt matmul: scaled operands must be one of {list(SCALED_OPERAND_DTYPES)}, got {self.dtype!r}"
+                )
+            if self.scale_mode == "vec16_ue4m3" and self.dtype != "e2m1":
+                raise TilefishRuntimeError(f"cuBLASLt matmul: vec16_ue4m3 requires e2m1 operands, got {self.dtype!r}")
+            if self.scale_mode == "scalar_32f" and self.dtype == "e2m1":
+                raise TilefishRuntimeError("cuBLASLt matmul: e2m1 requires block scaling (vec16_ue4m3 or vec32_ue8m0)")
+            if self.out not in SCALED_OUT_DTYPES:
+                raise TilefishRuntimeError(
+                    f"cuBLASLt matmul: scaled result must be one of {list(SCALED_OUT_DTYPES)}, got {self.out!r}"
+                )
+            return
         if self.dtype not in OPERAND_DTYPES:
             raise TilefishRuntimeError(f"cuBLASLt matmul: the operands are one of {list(OPERAND_DTYPES)}, got {self.dtype!r}")
         if self.dtype == "f32" and self.out != "f32":
             raise TilefishRuntimeError(f"cuBLASLt matmul: the result of f32 operands is f32, got {self.out!r}")
         if self.out not in (self.dtype, "f32"):
             raise TilefishRuntimeError(f"cuBLASLt matmul: the result of {self.dtype} operands is {self.dtype} or f32, got {self.out!r}")
-        if self.layout not in LAYOUTS:
-            raise TilefishRuntimeError(f"cuBLASLt matmul: the layout is one of {list(LAYOUTS)}, got {self.layout!r}")
 
     @property
     def transa(self) -> int:
@@ -852,6 +900,8 @@ class _Problem:
         form: "Form | None" = None,
         sm_count_target: "int | None" = None,
         epilogue: "str | None" = None,
+        a_scale_ptr: int = 0,
+        b_scale_ptr: int = 0,
     ) -> None:
         self.lib = lib
         self.epilogue = name = _epilogue_of(bias, epilogue)  # "bias" with a bias, else "none", for gemm and gemm_bias
@@ -869,6 +919,15 @@ class _Problem:
             if bias:
                 self._set(CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, ctypes.c_int32(cd))  # the bias has the type of D (the only one the library takes)
                 self._set(CUBLASLT_MATMUL_DESC_BIAS_POINTER, ctypes.c_void_p(bias_ptr))
+            if form.scale_mode is not None:
+                # cuBLAS A operand = tilefish B, cuBLAS B operand = tilefish A.
+                a_ptr_s = b_scale_ptr or HEURISTIC_BIAS_POINTER
+                b_ptr_s = a_scale_ptr or HEURISTIC_BIAS_POINTER
+                self._set(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, ctypes.c_void_p(a_ptr_s))
+                self._set(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, ctypes.c_void_p(b_ptr_s))
+                raw_mode = ctypes.c_uint32(SCALE_MODES[form.scale_mode])
+                self._set(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, raw_mode)
+                self._set(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, raw_mode)
             if sm_count_target is not None:
                 self._set(CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET, ctypes.c_int32(sm_count_target))
             if form.layout[0] == "T":
@@ -1390,6 +1449,8 @@ def matmul(
     sm_count_target: "int | None" = None,
     epilogue: "str | None" = None,
     c_ptr: "int | None" = None,
+    a_scale_ptr: "int | None" = None,
+    b_scale_ptr: "int | None" = None,
 ) -> None:
     """``D[m, n] = A[m, k] @ B[n, k]^T (+ bias[n])`` (``B[k, n]`` for the layouts ``NN`` and ``NT``, ``A[k, m]`` for ``TT`` and ``NT``; the types of
     ``form``) with the pinned algorithm,
@@ -1435,7 +1496,13 @@ def matmul(
     lib = _lib()
     index = _device(device_index)
     handle = _handle(lib, index)
-    with _on_device(index), _Problem(lib, m, n, k, bias, bias_address, None, form, target, epilogue) as p:
+    a_scale = _check_pointer("a__scale", a_scale_ptr) if a_scale_ptr is not None else 0
+    b_scale = _check_pointer("b__scale", b_scale_ptr) if b_scale_ptr is not None else 0
+    if form.scale_mode is not None and (a_scale == 0 or b_scale == 0):
+        raise TilefishRuntimeError(f"cuBLASLt matmul: scaled GEMM ({form.scale_mode}) requires a_scale_ptr and b_scale_ptr")
+    with _on_device(index), _Problem(
+        lib, m, n, k, bias, bias_address, None, form, target, epilogue, a_scale_ptr=a_scale, b_scale_ptr=b_scale
+    ) as p:
         required = _check(lib, handle, index, p, algo_hex, budget, _what(m, n, k, bias, form, epilogue, int(c_ptr is not None)), allow)
         workspace = None
         address = given
