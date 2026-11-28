@@ -157,4 +157,32 @@ mod tests {
             assert!(matches!(GreenContext::split_with_remainder(0, 8).unwrap_err(), Error::Unsupported(_)));
         }
     }
+
+    #[test]
+    fn same_device_green_contexts_share_va_while_foreign_and_cross_device_do_not() {
+        let g0_a = 0xfeed_0001usize;
+        let g0_b = 0xfeed_0002usize;
+        let g1_a = 0xfeed_0003usize;
+        let foreign = 0xfeed_0004usize;
+        green::register_test_green_ctx(g0_a, 0);
+        green::register_test_green_ctx(g0_b, 0);
+        green::register_test_green_ctx(g1_a, 1);
+
+        // Identical context always shares VA.
+        assert!(green::contexts_share_va(0, foreign, foreign));
+        // Two green contexts on the same device share VA space.
+        assert!(green::contexts_share_va(0, g0_a, g0_b));
+        assert!(green::contexts_share_va(0, g0_b, g0_a));
+        // Green contexts on different devices do not share VA space.
+        assert!(!green::contexts_share_va(0, g0_a, g1_a));
+        assert!(!green::contexts_share_va(1, g0_a, g1_a));
+        // Unregistered legacy/foreign context on the same device is refused.
+        assert!(!green::contexts_share_va(0, g0_a, foreign));
+        assert!(!green::contexts_share_va(0, foreign, g0_a));
+
+        green::unregister_test_green_ctx(g0_a);
+        green::unregister_test_green_ctx(g0_b);
+        green::unregister_test_green_ctx(g1_a);
+        assert!(!green::contexts_share_va(0, g0_a, g0_b));
+    }
 }

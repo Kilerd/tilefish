@@ -4,16 +4,36 @@
 //! `cuDevSmResourceSplitByCount`, `cuDevResourceGenerateDesc`), creating and destroying the `CUgreenCtx` (`cuGreenCtxCreate`,
 //! `cuGreenCtxDestroy`), and deriving a `CUcontext` (`cuCtxFromGreenCtx`) wrapped in a cudarc [`CudaContext`].
 
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cudarc::driver::{CudaContext, result, sys};
 
 use crate::error::{Error, Result};
 
+/// Process-wide registry mapping each live `CUcontext` derived from a `tilefish::GreenContext` to its CUDA device ordinal.
+///
+/// Per the CUDA 12.4+ Driver API specification, every green context on device `d` shares the primary context's device virtual address space.
+/// Tracking green context handles here lets `contexts_share_va` soundly allow zero-copy sharing of immutable weights (and same-device
+/// buffers) between a device's primary context and its green contexts while still refusing legacy isolated `cuCtxCreate` contexts.
+fn green_registry() -> &'static Mutex<HashMap<usize, i32>> {
+    static REG: OnceLock<Mutex<HashMap<usize, i32>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_green(cu_ctx: usize, device_ordinal: i32) {
+    green_registry().lock().unwrap_or_else(|e| e.into_inner()).insert(cu_ctx, device_ordinal);
+}
+
+fn unregister_green(cu_ctx: usize) {
+    green_registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&cu_ctx);
+}
+
 /// Owned handle to a `CUgreenCtx` (`Send + Sync`).
 pub(crate) struct RawGreenContext {
     raw: sys::CUgreenCtx,
+    cu_ctx: usize,
 }
 
 impl std::fmt::Debug for RawGreenContext {
@@ -120,7 +140,11 @@ fn create_from_sm_resource(
         }
     };
 
-    Ok(GreenSplit { context, raw: RawGreenContext { raw: gctx }, sm_count, total_sm_count })
+    let cu_ctx_key = cu_ctx as usize;
+    let ordinal_i32 = i32::try_from(device_ordinal).unwrap_or(0);
+    register_green(cu_ctx_key, ordinal_i32);
+
+    Ok(GreenSplit { context, raw: RawGreenContext { raw: gctx, cu_ctx: cu_ctx_key }, sm_count, total_sm_count })
 }
 
 /// Partition `device_ordinal` to obtain a green context with at least `min_sm_count` SMs.
@@ -265,7 +289,59 @@ pub(crate) fn split_with_remainder(
 /// Destroy a `CUgreenCtx` once no references to its derived [`CudaContext`] remain.
 #[allow(unsafe_code)]
 pub(crate) fn destroy(raw: RawGreenContext) -> Result<()> {
+    unregister_green(raw.cu_ctx);
     // SAFETY: `raw.raw` is a live `CUgreenCtx` created by `cuGreenCtxCreate`, and the caller (`GreenContext`) has verified that no external
     // `Arc<CudaContext>` clones remain and suppressed `CudaContext::drop` via `ManuallyDrop`.
     unsafe { sys::cuGreenCtxDestroy(raw.raw) }.result().map_err(Error::driver("cuGreenCtxDestroy"))
+}
+
+#[allow(unsafe_code)]
+fn is_active_primary_context(device_ordinal: i32, ctx: usize) -> bool {
+    if !crate::ffi::driver_available() {
+        return false;
+    }
+    let Ok(cu_dev) = result::device::get(device_ordinal) else {
+        return false;
+    };
+    let mut flags = 0u32;
+    let mut active = 0i32;
+    // SAFETY: `cu_dev` is a valid device handle from `cuDeviceGet`; checking state never activates a dormant primary context.
+    if unsafe { sys::cuDevicePrimaryCtxGetState(cu_dev, &mut flags, &mut active) }.result().is_err() || active == 0 {
+        return false;
+    }
+    // SAFETY: `active != 0`, so retaining and immediately releasing cannot create or destroy the primary context.
+    let Ok(primary) = (unsafe { result::primary_ctx::retain(cu_dev) }) else {
+        return false;
+    };
+    // SAFETY: Matches the retain immediately above.
+    let _ = unsafe { result::primary_ctx::release(cu_dev) };
+    primary as usize == ctx
+}
+
+fn is_primary_va_context(device_ordinal: i32, ctx: usize) -> bool {
+    if green_registry().lock().unwrap_or_else(|e| e.into_inner()).get(&ctx).copied() == Some(device_ordinal) {
+        return true;
+    }
+    is_active_primary_context(device_ordinal, ctx)
+}
+
+/// Whether `ctx_a` and `ctx_b` on `device_ordinal` share the same CUDA virtual address space.
+///
+/// True when `ctx_a == ctx_b`, or when both contexts belong to `device_ordinal`'s primary/green virtual address space (the device's
+/// primary context and any `tilefish::GreenContext` created on `device_ordinal`). Legacy isolated `cuCtxCreate` contexts return `false`.
+pub(crate) fn contexts_share_va(device_ordinal: i32, ctx_a: usize, ctx_b: usize) -> bool {
+    if ctx_a == ctx_b {
+        return true;
+    }
+    is_primary_va_context(device_ordinal, ctx_a) && is_primary_va_context(device_ordinal, ctx_b)
+}
+
+#[cfg(test)]
+pub(crate) fn register_test_green_ctx(cu_ctx: usize, device_ordinal: i32) {
+    register_green(cu_ctx, device_ordinal);
+}
+
+#[cfg(test)]
+pub(crate) fn unregister_test_green_ctx(cu_ctx: usize) {
+    unregister_green(cu_ctx);
 }

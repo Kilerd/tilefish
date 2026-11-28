@@ -1493,7 +1493,10 @@ impl PlanRun {
     fn check_external(&self, b: &PlanBuffer, t: &TensorArg<'_>) -> Result<()> {
         let inner = &*self.inner;
         let name = b.name.as_str();
-        if t.device != inner.arena.device || t.context.is_some_and(|c| c != inner.arena.context.cu_ctx() as usize) {
+        if t.device != inner.arena.device
+            || t.context
+                .is_some_and(|c| !ffi::green::contexts_share_va(inner.arena.device, inner.arena.context.cu_ctx() as usize, c))
+        {
             return Err(Error::precondition(
                 PreconditionKind::Device,
                 Some(name),
@@ -1825,7 +1828,10 @@ impl PlanRun {
             let name = buf.name.as_str();
             let refuse =
                 |kind, why: String| Err(Error::precondition(kind, Some(name), format!("the buffer '{name}': {why}")));
-            if t.device != inner.arena.device || t.context.is_some_and(|c| c != inner.arena.context.cu_ctx() as usize) {
+            if t.device != inner.arena.device
+            || t.context
+                .is_some_and(|c| !ffi::green::contexts_share_va(inner.arena.device, inner.arena.context.cu_ctx() as usize, c))
+        {
                 return refuse(
                     PreconditionKind::Device,
                     "its tensor is not memory of the plan's device and context".to_owned(),
@@ -2065,7 +2071,10 @@ impl PlanRun {
             let want = combo.shapes[index].as_slice();
             let refuse =
                 |kind, why: String| Err(Error::precondition(kind, Some(name), format!("the tap '{name}': {why}")));
-            if t.device != inner.arena.device || t.context.is_some_and(|c| c != inner.arena.context.cu_ctx() as usize) {
+            if t.device != inner.arena.device
+            || t.context
+                .is_some_and(|c| !ffi::green::contexts_share_va(inner.arena.device, inner.arena.context.cu_ctx() as usize, c))
+        {
                 return refuse(
                     PreconditionKind::Device,
                     "its tensor is not memory of the plan's device and context".to_owned(),
