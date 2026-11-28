@@ -60,9 +60,7 @@ pub(crate) fn py_to_value(py: Python<'_>, obj: &Bound<'_, PyAny>, depth: usize) 
         if let Ok(u) = obj.extract::<u64>() {
             return Ok(Value::Number(Number::from(u)));
         }
-        return Err(pyo3::exceptions::PyOverflowError::new_err(
-            "JSON integer does not fit in 64 bits",
-        ));
+        return Err(pyo3::exceptions::PyOverflowError::new_err("JSON integer does not fit in 64 bits"));
     }
     if obj.is_instance_of::<PyFloat>() {
         let f = obj.extract::<f64>()?;
@@ -101,10 +99,7 @@ pub(crate) fn py_to_value(py: Python<'_>, obj: &Bound<'_, PyAny>, depth: usize) 
         }
         return Ok(Value::Object(map));
     }
-    Err(manifest_err(
-        py,
-        format!("cannot serialize {} as plain JSON data", obj.get_type().name()?),
-    ))
+    Err(manifest_err(py, format!("cannot serialize {} as plain JSON data", obj.get_type().name()?)))
 }
 
 /// Strict JSON parser backed by `tilefish::json::parse_strict`.
@@ -159,31 +154,12 @@ pub(crate) fn elf_parse<'py>(py: Python<'py>, blob: &[u8]) -> PyResult<Bound<'py
     let parsed = Elf::parse(blob).map_err(|e| build_err(py, e))?;
     let sections = PyList::empty(py);
     for s in &parsed.sections {
-        let tup = (
-            s.index,
-            s.name.as_str(),
-            s.ty,
-            s.flags,
-            s.addr,
-            s.offset,
-            s.size,
-            s.link,
-            s.info,
-            s.addralign,
-            s.entsize,
-        );
+        let tup =
+            (s.index, s.name.as_str(), s.ty, s.flags, s.addr, s.offset, s.size, s.link, s.info, s.addralign, s.entsize);
         sections.append(tup)?;
     }
     let ident = PyBytes::new(py, parsed.ident());
-    (
-        ident,
-        parsed.ty(),
-        parsed.machine(),
-        parsed.version(),
-        parsed.flags(),
-        parsed.shstrndx(),
-        sections,
-    )
+    (ident, parsed.ty(), parsed.machine(), parsed.version(), parsed.flags(), parsed.shstrndx(), sections)
         .into_pyobject(py)
 }
 

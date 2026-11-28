@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "tilefish"
-version = "0.0.12"
+version = "0.0.18"
 dependencies = [
  "cudarc",
  "ryu",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "tilefish-py"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "libc",
  "pyo3",

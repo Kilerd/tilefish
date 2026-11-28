@@ -869,6 +869,7 @@ fn tracked(
             Backing::Read(memory) => guards.push(memory.sync_read(stream)),
             Backing::Shared(slice) => guards.push(crate::memory::sealed::Read::sync_read(&**slice, stream)),
             Backing::Write(memory) => guards.push(memory.sync_write(stream)),
+            Backing::Owned(slice) => guards.push(crate::memory::sealed::Write::sync_write(slice, stream)),
         }
     }
     work(stream)?;
@@ -2416,6 +2417,7 @@ impl<'ext> CapturedPlan<'ext> {
         let missing = || Error::Launch(format!("the memory of the tap '{buffer}' has no bytes to view"));
         match &t.backing {
             Backing::Write(memory) => memory.bytes().ok_or_else(missing),
+            Backing::Owned(slice) => crate::memory::sealed::Write::bytes(slice).ok_or_else(missing),
             Backing::Read(memory) => memory.bytes_from(0).ok_or_else(missing),
             Backing::Shared(slice) => shared_bytes(slice, t).ok_or_else(missing),
             Backing::Raw => Err(Error::Launch(format!(
@@ -2440,6 +2442,7 @@ impl<'ext> CapturedPlan<'ext> {
             Backing::Read(memory) => memory.bytes_from(0).ok_or_else(missing),
             Backing::Shared(slice) => shared_bytes(slice, arg).ok_or_else(missing),
             Backing::Write(memory) => memory.bytes().ok_or_else(missing),
+            Backing::Owned(slice) => crate::memory::sealed::Write::bytes(slice).ok_or_else(missing),
             Backing::Raw => Err(Error::Launch(format!(
                 "the external '{name}' is a region the host vouched for (DevicePtr::from_raw): its memory is the host's"
             ))),
@@ -2447,14 +2450,16 @@ impl<'ext> CapturedPlan<'ext> {
     }
 
     /// The memory the external `name` was made of (the whole cudarc slice or view, as bytes), to write new contents into between replays: an
-    /// input, say. Only an external given as a `TensorMut` (an exclusive borrow) can be written while the graph holds it. A write through
-    /// cudarc is ordered after the replays that read the memory, and before the next one, by cudarc's tracking.
+    /// input, say. Only an external given as a `TensorMut` (an exclusive borrow or owned buffer) can be written while the graph holds it. A
+    /// write through cudarc is ordered after the replays that read the memory, and before the next one, by cudarc's tracking.
     pub fn external_mut(&mut self, name: &str) -> Result<CudaViewMut<'_, u8>> {
         self.external_arg(name)?;
         let position = self.externals.iter().position(|(n, _)| n == name).expect("an external");
         match &mut self.externals[position].1.backing {
             Backing::Write(memory) => memory
                 .bytes_mut()
+                .ok_or_else(|| Error::Launch(format!("the memory of the external '{name}' has no bytes to view"))),
+            Backing::Owned(slice) => crate::memory::sealed::Write::bytes_mut(slice)
                 .ok_or_else(|| Error::Launch(format!("the memory of the external '{name}' has no bytes to view"))),
             Backing::Read(_) | Backing::Shared(_) => Err(Error::Launch(format!(
                 "the external '{name}' was given read-only (a TensorRef: a shared borrow, which other code may read too): give a TensorMut to \

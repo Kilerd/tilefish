@@ -196,6 +196,9 @@ pub(crate) enum Backing<'a> {
     Shared(Arc<CudaSlice<u8>>),
     /// A cudarc slice or view that is written.
     Write(&'a mut dyn sealed::Write),
+    /// An owned writable cudarc byte buffer (`CudaSlice<u8>`): lets a `'static` mutable tensor (e.g. an input/output captured by
+    /// [`crate::CapturedPlan<'static>`]) keep its device memory alive without borrowing a local slice.
+    Owned(CudaSlice<u8>),
 }
 
 /// The read-only subset of [`Backing`], which is both `Send` and `Sync`: held by [`crate::WeightedRun`] so a weighted run can be shared across
@@ -323,6 +326,7 @@ impl std::fmt::Debug for TensorArg<'_> {
                     Backing::Read(_) => "a cudarc slice, read",
                     Backing::Shared(_) => "a shared cudarc byte buffer, read",
                     Backing::Write(_) => "a cudarc slice, written",
+                    Backing::Owned(_) => "an owned cudarc byte buffer, written",
                 },
             )
             .finish_non_exhaustive()
@@ -430,6 +434,31 @@ impl<'a> TensorArg<'a> {
         })
     }
 
+    /// A contiguous row-major writable tensor of `dtype` and `shape` owning a cudarc byte buffer (`CudaSlice<u8>`), with `'static`
+    /// lifetime.
+    ///
+    /// Moving ownership of the buffer into a [`TensorArg<'static>`] allows [`crate::PlanRun::capture`] and [`crate::WeightedRun::capture`]
+    /// to return a self-contained [`crate::CapturedPlan<'static>`] that owns its inputs, outputs, and taps with zero `unsafe`, exposing them
+    /// between replays via [`crate::CapturedPlan::external`], [`crate::CapturedPlan::external_mut`], and [`crate::CapturedPlan::tap`].
+    ///
+    /// Refused when the shape needs more bytes than `slice` has.
+    pub fn from_owned(slice: CudaSlice<u8>, shape: Vec<usize>, dtype: DType) -> Result<TensorArg<'static>> {
+        let region = sealed::Memory::region(&slice);
+        check_fits(&shape, None, 0, dtype, region.len_bytes)?;
+        Ok(TensorArg {
+            ptr: region.addr,
+            shape: Cow::Owned(shape),
+            strides: None,
+            byte_offset: 0,
+            dtype,
+            device: region.ordinal,
+            context: Some(region.context),
+            owner: Some(region.owner),
+            access: Access::InOut,
+            backing: Backing::Owned(slice),
+        })
+    }
+
     /// The device address.
     pub fn addr(&self) -> u64 {
         self.ptr
@@ -452,6 +481,7 @@ impl<'a> TensorArg<'a> {
                 Backing::Read(memory) => Backing::Read(*memory),
                 Backing::Shared(slice) => Backing::Shared(Arc::clone(slice)),
                 Backing::Write(memory) => Backing::Write(&mut **memory),
+                Backing::Owned(slice) => Backing::Write(slice),
             },
         }
     }
@@ -465,7 +495,7 @@ impl<'a> TensorArg<'a> {
             Backing::Raw => ReadBacking::Raw,
             Backing::Read(memory) => ReadBacking::Read(memory),
             Backing::Shared(slice) => ReadBacking::Shared(slice),
-            Backing::Write(_) => return None,
+            Backing::Write(_) | Backing::Owned(_) => return None,
         };
         Some(ReadTensorArg {
             ptr: self.ptr,
@@ -693,6 +723,12 @@ impl<'a, T: Element> TensorMut<'a, T> {
         offset: usize,
     ) -> Result<Self> {
         Self::over(slice, shape, Some(strides), offset)
+    }
+
+    /// A contiguous row-major writable tensor owning a cudarc byte buffer (`CudaSlice<u8>`), with `'static` lifetime; see
+    /// [`TensorArg::from_owned`].
+    pub fn from_owned(slice: CudaSlice<u8>, shape: Vec<usize>) -> Result<TensorMut<'static, T>> {
+        Ok(TensorMut { arg: TensorArg::from_owned(slice, shape, T::DTYPE)?, _marker: PhantomData })
     }
 
     fn over<S: CudaWrite + 'a>(

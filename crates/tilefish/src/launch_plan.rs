@@ -255,6 +255,7 @@ impl PlanBucket {
 #[derive(Debug, Clone)]
 pub struct LaunchPlan {
     pub(crate) inner: Arc<Inner>,
+    pub(crate) manifest: Manifest,
 }
 
 #[derive(Debug)]
@@ -273,7 +274,6 @@ pub(crate) struct Inner {
     pub(crate) buffers: Vec<PlanBuffer>,
     pub(crate) outputs: Vec<String>,
     pub(crate) buckets: Vec<PlanBucket>,
-    pub(crate) manifest: Manifest,
 }
 
 /// `plan_digest(doc)` of Python: `sha256(b"tilefish.plan-digest.v1\0" + canonical_json(doc without "plan_digest" and "tilefish"))`, in lowercase
@@ -1560,8 +1560,8 @@ impl LaunchPlan {
                 buffers,
                 outputs,
                 buckets,
-                manifest,
             }),
+            manifest,
         })
     }
 
@@ -1686,7 +1686,18 @@ impl LaunchPlan {
 
     /// The verified manifest the plan launches the entries of.
     pub fn manifest(&self) -> &Manifest {
-        &self.inner.manifest
+        &self.manifest
+    }
+
+    /// A clone of this plan configured for an SM partition (`Manifest::with_sm_partition`), e.g. `Some(u64::from(gctx.sm_count()))` for a
+    /// [`crate::GreenContext`]. O(1): shares the parsed plan and manifest caches.
+    pub fn with_sm_partition(&self, sms: Option<u64>) -> Self {
+        Self { inner: Arc::clone(&self.inner), manifest: self.manifest.with_sm_partition(sms) }
+    }
+
+    /// The SM partition configured on this plan's manifest, if any.
+    pub fn sm_partition(&self) -> Option<u64> {
+        self.manifest.sm_partition()
     }
 }
 

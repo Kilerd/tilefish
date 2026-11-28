@@ -15,7 +15,8 @@ use crate::error::{Error, Result};
 use crate::ffi;
 use crate::launch_plan::{ARENA_ALIGNMENT, BufferRole};
 use crate::manifest::ShapeDim;
-use crate::plan_run::{PlanRun, WeightedRun};
+use crate::plan_run::{PlanRun, SharedArena, WeightedRun};
+use crate::plan_set::SetRun;
 use crate::tensor::{DType, TensorArg};
 
 /// Byte alignment of every weight stored in a [`WeightArena`] (256 bytes, matching [`ARENA_ALIGNMENT`]).
@@ -265,8 +266,48 @@ impl WeightArena {
         run.bind_weights(weights)
     }
 
+    /// Bind the weights of every plan in a [`SetRun`] (sharing one [`SharedArena`]) from this arena, returning a `'static`, `Send + Sync`
+    /// [`WeightedSetRun<'static>`].
+    pub fn bind_set(&self, set: &SetRun, allow_prefix: &[&str]) -> Result<WeightedSetRun<'static>> {
+        let mut runs = Vec::new();
+        for name in set.names() {
+            let weighted = self.bind_with_prefixes(set.run(name)?, allow_prefix)?;
+            runs.push((name.to_owned(), weighted));
+        }
+        Ok(WeightedSetRun { arena: set.arena().clone(), runs })
+    }
+
     fn require_entry(&self, name: &str) -> Result<&WeightEntry> {
         self.entry(name).ok_or_else(|| Error::Launch(format!("weight '{name}' is not in the weight arena")))
+    }
+}
+
+/// Plans of a [`SetRun`] on one [`SharedArena`] with their weights bound once ([`WeightArena::bind_set`]): `Send + Sync`.
+#[derive(Debug)]
+pub struct WeightedSetRun<'w> {
+    arena: SharedArena,
+    runs: Vec<(String, WeightedRun<'w>)>,
+}
+
+impl<'w> WeightedSetRun<'w> {
+    /// The weighted instantiation of graph `graph` on the shared arena.
+    pub fn run(&self, graph: &str) -> Result<&WeightedRun<'w>> {
+        self.runs.iter().find(|(g, _)| g == graph).map(|(_, r)| r).ok_or_else(|| {
+            let names: Vec<&str> = self.names().collect();
+            Error::Launch(format!(
+                "the plan of graph '{graph}' is not one of this weighted set run; its plans are {names:?}"
+            ))
+        })
+    }
+
+    /// The graphs of the weighted set run, in the order of the [`SetRun`].
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.runs.iter().map(|(g, _)| g.as_str())
+    }
+
+    /// The shared arena underlying all plans in this set.
+    pub fn arena(&self) -> &SharedArena {
+        &self.arena
     }
 }
 

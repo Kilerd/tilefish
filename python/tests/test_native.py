@@ -164,6 +164,12 @@ def test_native_launch_plan_and_plan_set(tmp_path):
     assert ns.arch == "sm_90"
     assert ns.plan_names == [g.name]
     assert ns.plan(g.name).digest == p.digest
+    assert ns.sm_partition is None
+    ns_part = ns.with_sm_partition(32)
+    assert ns_part.sm_partition == 32
+    assert ns_part.plan(g.name).sm_partition == 32
+    assert direct.sm_partition is None
+    assert direct.with_sm_partition(16).sm_partition == 16
 
 
 # -- driver probe, preload_cuda_lib, and _native_runtime helpers ---------------------------------------------
@@ -171,9 +177,21 @@ def test_native_launch_plan_and_plan_set(tmp_path):
 
 def test_driver_probe_and_preload_error():
     assert isinstance(_native.driver_available(), bool)
+    with pytest.raises(TilefishRuntimeError, match="min_sm_count"):
+        _native.NativeGreenContext.split(0, 0)
+    with pytest.raises(TilefishRuntimeError, match="count"):
+        _native.NativeGreenContext.split_disjoint(0, 0, 8)
+    with pytest.raises(TilefishRuntimeError, match="min_sm_count"):
+        _native.NativeGreenContext.split_with_remainder(0, 0)
     if not _native.driver_available():
         with pytest.raises(TilefishRuntimeError, match="CUDA driver"):
             _native.NativeContext.primary(0)
+        with pytest.raises(TilefishRuntimeError, match="CUDA driver"):
+            _native.NativeGreenContext.split(0, 8)
+        with pytest.raises(TilefishRuntimeError, match="CUDA driver"):
+            _native.NativeGreenContext.split_disjoint(0, 2, 8)
+        with pytest.raises(TilefishRuntimeError, match="CUDA driver"):
+            _native.NativeGreenContext.split_with_remainder(0, 8)
     assert _native.preload_cuda_lib("/nonexistent/tilefish/libcublasLt.so") is False
 
 

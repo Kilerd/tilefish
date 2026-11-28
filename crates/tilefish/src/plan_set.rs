@@ -339,6 +339,18 @@ impl PlanSet {
         &self.manifest
     }
 
+    /// A clone of this plan set configured for an SM partition (`Manifest::with_sm_partition`), e.g. `Some(u64::from(gctx.sm_count()))` for
+    /// a [`crate::GreenContext`]. Every plan loaded via [`PlanSet::plan`] / [`PlanSet::plans`] or instantiated via [`PlanSet::instantiate`]
+    /// inherits this SM partition.
+    pub fn with_sm_partition(&self, sms: Option<u64>) -> Self {
+        Self { manifest: self.manifest.with_sm_partition(sms), ..self.clone() }
+    }
+
+    /// The SM partition configured on this plan set's manifest, if any.
+    pub fn sm_partition(&self) -> Option<u64> {
+        self.manifest.sm_partition()
+    }
+
     /// The plans of graphs `names`, each loaded once ([`PlanSet::plan`]); refused for no name, a name given twice or one the set does not
     /// list.
     fn plans_named(&self, names: &[&str]) -> Result<Vec<LaunchPlan>> {

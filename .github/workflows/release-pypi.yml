@@ -80,6 +80,31 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Verify unified Python and Rust versions match tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          python3 - "$TAG_VER" <<'PY'
+          import re, sys, tomllib
+          tag = sys.argv[1]
+          py_ver = tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"]
+          py_ext = tomllib.load(open("crates/tilefish-py/Cargo.toml", "rb"))["package"]["version"]
+          rs_ver = tomllib.load(open("crates/tilefish/Cargo.toml", "rb"))["package"]["version"]
+          init_text = open("python/src/tilefish/__init__.py", encoding="utf-8").read()
+          m = re.search(r'^__version__\s*=\s*"([^"]+)"', init_text, re.M)
+          init_ver = m.group(1) if m else "<missing>"
+          versions = {
+              "tag": tag,
+              "python/pyproject.toml": py_ver,
+              "python/src/tilefish/__init__.py": init_ver,
+              "crates/tilefish-py/Cargo.toml": py_ext,
+              "crates/tilefish/Cargo.toml": rs_ver,
+          }
+          for k, v in versions.items():
+              print(f"{k}: {v}")
+          if len(set(versions.values())) != 1:
+              sys.exit("::error::Python and Rust versions are out of sync with tag")
+          PY
       - name: Build sdist
         uses: PyO3/maturin-action@v1
         with:

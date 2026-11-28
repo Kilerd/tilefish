@@ -5,7 +5,11 @@ use pyo3::types::PyDict;
 use tilefish::Error;
 
 fn raise_class(py: Python<'_>, class_name: &str, message: String) -> PyErr {
-    match py.import("tilefish.errors").and_then(|m| m.getattr(class_name)).and_then(|cls| cls.call1((message.as_str(),))) {
+    match py
+        .import("tilefish.errors")
+        .and_then(|m| m.getattr(class_name))
+        .and_then(|cls| cls.call1((message.as_str(),)))
+    {
         Ok(instance) => PyErr::from_value(instance),
         Err(_) => pyo3::exceptions::PyRuntimeError::new_err(message),
     }
