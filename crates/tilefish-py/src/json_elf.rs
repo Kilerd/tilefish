@@ -197,3 +197,27 @@ pub(crate) fn elf_shared_sizes(py: Python<'_>, blob: &[u8], symbol: &str) -> PyR
 pub(crate) fn validate_library_entry(py: Python<'_>, json_text: &str, index: usize) -> PyResult<()> {
     tilefish::Manifest::validate_library_entry(json_text, index).map_err(|e| crate::error::to_py_err(py, e))
 }
+
+/// Swizzle a row-major `[rows, k_blocks]` 1-byte scale matrix into NVIDIA cuBLASLt's 128x4 tiled layout.
+#[pyfunction]
+pub(crate) fn swizzle_scales_128x4<'py>(
+    py: Python<'py>,
+    scales: &[u8],
+    rows: usize,
+    k_blocks: usize,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = tilefish::swizzle_scales_128x4(scales, rows, k_blocks).map_err(|e| crate::error::to_py_err(py, e))?;
+    Ok(PyBytes::new(py, &out))
+}
+
+/// Inverse of `swizzle_scales_128x4`, recovering the unpadded row-major `[rows, k_blocks]` scale matrix.
+#[pyfunction]
+pub(crate) fn unswizzle_scales_128x4<'py>(
+    py: Python<'py>,
+    swizzled: &[u8],
+    rows: usize,
+    k_blocks: usize,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = tilefish::unswizzle_scales_128x4(swizzled, rows, k_blocks).map_err(|e| crate::error::to_py_err(py, e))?;
+    Ok(PyBytes::new(py, &out))
+}

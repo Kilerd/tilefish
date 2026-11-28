@@ -70,15 +70,7 @@ from .dtypes import (
     u8,
     ue8m0,
 )
-from ._quant import (
-    QuantizedTensor,
-    dequantize_block_scaled,
-    pack_e2m1,
-    quantize_block_scaled,
-    swizzle_scales_128x4,
-    unpack_e2m1,
-    unswizzle_scales_128x4,
-)
+from ._native import swizzle_scales_128x4, unswizzle_scales_128x4
 from .errors import (
     TilefishAttributeError,
     TilefishBuildError,
@@ -221,7 +213,6 @@ __all__ = [
     "Plan",
     "ProbeTrace",
     "Probes",
-    "QuantizedTensor",
     "Requirement",
     "SCALE_LAYOUTS",
     "SassChecks",
@@ -275,7 +266,6 @@ __all__ = [
     "const",
     "contiguous",
     "cos",
-    "dequantize_block_scaled",
     "div",
     "e2m1",
     "e4m3",
@@ -307,12 +297,10 @@ __all__ = [
     "lower",
     "mean",
     "neg",
-    "pack_e2m1",
     "plan",
     "probe",
     "profile_plan",
     "persistent",
-    "quantize_block_scaled",
     "race",
     "rcp",
     "rsqrt",
@@ -329,7 +317,6 @@ __all__ = [
     "tune",
     "u8",
     "ue8m0",
-    "unpack_e2m1",
     "unswizzle_scales_128x4",
     "verify_fusion",
     "where",

@@ -1,11 +1,14 @@
 //! Safe low-precision & block-scaled quantization formats (`FP8`, `MXFP8`, `MXFP4`, `NVFP4`).
 //!
-//! Matches Python's `tilefish.dtypes` (`MXFP8`, `MXFP4`, `NVFP4`, `BlockScaled`) and `tilefish._quant` bit-for-bit:
+//! Matches Python's `tilefish.dtypes` (`MXFP8`, `MXFP4`, `NVFP4`, `BlockScaled`) 1:1:
 //!
+//! * **Unified scalar encoding descriptor** ([`ScalarFormat`], [`ScalarKind`]) bridging physical buffer [`DType`]s and sub-byte / packed
+//!   quantization formats (`e2m1`, `ue8m0`, or custom encodings such as `i4`).
 //! * **Scale layout contracts** ([`ScaleLayout::RowMajor`] vs NVIDIA cuBLASLt's [`ScaleLayout::CublasLt128x4`] tiled layout).
 //! * **Exact storage lowering** from logical `[..., K]` block-scaled tensors into physical [`DType`] storage tensors (`e4m3` / packed `u8`
 //!   data, `u8` / `e4m3` scales, optional `f32` per-tensor global scale) compatible with [`crate::WeightArena`] and launch plans.
-//! * **Zero-`unsafe` layout transforms** ([`swizzle_scales_128x4`], [`unswizzle_scales_128x4`], [`pack_e2m1`], [`unpack_e2m1`]).
+//! * **Zero-`unsafe` 128x4 scale layout transforms** ([`swizzle_scales_128x4`], [`unswizzle_scales_128x4`]), also exposed to Python via
+//!   `tilefish._native` as the single source of truth.
 
 use crate::error::{Error, Result};
 use crate::tensor::{DType, TensorArg};
@@ -499,67 +502,6 @@ pub fn unswizzle_scales_128x4(swizzled: &[u8], rows: usize, k_blocks: usize) -> 
     Ok(out)
 }
 
-const E2M1_MAGS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
-
-/// Encode one finite `f32` to its 4-bit OCP/NVFP4 E2M1 nibble (round-to-nearest-even, saturating at `+/-6.0`).
-pub fn encode_e2m1_nibble(value: f32) -> u8 {
-    if value.is_nan() {
-        return 0;
-    }
-    let sign: u8 = if value.is_sign_negative() { 0x8 } else { 0 };
-    let mag = value.abs();
-    if mag >= 6.0 {
-        return sign | 7;
-    }
-    let mut best_idx: u8 = 0;
-    let mut best_dist = f32::INFINITY;
-    for (idx, &ref_v) in E2M1_MAGS.iter().enumerate() {
-        let dist = (mag - ref_v).abs();
-        if dist < best_dist || (dist == best_dist && idx % 2 == 0) {
-            best_dist = dist;
-            best_idx = idx as u8;
-        }
-    }
-    sign | best_idx
-}
-
-/// Decode one 4-bit E2M1 nibble (`0..=15`) back to `f32`.
-pub fn decode_e2m1_nibble(code: u8) -> f32 {
-    let mag = E2M1_MAGS[(code & 0x7) as usize];
-    if mag == 0.0 {
-        0.0
-    } else if (code & 0x8) != 0 {
-        -mag
-    } else {
-        mag
-    }
-}
-
-/// Pack an even-length slice of `f32` values into packed E2M1 bytes (low nibble = even index, high nibble = odd index).
-pub fn pack_e2m1(values: &[f32]) -> Result<Vec<u8>> {
-    if !values.len().is_multiple_of(2) {
-        return Err(Error::Launch(format!("pack_e2m1 requires an even number of elements, got {}", values.len())));
-    }
-    let mut out = Vec::with_capacity(values.len() / 2);
-    let (pairs, _) = values.as_chunks::<2>();
-    for &[a, b] in pairs {
-        let lo = encode_e2m1_nibble(a);
-        let hi = encode_e2m1_nibble(b);
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
-}
-
-/// Unpack E2M1 bytes back into `f32` values (2 values per byte).
-pub fn unpack_e2m1(packed: &[u8]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(packed.len() * 2);
-    for &b in packed {
-        out.push(decode_e2m1_nibble(b & 0xF));
-        out.push(decode_e2m1_nibble((b >> 4) & 0xF));
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,15 +576,5 @@ mod tests {
         assert_eq!(swizzled[22], raw[33 * k_blocks + 2]);
         let back = unswizzle_scales_128x4(&swizzled, rows, k_blocks).unwrap();
         assert_eq!(back, raw);
-    }
-
-    #[test]
-    fn e2m1_pack_and_unpack_roundtrips_all_representable_values() {
-        let vals = [-6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0];
-        let packed = pack_e2m1(&vals).unwrap();
-        assert_eq!(packed.len(), 8);
-        assert_eq!(unpack_e2m1(&packed), vals);
-        // Tie-to-even check: 0.75 -> 1.0 (idx 2, even), 1.25 -> 1.0 (idx 2, even)
-        assert_eq!(unpack_e2m1(&pack_e2m1(&[0.75, 1.25]).unwrap()), vec![1.0, 1.0]);
     }
 }
