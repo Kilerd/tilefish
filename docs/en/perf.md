@@ -1,29 +1,29 @@
-# Performance prior database (`tilefish-perf`)
+# Performance prior database (`tilefish perf`)
 
 **English** | [简体中文](../zh-CN/perf.md)
 
-`tilefish-perf` records measured operator timings (`tilefish.perf.v1`, canonical JSONL) indexed by hardware and toolchain environment, canonical operator problem, backend/implementation configuration, and numerical contract. It lives outside every manifest, plan, and lock digest: it is strictly advisory — used to prune candidate backends and library algorithms before running on a target GPU, emit draft `AlgoTable` / `CudnnTable` snippets from exact contract-compatible hits, and supply offline timing priors to `tilefish-explain --advise --perf-db`.
+`tilefish perf` (also available as `tilefish-perf`) records measured operator timings (`tilefish.perf.v1`, canonical JSONL) indexed by hardware and toolchain environment, canonical operator problem, backend/implementation configuration, and numerical contract. It lives outside every manifest, plan, and lock digest: it is strictly advisory — used to prune candidate backends and library algorithms before running on a target GPU, emit draft `AlgoTable` / `CudnnTable` snippets from exact contract-compatible hits, and supply offline timing priors to `tilefish advise --perf-db` (alias `tilefish-explain --advise --perf-db`).
 
 Code lives in `tilefish._perf` (`PerfDB`, `TargetEnv`, `NumericsReq`, `ingest_export`, `emit_algo_tables`). It imports neither torch nor Triton and requires no GPU.
 
 ```console
 # 1. Ingest a measured tilefish.step-timing.v1 file + export directory into a JSONL database
-tilefish-perf ingest build/sm_90 --timing t.json --out perf/h200.jsonl \
+tilefish perf ingest build/sm_90 --timing t.json --out perf/h200.jsonl \
   --cuda-driver 595.91.07 --cuda-runtime 13000 --provenance ci
 
 # 2. Pre-fetch ranked candidates on a CPU-only machine (local file, directory, or static URL)
-tilefish-perf query build/sm_90 --db perf/ --bucket M=128 \
+tilefish perf query build/sm_90 --db perf/ --bucket M=128 \
   --arch sm_90 --sm-count 132 --cublaslt 130100 --contract measured-exact
 
 # 3. Emit draft AlgoTable / CudnnTable snippets from exact library hits
-tilefish-perf query build/sm_90 --db perf/ --bucket M=128 \
+tilefish perf query build/sm_90 --db perf/ --bucket M=128 \
   --arch sm_90 --sm-count 132 --cublaslt 130100 --emit-algo-table
 
-# 4. Feed offline performance priors into tilefish-explain --advise (no --timing needed)
-tilefish-explain build/sm_90 --graph block --advise --bucket M=128 --perf-db perf/
+# 4. Feed offline performance priors into `tilefish advise` (no --timing needed)
+tilefish advise build/sm_90 --graph block --bucket M=128 --perf-db perf/
 
 # 5. Inspect database coverage and health statistics
-tilefish-perf stats --db perf/
+tilefish perf stats --db perf/
 ```
 
 ## 1. Record schema (`tilefish.perf.v1`)
@@ -52,7 +52,7 @@ Eligible records are then queried in four ordered tiers:
 |---|---|---|---|
 | **L1** | `exact` | Same `arch`, `sm_count`, critical toolchain version, and exact shape | Rank Top-K backends/configs; emit draft `AlgoTable` / `CudnnTable` |
 | **L2** | `near_version` | Same `arch`, `sm_count`, and exact shape, different library/compiler/driver version | Cross-backend pruning; library pins are marked `re-verify` |
-| **L3** | `interpolated` | Same `arch` and operator family, nearest shapes in log-space (piecewise linear bracketing when bounded, else SM/bandwidth-scaled throughput) | Offline timing prior for `tilefish-explain --advise` and regime hints |
+| **L3** | `interpolated` | Same `arch` and operator family, nearest shapes in log-space (piecewise linear bracketing when bounded, else SM/bandwidth-scaled throughput) | Offline timing prior for `tilefish advise` and regime hints |
 | **L4** | `roofline` | No matching records | Fallback to `tilefish._advise.MACHINES` roofline |
 
 ## 3. Remote static datasets and trust boundary

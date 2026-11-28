@@ -1,29 +1,29 @@
-# 性能先验数据库（`tilefish-perf`）
+# 性能先验数据库（`tilefish perf`）
 
 [English](../en/perf.md) | **简体中文**
 
-`tilefish-perf` 以规范化 JSONL（`tilefish.perf.v1`）记录实测算子耗时，按硬件与工具链环境、规范化算子问题、后端/实现配置和数值契约建立索引。它位于所有 manifest、plan 和 lock digest 之外，严格仅作建议用途：用于在目标 GPU 上实测前做后端与库算法候选剪枝、从精确且数值兼容的命中中导出 `AlgoTable` / `CudnnTable` 草案，以及在无 GPU 环境下给 `tilefish-explain --advise --perf-db` 提供离线耗时先验。
+`tilefish perf`（兼容别名 `tilefish-perf`）以规范化 JSONL（`tilefish.perf.v1`）记录实测算子耗时，按硬件与工具链环境、规范化算子问题、后端/实现配置和数值契约建立索引。它位于所有 manifest、plan 和 lock digest 之外，严格仅作建议用途：用于在目标 GPU 上实测前做后端与库算法候选剪枝、从精确且数值兼容的命中中导出 `AlgoTable` / `CudnnTable` 草案，以及在无 GPU 环境下给 `tilefish advise --perf-db`（兼容别名 `tilefish-explain --advise --perf-db`）提供离线耗时先验。
 
 实现位于 `tilefish._perf`（`PerfDB`、`TargetEnv`、`NumericsReq`、`ingest_export`、`emit_algo_tables`），不导入 torch 或 Triton，也不需要 GPU。
 
 ```console
 # 1. Ingest a measured tilefish.step-timing.v1 file + export directory into a JSONL database
-tilefish-perf ingest build/sm_90 --timing t.json --out perf/h200.jsonl \
+tilefish perf ingest build/sm_90 --timing t.json --out perf/h200.jsonl \
   --cuda-driver 595.91.07 --cuda-runtime 13000 --provenance ci
 
 # 2. Pre-fetch ranked candidates on a CPU-only machine (local file, directory, or static URL)
-tilefish-perf query build/sm_90 --db perf/ --bucket M=128 \
+tilefish perf query build/sm_90 --db perf/ --bucket M=128 \
   --arch sm_90 --sm-count 132 --cublaslt 130100 --contract measured-exact
 
 # 3. Emit draft AlgoTable / CudnnTable snippets from exact library hits
-tilefish-perf query build/sm_90 --db perf/ --bucket M=128 \
+tilefish perf query build/sm_90 --db perf/ --bucket M=128 \
   --arch sm_90 --sm-count 132 --cublaslt 130100 --emit-algo-table
 
-# 4. Feed offline performance priors into tilefish-explain --advise (no --timing needed)
-tilefish-explain build/sm_90 --graph block --advise --bucket M=128 --perf-db perf/
+# 4. Feed offline performance priors into `tilefish advise` (no --timing needed)
+tilefish advise build/sm_90 --graph block --bucket M=128 --perf-db perf/
 
 # 5. Inspect database coverage and health statistics
-tilefish-perf stats --db perf/
+tilefish perf stats --db perf/
 ```
 
 ## 1. 记录格式（`tilefish.perf.v1`）
@@ -52,7 +52,7 @@ tilefish-perf stats --db perf/
 |---|---|---|---|
 | **L1** | `exact` | `arch`、`sm_count`、关键工具链版本与形状全部精确匹配 | 排 Top-K 后端/配置；导出 `AlgoTable` / `CudnnTable` 草案 |
 | **L2** | `near_version` | `arch`、`sm_count` 与形状精确匹配，但库/编译器/驱动版本不同 | 跨后端剪枝；库 pin 会标注 `re-verify` 提示上机复核 |
-| **L3** | `interpolated` | 同 `arch` 与算子类别，在对数空间取最近邻形状（有上下包络点时按工作量分段线性插值以保留启动开销，否则按 SM 数/带宽缩放吞吐率） | 为 `tilefish-explain --advise` 提供离线耗时先验与区间建议 |
+| **L3** | `interpolated` | 同 `arch` 与算子类别，在对数空间取最近邻形状（有上下包络点时按工作量分段线性插值以保留启动开销，否则按 SM 数/带宽缩放吞吐率） | 为 `tilefish advise` 提供离线耗时先验与区间建议 |
 | **L4** | `roofline` | 无匹配样本 | 自动回落到 `tilefish._advise.MACHINES` 理论 roofline |
 
 ## 3. 静态远程数据集与信任边界
