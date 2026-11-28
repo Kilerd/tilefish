@@ -40,10 +40,10 @@ What `tilefish` **does NOT do**:
 ## 3. Phased Roadmap
 
 ### Stage 1 (`0.0.19`) — Rock-Solid Core, Decoupled Locks & Unified CLI
-- [ ] **PerfDB Phase 1** (PR #14): `tilefish.perf.v1` schema, `tilefish-perf`, offline `--perf-db` advisor integration.
-- [ ] **Decouple `lock.v3` from `__version__`**: Key lock file verification on `compiler_recipe` instead of package version string; align `README.md` and `docs/en/scope.md` with `goal.md`.
-- [ ] **Cross-`GreenContext` zero-copy `WeightArena`**: Allow read-only `WeightArena` sharing across contexts on the same physical `CUdevice`.
-- [ ] **Unified `tilefish` CLI + runtime cleanup**: Single `tilefish` entrypoint (`lock`, `perf`, `explain`, `advise`, `profile`, `verify`) with consistent `--json` output for AI agents (keeping legacy `tilefish-*` aliases); prune obsolete pure-Python CUDA driver paths in `_planrun.py`.
+- [x] **PerfDB Phase 1** (PR #14): `tilefish.perf.v1` schema, `tilefish-perf`, offline `--perf-db` advisor integration.
+- [x] **Decouple `lock.v3` from `__version__`** (PR #15): Key lock file verification on `compiler_recipe` instead of package version string; align `README.md` and `docs/en/scope.md` with `goal.md`.
+- [x] **Cross-`GreenContext` zero-copy `WeightArena`** (PR #16): Allow read-only `WeightArena` sharing across contexts on the same physical `CUdevice`.
+- [x] **Unified `tilefish` CLI + runtime cleanup** (PR #17): Single `tilefish` entrypoint (`lock`, `perf`, `explain`, `advise`, `profile`, `verify`) with consistent `--json` output for AI agents (keeping legacy `tilefish-*` aliases); audited `_planrun.py` (`mode="replay"` runs exclusively via Rust `tilefish._native`).
 
 ### Stage 2 (`0.0.20`) — Multi-Backend Racing & PyTorch Onboarding
 - [ ] **Cross-backend auto-racing (`tilefish tune`)**: Race heterogeneous backends (`cuBLASLt` / `cuDNN` / `Triton` / `Gluon` / `CuTe` / prebuilt) per logical operator using `PerfDB` pruning + GPU measurement + numerical contract checks, writing winners back to `PerfDB` and `lock.v3`.
