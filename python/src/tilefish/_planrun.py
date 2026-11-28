@@ -748,6 +748,8 @@ class _StepRT:
     algo: Any  # the pinned algorithm of a GEMM step (its hex), the BuiltConv of a convolution step; None for the other steps
     workspace: "str | None"
     probe: "_ProbeStep | None" = None  # an instrumented binary of an instrumented runner: where its records go
+    native_op: Any = None  # tilefish._native NativeKernel / NativeGemm / NativeConv (single source of truth in mode='replay')
+    workspace_bytes: int = 0
 
 
 @dataclass
@@ -1071,6 +1073,10 @@ class PlanRunner:
         callees = self.plan._callees
         steps: "list[_StepRT]" = []
         probe_bytes = 0
+        use_native = isinstance(self.provider, ReplayProvider) and isinstance(be, TorchBackend)
+        arch = f"sm_{be.capability(index)}" if use_native else ""
+        if use_native:
+            from . import _native_runtime
         for i, st in enumerate(steps_doc):
             if st["kind"] == "copy":  # a device-to-device copy: no binary to build or load
                 steps.append(_StepRT(_CopyBound.of(st["args"], shapes), None, (), None, None))
@@ -1089,16 +1095,25 @@ class PlanRunner:
                 raise TilefishManifestError(f"{where}: the arguments of the step select the binary '{bound.stem}', not '{st['entry']}'")
             if callee.kind == "library":
                 ws = st["workspace"]
-                if shapes[ws][1][0] < bound.spec.workspace_bytes:
-                    raise TilefishManifestError(f"{where}: the workspace '{ws}' has {shapes[ws][1][0]} bytes, but the entry needs {bound.spec.workspace_bytes}")
+                ws_bytes = shapes[ws][1][0]
+                if ws_bytes < bound.spec.workspace_bytes:
+                    raise TilefishManifestError(f"{where}: the workspace '{ws}' has {ws_bytes} bytes, but the entry needs {bound.spec.workspace_bytes}")
                 built = self.provider.pin(bound.spec, index)
                 # once, here: a launch repeats it, but a refusal must not come after another step has run (or inside a capture)
                 if _is_conv_spec(bound.spec):
-                    be.check_conv(built, index)
-                    steps.append(_StepRT(bound, None, (), built, ws))  # a convolution step runs its BuiltConv
+                    if use_native:
+                        nc = _native_runtime.load_conv(self.provider.manifest, bound.spec.op, bound.spec.buckets, arch, index)
+                        steps.append(_StepRT(bound, None, (), built, ws, native_op=nc, workspace_bytes=ws_bytes))
+                    else:
+                        be.check_conv(built, index)
+                        steps.append(_StepRT(bound, None, (), built, ws, workspace_bytes=ws_bytes))  # a convolution step runs its BuiltConv
                 else:
-                    be.check_gemm(bound.spec, built.algo, index)
-                    steps.append(_StepRT(bound, None, (), built.algo, ws))
+                    if use_native:
+                        ng = _native_runtime.load_gemm(self.provider.manifest, bound.spec.op, bound.spec.buckets, arch, index)
+                        steps.append(_StepRT(bound, None, (), built.algo, ws, native_op=ng, workspace_bytes=ws_bytes))
+                    else:
+                        be.check_gemm(bound.spec, built.algo, index)
+                        steps.append(_StepRT(bound, None, (), built.algo, ws, workspace_bytes=ws_bytes))
             else:
                 built = self.provider.kernel(callee, bound.spec, index)
                 check_launch_config(built, bound.spec)  # the declared warps (a warp-specialised kernel's default partition, and more)
@@ -1107,26 +1122,36 @@ class PlanRunner:
                     bound = dataclasses.replace(bound, grid=built.grid)
                 else:
                     order = tuple((a.kind, a.name) for a in bound.spec.args if a.kind in ("pointer", "tensordesc", "scalar", "given"))
-                loaded = be.load(built, index)
-                be.check_grid(loaded, bound.grid)
-                probe = None
-                if self.instrumented and getattr(built, "instrument", None) is not None:  # its records: a region of the bucket's probe region
-                    cuda_grid = tuple(loaded.launch_grid(bound.grid))
-                    nbytes = _probe.buffer_bytes(int(built.instrument["capacity"]), -(-built.block[0] // 32), math.prod(cuda_grid))
-                    probe = _ProbeStep(-(-probe_bytes // 256) * 256, nbytes, cuda_grid, built)  # type: ignore[arg-type]
-                    probe_bytes = probe.offset + nbytes
                 ws = st.get("workspace")  # a kernel with a global scratch: the workspace of the arena, every CTA of the launch its share
                 if (ws is None) != (bound.spec.global_scratch == 0):
                     raise TilefishManifestError(
                         f"{where}: the entry has {bound.spec.global_scratch} bytes of global scratch per CTA, and the step "
                         + ("names no workspace" if ws is None else f"names the workspace '{ws}'")
                     )
-                if ws is not None:
-                    need = loaded.scratch_bytes(bound.grid)  # (of the programs a persistent grid runs on the SMs it was loaded for)
-                    if shapes[ws][1][0] < need:
-                        raise TilefishManifestError(f"{where}: the workspace '{ws}' has {shapes[ws][1][0]} bytes, but the global scratch of the launch is {need}")
-                steps.append(_StepRT(bound, loaded, order, None, ws, probe))
-        be.warm(index, self.has_library)
+                ws_bytes = shapes[ws][1][0] if ws is not None else 0
+                if use_native and not self.instrumented:
+                    nk = _native_runtime.load_kernel(self.provider.manifest, bound.spec.op, bound.spec.buckets, arch, index)
+                    if ws is not None:
+                        need = _native_runtime._scratch_bytes_for_kernel(be.torch, built, bound.grid, index)
+                        if ws_bytes < need:
+                            raise TilefishManifestError(f"{where}: the workspace '{ws}' has {ws_bytes} bytes, but the global scratch of the launch is {need}")
+                    steps.append(_StepRT(bound, None, order, None, ws, native_op=nk, workspace_bytes=ws_bytes))
+                else:
+                    loaded = be.load(built, index)
+                    be.check_grid(loaded, bound.grid)
+                    probe = None
+                    if self.instrumented and getattr(built, "instrument", None) is not None:  # its records: a region of the bucket's probe region
+                        cuda_grid = tuple(loaded.launch_grid(bound.grid))
+                        nbytes = _probe.buffer_bytes(int(built.instrument["capacity"]), -(-built.block[0] // 32), math.prod(cuda_grid))
+                        probe = _ProbeStep(-(-probe_bytes // 256) * 256, nbytes, cuda_grid, built)  # type: ignore[arg-type]
+                        probe_bytes = probe.offset + nbytes
+                    if ws is not None:
+                        need = loaded.scratch_bytes(bound.grid)  # (of the programs a persistent grid runs on the SMs it was loaded for)
+                        if ws_bytes < need:
+                            raise TilefishManifestError(f"{where}: the workspace '{ws}' has {ws_bytes} bytes, but the global scratch of the launch is {need}")
+                    steps.append(_StepRT(bound, loaded, order, None, ws, probe, workspace_bytes=ws_bytes))
+        if not use_native:
+            be.warm(index, self.has_library)
         rt = _BucketRT(dict(values), shapes, steps, *self._carried_uses)
         if probe_bytes:  # the probe region of the bucket: allocated here, as the arena is, outside any capture (a captured graph holds its address)
             rt.probe_bytes = probe_bytes
@@ -1496,7 +1521,7 @@ class PlanRunner:
         """The TMA descriptors of a checked kernel step (``real``: its tensors with the addresses of the call), by argument name: each encoded from
         its tensor's address, shape and strides (:func:`tilefish.runtime.tensor_map_arg`). Encoded at every execution from what it binds, so a
         descriptor is never one of another binding (another external, another arena)."""
-        if isinstance(st.bound, (_CopyBound, _MemsetBound)) or st.algo is not None:
+        if st.native_op is not None or isinstance(st.bound, (_CopyBound, _MemsetBound)) or st.algo is not None:
             return {}
         spec = st.bound.spec
         return {a.name: runtime.tensor_map_arg(spec, a.name, real[a.name], self.backend.encode_tensor_map) for a in spec.args if a.kind == "tensordesc"}
@@ -1533,6 +1558,16 @@ class PlanRunner:
         elif isinstance(st.bound, _MemsetBound):
             dst, nbytes = real
             be.memset(dst, nbytes, stream)
+        elif st.native_op is not None:
+            from . import _native_runtime
+
+            if st.algo is not None and _is_conv_spec(st.bound.spec):
+                _native_runtime.plan_conv_launch(st.native_op, real, list(st.bound.names), bases[st.workspace], st.workspace_bytes, stream, index)  # type: ignore[index]
+            elif st.algo is not None:
+                _native_runtime.plan_gemm_launch(st.native_op, st.bound.spec, real, list(st.bound.names), bases[st.workspace], st.workspace_bytes, stream, index)  # type: ignore[index]
+            else:
+                ws_ptr = bases[st.workspace] if st.workspace is not None else None
+                _native_runtime.plan_kernel_launch(st.native_op, real, st.bound.given, ws_ptr, st.workspace_bytes, stream, index)
         elif st.algo is not None and _is_conv_spec(st.bound.spec):
             names = list(st.bound.names)
             be.conv(st.algo, real[names[0]].ptr, real[names[1]].ptr, real[names[-1]].ptr, bases[st.workspace], stream, index)  # type: ignore[index]

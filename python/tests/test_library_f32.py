@@ -279,7 +279,7 @@ def test_the_reader_holds_f32_operands_to_an_f32_result_and_their_own_opt_in():
     refuses(op, lambda e: e["dtypes"].update(b="f16"), r"a and b are both bf16, both f16 or both f32")
     refuses(op, lambda e: e["abi"]["params"][1].update(dtype="f16"), r"abi.params\[1\] must be the f32 pointer #1")
     refuses(op, lambda e: e.update(allow_f16_reduction=True), "allow_f16_reduction is the opt-in of f16 operands, and the operands of this entry are f32")
-    refuses(op, lambda e: e.update(allow_f32_reduction=False), r"allow_f32_reduction is absent \(the default\) or true, got False")
+    refuses(op, lambda e: e.update(allow_f32_reduction=False), r"allow_f32_reduction is absent \(the default\) or true, got [Ff]alse")
     refuses(op, lambda e: e.update(allow_f32_reduction=1), r"allow_f32_reduction is absent \(the default\) or true, got 1")
 
     def bf16_op(a: Tensor[M, 1024, bf16], b: Tensor[3072, 1024, bf16]) -> Tensor[M, 3072, bf16]: ...

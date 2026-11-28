@@ -1,0 +1,58 @@
+//! PyO3 bindings for the `tilefish` Rust host (`tilefish._native`).
+//!
+//! Exposes a single source of truth to Python for:
+//! - Phase 1 (CPU, no GPU needed): strict JSON parsing & canonicalization, ELF64 parsing &
+//!   `code_digest`, Manifest / LaunchPlan / PlanSet schema validation and digest computation.
+//! - Phase 2 (GPU replay): CUDA contexts, kernels, pinned cuBLASLt GEMMs, pinned cuDNN
+//!   convolutions, launch plans, weighted runs, shared arenas, CUDA graph capture/replay,
+//!   and probe collection.
+
+mod context;
+mod error;
+mod json_elf;
+mod manifest;
+mod plan;
+mod tensor;
+
+use pyo3::prelude::*;
+
+#[pymodule]
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Phase 1: JSON, digests, ELF64
+    m.add_function(wrap_pyfunction!(json_elf::parse_strict_json, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::canonical_json, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::manifest_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::plan_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::plan_set_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::elf_is_debug_section, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::elf_parse, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::elf_code_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::elf_sm, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::elf_uses_shared, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::elf_shared_sizes, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::validate_library_entry, m)?)?;
+
+    // Phase 2: CUDA context & library queries
+    m.add_function(wrap_pyfunction!(context::driver_available, m)?)?;
+    m.add_function(wrap_pyfunction!(context::cublaslt_version, m)?)?;
+    m.add_function(wrap_pyfunction!(context::cudnn_version, m)?)?;
+    m.add_function(wrap_pyfunction!(context::preload_cuda_lib, m)?)?;
+
+    // Phase 1 + Phase 2 classes
+    m.add_class::<context::NativeContext>()?;
+    m.add_class::<context::NativeCudnnHandle>()?;
+    m.add_class::<manifest::NativeManifest>()?;
+    m.add_class::<manifest::NativeKernel>()?;
+    m.add_class::<manifest::NativeGemm>()?;
+    m.add_class::<manifest::NativeConv>()?;
+    m.add_class::<manifest::NativeProbeBuffer>()?;
+    m.add_class::<plan::NativeLaunchPlan>()?;
+    m.add_class::<plan::NativePlanSet>()?;
+    m.add_class::<plan::NativeSharedArena>()?;
+    m.add_class::<plan::NativeSetRun>()?;
+    m.add_class::<plan::NativePlanRun>()?;
+    m.add_class::<plan::NativeWeightedRun>()?;
+    m.add_class::<plan::NativeCapturedPlan>()?;
+
+    Ok(())
+}

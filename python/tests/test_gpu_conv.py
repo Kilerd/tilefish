@@ -349,7 +349,7 @@ def test_a_replay_refuses_another_cudnn_another_device_and_the_tf32_override(tmp
     with pytest.raises(TilefishManifestError, match="on a device with .* SMs, but this device has"):
         run("sms", digest)
     _, digest = _patched(tmp_path, lambda e: e.update(pin={"api": "legacy", "algo": 1}), "api")
-    with pytest.raises(TilefishManifestError, match="the choice 'instant' pins a backend pin, got a legacy one"):
+    with pytest.raises(TilefishManifestError, match=r'the choice ["\']instant["\'] pins a backend pin, got a legacy one'):
         run("api", digest)
     _, digest = _patched(tmp_path, lambda e: None, "ok")
     assert run("ok", digest).shape == (1, 64, 64)

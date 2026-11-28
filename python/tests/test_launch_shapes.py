@@ -288,7 +288,7 @@ def test_the_reader_holds_a_persistent_entry_to_its_rules(tmp_path):
     good = json.loads(path.read_text())
     for change, text in (
         (lambda e: e.update(persistent={"programs_per_sm": 40}), "programs_per_sm"),
-        (lambda e: e.update(persistent={"programs_per_sm": 1, "sm_count": 1.5}), "sm_count"),
+        (lambda e: e.update(persistent={"programs_per_sm": 1, "sm_count": 1.5}), "sm_count|expected u64"),
         (lambda e: e.update(persistent={"programs_per_sm": 1}, grid="(T, C)"), "one entry"),
         (lambda e: e.update(persistent=[1]), "persistent must be an object"),
     ):
@@ -494,7 +494,7 @@ def test_the_reader_holds_a_global_scratch_to_its_rules(world, tmp_path):
         doc = copy.deepcopy(good)
         change(doc["kernels"][0])
         path.write_text(json.dumps(doc))
-        with pytest.raises(TilefishManifestError, match="global_scratch_align"):
+        with pytest.raises(TilefishManifestError, match="global_scratch_align|expected u32"):
             Manifest.load(tmp_path)
     # a JSON null is as absent, as the Rust reader reads it
     doc = copy.deepcopy(good)

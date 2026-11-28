@@ -5,3 +5,5 @@ __pycache__/
 .pytest_cache/
 .claude/
 /site/
+python/src/tilefish/_native*.so
+python/src/tilefish/_native*.pyd

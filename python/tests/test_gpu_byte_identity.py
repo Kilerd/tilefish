@@ -180,7 +180,7 @@ def test_jit_and_replay_agree_byte_for_byte(name, op, make, size, seed, request,
 
 
 def test_jit_builds_in_memory_and_replay_loads_the_manifests_cubin(tmp_path):
-    from tilefish import _cuda
+    from tilefish import _cuda, _native_runtime
 
     args = args_softmax(7, 0)
     runtime.clear_caches()
@@ -191,14 +191,17 @@ def test_jit_builds_in_memory_and_replay_loads_the_manifests_cubin(tmp_path):
     assert [k.built.sha256 for k in _cuda._loaded.values()] == [built.sha256]  # ... and launched that binary
     assert not list(tmp_path.iterdir())  # nothing is written
 
-    directory = runtime.export(softmax, tmp_path).directory
+    exported_manifest = runtime.export(softmax, tmp_path)
+    directory = exported_manifest.directory
     runtime.clear_caches()
     tilefish.run(softmax, *args, mode="replay", manifest=directory, trust_directory=True)
     assert not runtime._builds  # replay builds nothing
-    (loaded,) = _cuda._loaded.values()
-    assert loaded.built.cubin == (directory / built.cubin_name).read_bytes()
-    assert loaded.built.ptx == ""  # the manifest carries the cubin, not the PTX
-    assert loaded.built.sha256_code == built.sha256_code  # the same machine code as the in-memory build
+    assert not _cuda._loaded  # replay runs through Rust tilefish._native, not Python _cuda
+    (nk,) = _native_runtime._kernels.values()
+    assert nk.stem == built.stem and nk.arch == built.arch
+    assert exported_manifest.native_manifest().cubin_bytes(nk.stem, nk.arch) == (directory / built.cubin_name).read_bytes()
+    assert exported_manifest.built_kernel(built.spec, built.arch).ptx == ""  # the manifest carries the cubin, not the PTX
+    assert exported_manifest.built_kernel(built.spec, built.arch).sha256_code == built.sha256_code  # the same machine code as the in-memory build
 
 
 def test_triton_native_jit_computes_the_same_bytes_too(exported):

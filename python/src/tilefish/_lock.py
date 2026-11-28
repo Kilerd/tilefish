@@ -540,8 +540,8 @@ def _check_doc(path: str, doc: Any) -> None:
 
 
 def read_lock(path: "str | os.PathLike[str]") -> Lock:
-    """Read and check a lock file (strict JSON: no duplicate key, no ``NaN``). Raises :class:`~tilefish.errors.TilefishLockError`."""
-    from ._manifest import _no_duplicate_keys, _parse_float, _reject_constant
+    """Read and check a lock file (strict JSON via Rust ``tilefish._native.parse_strict_json``). Raises :class:`~tilefish.errors.TilefishLockError`."""
+    from . import _native
 
     shown = str(path)
     try:
@@ -549,7 +549,7 @@ def read_lock(path: "str | os.PathLike[str]") -> Lock:
     except (OSError, UnicodeDecodeError) as e:
         raise TilefishLockError(f"cannot read the lock {shown!r}: {e}") from None
     try:
-        doc = json.loads(text, parse_constant=_reject_constant, parse_float=_parse_float, object_pairs_hook=_no_duplicate_keys)
+        doc = _native.parse_strict_json(text)
     except (ValueError, RecursionError, TilefishManifestError) as e:
         raise TilefishLockError(f"the lock {shown!r} is not valid JSON: {e}") from None
     _check_doc(shown, doc)

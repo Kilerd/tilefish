@@ -494,13 +494,13 @@ def test_an_entry_says_its_probes_as_both_readers_read_them(fake, tmp_path):
     cases = [
         ("format", {"format": "tilefish.probes.v0", "capacity": 8, "probes": []}),
         ("capacity", {"format": "tilefish.probes.v1", "capacity": 0, "probes": []}),
-        ("capacity", {"format": "tilefish.probes.v1", "capacity": True, "probes": []}),
-        ("object of format", {"format": "tilefish.probes.v1", "capacity": 8, "probes": [], "extra": 1}),
+        ("capacity|expected u64", {"format": "tilefish.probes.v1", "capacity": True, "probes": []}),
+        ("unknown field `extra`|object of format", {"format": "tilefish.probes.v1", "capacity": 8, "probes": [], "extra": 1}),
         ("id", {"format": "tilefish.probes.v1", "capacity": 8, "probes": [{**probe, "id": 2}]}),
         ("id", {"format": "tilefish.probes.v1", "capacity": 8, "probes": [probe, probe]}),
         ("name", {"format": "tilefish.probes.v1", "capacity": 8, "probes": [probe, {**probe, "id": 4}]}),
-        ("sites", {"format": "tilefish.probes.v1", "capacity": 8, "probes": [{**probe, "sites": [{"loc": 1, "role": "", "function": ""}]}]}),
-        ("object of id", {"format": "tilefish.probes.v1", "capacity": 8, "probes": [{**probe, "more": 1}]}),
+        ("expected a string|sites", {"format": "tilefish.probes.v1", "capacity": 8, "probes": [{**probe, "sites": [{"loc": 1, "role": "", "function": ""}]}]}),
+        ("unknown field `more`|object of id", {"format": "tilefish.probes.v1", "capacity": 8, "probes": [{**probe, "more": 1}]}),
     ]
     for match, field in cases:
         doc = json.loads(json.dumps(good))

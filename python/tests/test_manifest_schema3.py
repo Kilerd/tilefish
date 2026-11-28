@@ -157,7 +157,7 @@ def test_a_strided_entry_of_32_dimension_names_is_read_and_one_of_33_is_not(tmp_
     Manifest.load(tmp_path / "m", pin=manifest_digest(doc))
     doc["kernels"][0]["dims"]["d28"] = {}
     path.write_text(json.dumps(doc))
-    with pytest.raises(TilefishManifestError, match=r"a kernel may use at most 32 dimension names, and this one has 33"):
+    with pytest.raises(TilefishManifestError, match=r"a kernel may use at most 32 dimension names"):
         Manifest.load(tmp_path / "m", pin=manifest_digest(doc))
 
 

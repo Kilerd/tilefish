@@ -306,7 +306,7 @@ def test_a_library_entry_without_its_sm_count_is_refused(tmp_path):
     doc = json.loads((tmp_path / "m" / "manifest.json").read_text())
     del doc["library"][3]["sm_count"]
     (tmp_path / "m" / "manifest.json").write_text(json.dumps(doc))
-    with pytest.raises(TilefishManifestError, match=r"library entry #3 .*missing \['sm_count'\]"):
+    with pytest.raises(TilefishManifestError, match=r"library entry #3 .*missing field `sm_count`"):
         Manifest.load(tmp_path / "m")
 
 
@@ -343,7 +343,7 @@ def test_a_schema_2_manifest_is_refused_and_becomes_schema_3_by_three_additions(
     directory = tmp_path / "old"
     shutil.copytree(fake_manifest.directory, directory)
     (directory / "manifest.json").write_text(json.dumps(old, indent=2) + "\n")
-    with pytest.raises(TilefishManifestError, match="schema 2, which an older tilefish wrote.*Re-export it"):
+    with pytest.raises(TilefishManifestError, match="schema 2, which an older tilefish wrote.*Export it again"):
         Manifest.load(directory)  # Python reads schema 3 only
     assert migrate_doc(old) == doc
     assert migrated_copy(directory, tmp_path / "new") == doc  # the directory too: the manifest rewritten, the cubins as they are
@@ -630,7 +630,7 @@ def test_a_directory_is_loaded_only_with_a_pin_and_only_the_pinned_manifest_is_t
     directory, digest = fake_manifest.directory, fake_manifest.digest
     with pytest.raises(TilefishManifestError, match="without a trust anchor.*pin="):
         rust.emit(directory, out)
-    with pytest.raises(TilefishManifestError, match=r"has digest .* but the pin is " + "0" * 64):
+    with pytest.raises(TilefishManifestError, match=r"has digest .* but the pin (is|says) " + "0" * 64):
         rust.emit(directory, out, pin="0" * 64)
     with pytest.raises(TilefishManifestError, match="64 lowercase hex digits"):
         rust.emit(directory, out, pin="abc")
@@ -658,9 +658,9 @@ def test_a_manifest_that_was_changed_after_it_was_pinned_is_not_the_one_that_was
     doc = json.loads((other / "manifest.json").read_text())
     doc["kernels"][0]["grid"] = "(n,)"
     (other / "manifest.json").write_text(json.dumps(doc, indent=2) + "\n")
-    with pytest.raises(TilefishManifestError, match="but the pin is " + fake_manifest.digest):
+    with pytest.raises(TilefishManifestError, match="but the pin (is|says) " + fake_manifest.digest):
         rust.emit(other, tmp_path / "out.rs", pin=fake_manifest.digest)
-    with pytest.raises(TilefishManifestError, match="but the pin is"):
+    with pytest.raises(TilefishManifestError, match="but the pin (is|says)"):
         Manifest.load(other, pin=fake_manifest.digest)
     assert not (tmp_path / "out.rs").exists()
 
@@ -670,7 +670,7 @@ def test_a_pin_is_checked_before_a_cubin_is_read(fake_manifest, tmp_path):
     shutil.copytree(fake_manifest.directory, other)
     for cubin in other.glob("*.cubin"):
         cubin.unlink()
-    with pytest.raises(TilefishManifestError, match="but the pin is"):  # not "cannot read the cubin"
+    with pytest.raises(TilefishManifestError, match="but the pin (is|says)"):  # not "cannot read the cubin"
         Manifest.load(other, pin="2" * 64)
     with pytest.raises(TilefishManifestError, match="cannot read the cubin"):
         Manifest.load(other, pin=fake_manifest.digest)

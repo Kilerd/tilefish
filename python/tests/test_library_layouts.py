@@ -133,7 +133,7 @@ def test_the_reader_holds_the_layout_to_the_leading_dimensions_and_the_shapes():
     refuses(tt, lambda e: e.update(transb="N"), "the leading dimensions must be lda = ldb = k")  # TN with ldb = m
     refuses(tt, lambda e: e.update(transb="N", ldb=1024), r"abi.params\[0\].shape\[0\] is 1024 = 1024, but m, n and k say 32")  # a is [k, m]
     refuses(tt, lambda e: e.update(transa="N"), r"the leading dimensions of the layout NT must be lda = n, ldb = m")
-    refuses(tt, lambda e: e.update(transb="t"), "transa and transb must each be 'T' or 'N'")
+    refuses(tt, lambda e: e.update(transb="t"), r'''transa and transb must each be ['"]T['"] or ['"]N['"]''')
     nt = declare(nt_f16_bias, layout="NT")
     refuses(nt, lambda e: e.update(lda=1024), r"the leading dimensions of the layout NT must be lda = n, ldb = m and ldc = ldd = n \(cuBLAS sees b \[k, n\] as its A, a \[k, m\] as its B")
     refuses(nt, lambda e: e["abi"]["params"][0].update(shape=["M", 1024]), "but m, n and k say")

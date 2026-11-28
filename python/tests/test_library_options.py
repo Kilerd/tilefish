@@ -277,7 +277,7 @@ def test_the_optional_fields_are_absent_or_their_one_value():
     ):
         with pytest.raises(TilefishManifestError, match=rf"{key} is absent \(the default\) or {json.dumps(_library.OPTIONAL_ENTRY_FIELDS[key])}, got"):
             validate_entry(entry_with(**{key: bad}))
-    with pytest.raises(TilefishManifestError, match="may have \\['heuristic', 'algo_source', 'allow_bf16_reduction', 'allow_f16_reduction', 'allow_f32_reduction', 'sm_count_target'\\]; unknown \\['reduction'\\]"):
+    with pytest.raises(TilefishManifestError, match=r"unknown \['reduction'\]|unknown field `reduction`"):
         validate_entry(entry_with(reduction="bf16"))
 
 

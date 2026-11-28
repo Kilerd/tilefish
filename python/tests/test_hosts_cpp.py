@@ -144,7 +144,7 @@ def test_a_manifest_is_taken_only_pinned(fake_manifest, tmp_path):
     directory, digest = fake_manifest.directory, fake_manifest.digest
     with pytest.raises(TilefishManifestError, match="without a trust anchor.*C\\+\\+ source"):
         cpp.emit(directory, out)
-    with pytest.raises(TilefishManifestError, match="but the pin is " + "0" * 64):
+    with pytest.raises(TilefishManifestError, match="but the pin (is|says) " + "0" * 64):
         cpp.emit(directory, out, pin="0" * 64)
     loose = Manifest.load(directory)
     with pytest.raises(TilefishManifestError, match="is not pinned"):

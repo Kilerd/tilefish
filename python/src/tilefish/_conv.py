@@ -813,17 +813,6 @@ def check_built(built: BuiltConv, device_index: int) -> int:
 # -- reading an entry back ---------------------------------------------------------------------------------------------------------
 
 
-def _bad(where: str, message: str) -> Any:
-    raise TilefishManifestError(f"library entry {where}: {message}")
-
-
-def _ints(entry: "dict[str, Any]", key: str, count: int, low: int, where: str) -> "list[int]":
-    v = entry[key]
-    if not isinstance(v, list) or len(v) != count or any(not sv.is_int(x) or not low <= x <= sv.MAX_ELEMENTS for x in v):
-        _bad(where, f"{key} must be a list of {count} ints from {low} to {sv.MAX_ELEMENTS} (one per spatial axis), got {v!r}")
-    return v
-
-
 def problem_of_entry(entry: "dict[str, Any]", where: str = "#0") -> Any:
     """The :class:`tilefish._cudnn.Problem` an entry says (the entry was validated: :func:`validate_entry`)."""
     from . import _cudnn
@@ -837,201 +826,18 @@ def problem_of_entry(entry: "dict[str, Any]", where: str = "#0") -> Any:
 def validate_entry(entry: Any, index: int = 0) -> None:
     """Strict reading of one ``cudnn.conv_fwd`` entry of the manifest's ``library`` section (raises :class:`TilefishManifestError`).
 
-    Every field must be present and exactly typed, and the redundant ones must agree: the problem (``dtypes``, ``layout``, ``n``, ``c``, ``k``,
-    ``groups``, the spatial lists, ``math``, ``alignment``) is one cuDNN takes, ``output`` is its output, the shapes of ``x``, ``w`` and ``out`` are its
-    shapes in the layout under the buckets, every pointer is aligned to ``alignment``, the pin is of the API its ``choice`` asks (``v7``: legacy;
-    ``instant``, ``mode_b``: backend), an ``sm_count_target`` is at most ``sm_count`` (on a legacy pin only when it was imported), and a ``canary`` is
-    ``{"seed": s, "y_digest": d}`` (``s`` from 0 to 2**32 - 1, ``d`` 32 lowercase hex digits)."""
-    from . import _cudnn
+    Delegates validation to the Rust host (`crates/tilefish` via :mod:`tilefish._native`), keeping one source of truth."""
+    from . import _native
 
-    where = f"#{index}"
     if not isinstance(entry, dict):
-        _bad(where, f"is not an object: {entry!r}")
-    where = f"#{index} ({entry.get('stem')!r})"
-    missing = [k for k in ENTRY_KEYS if k not in entry]
-    unknown = sorted(str(k) for k in set(entry) - set(ENTRY_KEYS) - set(OPTIONAL_FIELDS))
-    if missing or unknown:
-        _bad(
-            where,
-            f"a {IMPL} entry must have exactly the fields {ENTRY_KEYS} and may have {list(OPTIONAL_FIELDS)}"
-            + (f"; missing {missing}" if missing else "")
-            + (f"; unknown {unknown}" if unknown else ""),
-        )
+        raise TilefishManifestError(f"library entry #{index}: is not an object: {entry!r}")
+    if entry.get("impl") != IMPL:
+        raise TilefishManifestError(f"library entry #{index} ({entry.get('stem')!r}): impl must be {IMPL!r}, got {entry.get('impl')!r}")
     try:
-        stem = entry["stem"]
-        if not isinstance(stem, str) or not sv._STEM.match(stem):
-            _bad(where, f"stem must look like 'conv' or 'conv.T646', got {stem!r}")
-        sv._ident(entry["op"], "op")
-        arch = entry["arch"]
-        if not isinstance(arch, str) or not arch.startswith("sm_") or not arch[3:].isdigit() or len(arch[3:]) not in _ARCH_LEN:
-            _bad(where, f"arch must look like 'sm_103', got {arch!r}")
-        if entry["impl"] != IMPL:
-            _bad(where, f"impl must be {IMPL!r}, got {entry['impl']!r}")
-        dtypes = entry["dtypes"]
-        dtype = dtypes.get("x") if isinstance(dtypes, dict) else None
-        if dtype not in _cudnn.DTYPES or dtypes != {"x": dtype, "w": dtype, "y": dtype}:
-            _bad(where, f"dtypes must be {{'x': T, 'w': T, 'y': T}} with T one of {list(_cudnn.DTYPES)}, got {dtypes!r}")
-        if entry["compute_type"] != COMPUTE_TYPE:
-            _bad(where, f"compute_type must be {COMPUTE_TYPE!r}, got {entry['compute_type']!r}")
-        if entry["math"] not in _cudnn.MATHS:
-            _bad(where, f"math must be one of {list(_cudnn.MATHS)}, got {entry['math']!r}")
-        if entry["layout"] not in _cudnn.LAYOUTS:
-            _bad(where, f"layout must be one of {list(_cudnn.LAYOUTS)}, got {entry['layout']!r}")
-        for key in ("n", "c", "k", "groups"):
-            if not sv.is_int(entry[key]) or not 1 <= entry[key] <= sv.MAX_ELEMENTS:
-                _bad(where, f"{key} must be an int from 1 to {sv.MAX_ELEMENTS}, got {entry[key]!r}")
-        inp = entry["input"]
-        if not isinstance(inp, list) or not 1 <= len(inp) <= 3:
-            _bad(where, f"input must be a list of 1 to 3 spatial sizes, got {inp!r}")
-        count = len(inp)
-        _ints(entry, "input", count, 1, where)
-        _ints(entry, "filter", count, 1, where)
-        _ints(entry, "output", count, 1, where)
-        _ints(entry, "stride", count, 1, where)
-        _ints(entry, "padding", count, 0, where)
-        _ints(entry, "dilation", count, 1, where)
-        if not sv.is_int(entry["alignment"]) or entry["alignment"] not in _cudnn.ALIGNMENTS:
-            _bad(where, f"alignment must be one of {list(_cudnn.ALIGNMENTS)}, got {entry['alignment']!r}")
-        try:
-            problem = problem_of_entry(entry, where)
-        except TilefishRuntimeError as e:
-            return _bad(where, f"not a convolution cuDNN takes: {str(e).removeprefix('cuDNN convolution: ')}")
-        if list(problem.output) != entry["output"]:
-            _bad(where, f"output must be the output of the convolution, {list(problem.output)}, got {entry['output']!r}")
-        ws = entry["workspace_bytes"]
-        if not sv.is_int(ws) or not 1 <= ws <= MAX_WORKSPACE_BYTES:
-            _bad(where, f"workspace_bytes must be an int from 1 to 2**40, got {ws!r}")
-        if entry["choice"] not in CHOICES:
-            _bad(where, f"choice must be one of {list(CHOICES)}, got {entry['choice']!r}")
-        pin = entry["pin"]
-        if not isinstance(pin, dict) or (pin.get("api"), set(pin)) not in (("legacy", {"api", "algo"}), ("backend", {"api", "engine", "knobs"})):
-            _bad(where, f"pin must be {{'api': 'legacy', 'algo': a}} or {{'api': 'backend', 'engine': e, 'knobs': [[t, v], ...]}}, got {pin!r}")
-        if pin["api"] == "legacy" and not sv.is_int(pin["algo"]):
-            _bad(where, f"the algorithm of a legacy pin must be an int, got {pin['algo']!r}")
-        if pin["api"] == "backend" and (
-            not sv.is_int(pin["engine"]) or not isinstance(pin["knobs"], list) or any(not isinstance(kv, list) or len(kv) != 2 or not all(sv.is_int(x) for x in kv) for kv in pin["knobs"])
-        ):
-            _bad(where, f"a backend pin has an int engine and knobs [[type, value], ...] of ints, got {pin!r}")
-        try:
-            parsed = _cudnn.pin_of(pin)
-        except TilefishRuntimeError as e:
-            return _bad(where, str(e))
-        wanted_api = _cudnn.HEURISTICS.get(entry["choice"])
-        if wanted_api is not None and parsed.api != wanted_api:
-            _bad(where, f"the choice {entry['choice']!r} pins a {wanted_api} pin, got a {parsed.api} one")
-        if not sv.is_int(entry["cudnn_version"]) or entry["cudnn_version"] < 1:
-            _bad(where, f"cudnn_version must be a positive int, got {entry['cudnn_version']!r}")
-        if not sv.is_int(entry["sm_count"]) or entry["sm_count"] < 1:
-            _bad(where, f"sm_count must be a positive int (the multiprocessors of the device the pin was chosen on), got {entry['sm_count']!r}")
-        if "sm_count_target" in entry:
-            target = entry["sm_count_target"]
-            if not sv.is_int(target) or not 1 <= target <= entry["sm_count"]:
-                _bad(where, f"sm_count_target is absent or an int from 1 to sm_count ({entry['sm_count']}), got {target!r}")
-            if parsed.api == "legacy" and entry["choice"] != "imported":
-                _bad(where, "a legacy pin has an sm_count_target only when it was imported (the legacy API takes no target)")
-        if "canary" in entry:
-            canary = entry["canary"]
-            if isinstance(canary, dict) and "y_sha256" in canary:
-                _bad(where, "a canary of tilefish's first form ('y_sha256': host-made operands, a host sha256) is no longer read: export the manifest again")
-            if (
-                not isinstance(canary, dict)
-                or set(canary) != {"seed", "y_digest"}
-                or not sv.is_int(canary["seed"])
-                or not 0 <= canary["seed"] <= MAX_CANARY_SEED
-                or not isinstance(canary["y_digest"], str)
-                or not _DIGEST32.match(canary["y_digest"])
-            ):
-                _bad(where, f"canary is absent or {{'seed': an int from 0 to 2**32 - 1, 'y_digest': 32 lowercase hex digits}}, got {canary!r}")
-        if not (isinstance(entry["declaration_digest"], str) and sv._DIGEST.match(entry["declaration_digest"])):
-            _bad(where, f"declaration_digest must be 64 lowercase hex digits (a sha256), got {entry['declaration_digest']!r}")
-        buckets = entry["buckets"]
-        if not isinstance(buckets, dict):
-            _bad(where, "buckets must be an object")
-        for name, value in buckets.items():
-            sv._ident(name, "bucket dimension name")
-            sv._int(value, f"bucket value of {name}", 1)
-        abi = entry["abi"]
-        sv._keys(abi, "abi", ["params"])
-        params = abi["params"]
-        shapes = [problem.tilefish_shape("x"), problem.tilefish_shape("w"), problem.tilefish_shape("y")]
-        if not isinstance(params, list) or len(params) != 3:
-            _bad(where, "abi.params must list 3 pointers (x, w, out in this order)")
-        seen: "set[str]" = set()
-        from ._library import _eval_static
-
-        for i, (p, shape) in enumerate(zip(params, shapes)):
-            sv._keys(p, f"abi.params[{i}]", ["index", "name", "kind", "dtype", "access", "shape"])
-            sv._ident(p["name"], f"abi.params[{i}].name")
-            access = "out" if i == 2 else "in"
-            if not sv.is_int(p["index"]) or p["index"] != i or p["kind"] != "pointer" or p["dtype"] != dtype or p["access"] != access:
-                _bad(where, f"abi.params[{i}] must be the {dtype} pointer #{i} with access {access}")
-            if p["name"] in seen:
-                _bad(where, f"the name {p['name']!r} is used twice")
-            seen.add(p["name"])
-            if not isinstance(p["shape"], list) or len(p["shape"]) != len(shape):
-                _bad(where, f"abi.params[{i}].shape must have {len(shape)} entries")
-            for axis, (entry_dim, size) in enumerate(zip(p["shape"], shape)):
-                if sv.is_int(entry_dim):
-                    value = entry_dim
-                elif isinstance(entry_dim, str):
-                    value = _eval_static(entry_dim, buckets, f"{where} abi.params[{i}].shape[{axis}]")
-                else:
-                    return _bad(where, f"abi.params[{i}].shape[{axis}] must be an int or a dimension expression, got {entry_dim!r}")
-                if value != size:
-                    _bad(where, f"abi.params[{i}].shape[{axis}] is {entry_dim!r} = {value}, but the problem says {size}")
-        _validate_preconditions(entry, params, buckets, where)
-        if stem != entry["op"] + "".join(f".{k_}{v}" for k_, v in buckets.items()):
-            _bad(where, f"stem {stem!r} does not match op {entry['op']!r} and buckets {buckets}")
-    except TilefishSpecError as e:
-        raise TilefishManifestError(f"library entry {where}: {str(e).removeprefix('malformed compile spec: ')}") from None
-    except (KeyError, TypeError, ValueError, AttributeError, IndexError, OverflowError, RecursionError) as e:
-        raise TilefishManifestError(f"library entry {where} is malformed: {type(e).__name__}: {e}") from None
-
-
-def _validate_preconditions(entry: "dict[str, Any]", params: "list[Any]", buckets: "dict[str, int]", where: str) -> None:
-    pres = entry["preconditions"]
-    if not isinstance(pres, list):
-        _bad(where, "preconditions must be a list")
-    aligned: "set[int]" = set()
-    bucket_pres: "dict[str, int]" = {}
-    for pre in pres:
-        sv.validate_precondition(pre)
-        kind = pre["kind"]
-        if kind == "bucket":
-            if pre["dim"] in bucket_pres or buckets.get(pre["dim"]) != pre["value"] or pre["value"] not in pre["buckets"]:
-                _bad(where, f"the bucket precondition for {pre['dim']} disagrees with buckets")
-            bucket_pres[pre["dim"]] = pre["value"]
-        elif kind == "pointer_alignment":
-            if pre["index"] in aligned or pre["bytes"] != entry["alignment"] or not 0 <= pre["index"] < len(params) or params[pre["index"]]["name"] != pre["arg"]:
-                _bad(where, f"pointer_alignment must be the entry's alignment ({entry['alignment']} bytes), once per pointer, on the pointer it names")
-            aligned.add(pre["index"])
-        elif kind == "static_size":
-            p = params[pre["index"]] if 0 <= pre["index"] < len(params) else None
-            if p is None or p["name"] != pre["arg"] or pre["axis"] >= len(p["shape"]) or p["shape"][pre["axis"]] != pre["value"]:
-                _bad(where, "static_size does not match the shape of the pointer it names")
-        else:
-            _bad(where, f"a {kind} precondition does not belong in a library entry")
-    if aligned != set(range(len(params))):
-        _bad(where, "every pointer needs exactly one pointer_alignment precondition")
-    if bucket_pres.keys() != buckets.keys():
-        _bad(where, "every bucket needs exactly one bucket precondition")
-    table = entry["dims"]
-    if not isinstance(table, dict):
-        _bad(where, "dims must be an object")
-    for name, c in table.items():
-        sv._ident(name, "dims name")
-        sv._keys(c, f"dims.{name}", [], ["divisible_by", "buckets", "bucket"])
-        if "divisible_by" in c:
-            sv._int(c["divisible_by"], f"dims.{name}.divisible_by", 1)
-        if "buckets" in c:
-            b = c["buckets"]
-            if not isinstance(b, list) or not b or any(not sv.is_int(x) or x < 1 for x in b) or b != sorted(set(b)):
-                _bad(where, f"dims.{name}.buckets must be a sorted list of distinct positive ints")
-        if "bucket" in c and ("buckets" not in c or not sv.is_int(c["bucket"]) or c["bucket"] not in c["buckets"] or buckets.get(name) != c["bucket"]):
-            _bad(where, f"dims.{name}.bucket must be one of its buckets and the bucket of this entry")
-    for name in buckets:
-        if table.get(name, {}).get("bucket") != buckets[name]:
-            _bad(where, f"every bucketed dimension needs its bucket in dims: {name} has none")
+        raw = json.dumps(entry, allow_nan=False)
+    except (TypeError, ValueError) as e:
+        raise TilefishManifestError(f"library entry #{index} ({entry.get('stem')!r}): {e}") from None
+    _native.validate_library_entry(raw, index)
 
 
 # -- running -----------------------------------------------------------------------------------------------------------------------

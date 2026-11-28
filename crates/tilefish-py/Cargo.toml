@@ -1,0 +1,28 @@
+[package]
+name = "tilefish-py"
+version = "0.0.15"
+edition = "2024"
+description = "PyO3 Python bindings for the tilefish Rust runtime (single source of truth for manifest/plan validation and GPU replay)."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Kilerd/tilefish"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["abi3-py310"] }
+serde_json = "1.0.154"
+tilefish = { path = "../tilefish", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+default = ["cuda-12080"]
+extension-module = ["pyo3/extension-module"]
+cuda-12040 = ["tilefish/cuda-12040"]
+cuda-12080 = ["tilefish/cuda-12080"]
+cuda-13000 = ["tilefish/cuda-13000"]
+cuda-13020 = ["tilefish/cuda-13020"]

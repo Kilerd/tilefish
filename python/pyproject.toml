@@ -24,7 +24,7 @@ gpu = ["torch>=2.9", "triton>=3.5", "cuda-python>=12.8"]
 sass = ["nvidia-cuda-nvdisasm>=13; sys_platform == 'linux' or sys_platform == 'win32'"]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "maturin>=1.8,<2.0"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -34,5 +34,11 @@ markers = [
 ]
 
 [build-system]
-requires = ["uv_build>=0.13.6,<0.14"]
-build-backend = "uv_build"
+requires = ["maturin>=1.8,<2.0"]
+build-backend = "maturin"
+
+[tool.maturin]
+manifest-path = "../crates/tilefish-py/Cargo.toml"
+python-source = "src"
+module-name = "tilefish._native"
+features = ["extension-module"]

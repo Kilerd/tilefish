@@ -517,7 +517,7 @@ def test_a_replay_refuses_an_entry_of_another_declaration_or_another_abi(tmp_pat
     e = next(e for e in doc["kernels"] if e["stem"] == "gemm.M128")
     e["abi"]["params"][3]["shape"] = [256, 64]
     path.write_text(json.dumps(doc))
-    with pytest.raises(TilefishManifestError, match="is not a binary of the compile spec: parameter 'c' has"):
+    with pytest.raises(TilefishManifestError, match="max_elements precondition of c"):
         Manifest.load(path).built_kernel(spec, "sm_103", pinned=True)
 
 
@@ -543,7 +543,7 @@ def mutate(path, change, stem="gemm.M128"):
         (lambda e: e.update(binary={"source": "cute", "cutlass_dsl": DSL}), "binary of a CuTe DSL kernel must be"),
         (lambda e: e.update(binary={"source": "cute", "cutlass_dsl": "four", "options": ""}), "binary of a CuTe DSL kernel must be"),
         (lambda e: e.update(toolchain={"cutlass_dsl": DSL, "ptxas": "x"}), "the toolchain of a CuTe DSL kernel is"),
-        (lambda e: e["toolchain"].update(cutlass_dsl="4.8.0"), "toolchain.cutlass_dsl '4.8.0' is not binary.cutlass_dsl"),
+        (lambda e: e["toolchain"].update(cutlass_dsl="4.8.0"), 'toolchain.cutlass_dsl "4.8.0" is not binary.cutlass_dsl'),
         (lambda e: e.update(source_digest_kind="tilefish.binary.v1"), "with source_digest_kind 'tilefish.cute.v1'"),
         (lambda e: e.update(grid="(M, 2, 1)"), "the grid of a CuTe DSL kernel is integers"),
         (lambda e: e.update(ptx_target="sm_90a"), "ptx_target of a CuTe DSL kernel is the .target of its PTX"),
