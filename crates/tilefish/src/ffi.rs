@@ -30,6 +30,7 @@ use crate::tensor::{Backing, TensorArg};
 pub(crate) mod cublaslt;
 pub(crate) mod cudnn;
 pub(crate) mod green;
+pub(crate) mod pinned;
 pub(crate) mod plan;
 
 #[cfg(target_endian = "big")]

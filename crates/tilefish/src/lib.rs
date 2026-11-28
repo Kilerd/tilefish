@@ -271,7 +271,7 @@
 //! a GEMM holds the context it was loaded in
 //! ([`Manifest::kernel`] and [`Manifest::gemm`] take an `&Arc<CudaContext>`), and so keeps it, its module (or its cuBLASLt handle) and its
 //! function alive. The host takes on obligations in exactly two places (and the items of `src/region.rs`, `src/ffi.rs`,
-//! `src/ffi/cublaslt.rs`, `src/ffi/green.rs`, `src/ffi/plan.rs`, `src/ffi/cudnn.rs` and `src/canary.rs` (the launches of a canary's kernels), and
+//! `src/ffi/cublaslt.rs`, `src/ffi/green.rs`, `src/ffi/pinned.rs`, `src/ffi/plan.rs`, `src/ffi/cudnn.rs` and `src/canary.rs` (the launches of a canary's kernels), and
 //! the runs of a canary in `src/conv.rs` and `src/gemm.rs`, the only ones with `unsafe`, each say why they are sound):
 //!
 //! * [`DevicePtr::from_raw`] (`unsafe`): the host vouches for a region of device memory, by address, byte length, device and lifetime:
@@ -308,6 +308,7 @@ mod library;
 mod manifest;
 mod memory;
 mod par;
+mod pinned;
 mod plan;
 mod plan_run;
 mod plan_set;
@@ -343,6 +344,7 @@ pub use manifest::{
     manifest_digest,
 };
 pub use memory::{CudaRead, CudaWrite};
+pub use pinned::PinnedHostBuffer;
 pub use plan::{DeviceInfo, GLOBAL_SCRATCH, Plan, Prepared, TensorMapEncode};
 pub use plan_run::{CapturedPlan, CarriedLayout, DevScalar, PlanRun, SharedArena, Tap, WeightedRun};
 pub use plan_set::{PLAN_SET_NAME, PLAN_SET_SCHEMA, PlanSet, SetRun, plan_file_name, plan_set_digest};
@@ -703,7 +705,7 @@ mod safety_doctests {
     /// without borrowing the arena, the weighted run, or local slices, and all runtime handles are `Send`.
     ///
     /// ```no_run
-    /// use tilefish::{Bf16, DType, GreenContext, LaunchPlan, Pin, TensorMut, WeightArenaBuilder};
+    /// use tilefish::{Bf16, DType, GreenContext, LaunchPlan, Pin, PinnedHostBuffer, TensorMut, WeightArenaBuilder};
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let (gctx, _rest) = GreenContext::split_with_remainder(0, 8)?;
     /// let stream = gctx.new_stream()?;
@@ -715,14 +717,22 @@ mod safety_doctests {
     /// let weights = builder.upload(&stream)?;
     /// let weighted = weights.bind(&run)?;
     /// drop(weights); // `weighted` keeps the device weight allocation alive via Arc
+    /// let x = stream.alloc_zeros::<u8>(64 * 64 * 2)?;
     /// let y = stream.alloc_zeros::<u8>(64 * 64 * 2)?;
     /// let mut graph: tilefish::CapturedPlan<'static> = weighted.capture(
     ///     &stream,
-    ///     vec![("out0", TensorMut::<Bf16>::from_owned(y, vec![64, 64])?.into_arg())],
+    ///     vec![
+    ///         ("x", TensorMut::<Bf16>::from_owned(x, vec![64, 64])?.into_arg()),
+    ///         ("out0", TensorMut::<Bf16>::from_owned(y, vec![64, 64])?.into_arg()),
+    ///     ],
     ///     &[],
     /// )?;
     /// drop(weighted); // `graph` owns both its I/O buffers and an Arc to the shared weights
+    /// let mut host_in = PinnedHostBuffer::<u16>::new(gctx.context(), 64 * 64)?;
+    /// let mut host_out = PinnedHostBuffer::<u16>::new(gctx.context(), 64 * 64)?;
+    /// host_in.copy_slice_to_device(&stream, &[0u16; 64 * 64], &mut graph.external_mut("x")?)?;
     /// graph.replay(&stream)?;
+    /// let _out: &[u16] = host_out.copy_from_device_sync(&stream, &graph.external("out0")?, 64 * 64)?;
     /// # Ok(()) }
     /// ```
     fn a_weight_arena_captures_without_borrowing_itself() {}
@@ -754,5 +764,7 @@ mod send_sync_tests {
         assert_send_sync::<WeightArena>();
         assert_send_sync::<WeightArenaBuilder>();
         assert_send_sync::<GreenContext>();
+        assert_send_sync::<PinnedHostBuffer<u8>>();
+        assert_send_sync::<PinnedHostBuffer<f32>>();
     }
 }

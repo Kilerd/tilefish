@@ -161,9 +161,10 @@ returns a `WeightedRun`, whose `launch`, `launch_tapped`, `check` and `capture` 
 weights are borrowed for the life of the `WeightedRun`). For `'static`, zero-`unsafe` ownership across structs and worker threads, pack model
 weights into one 256-byte aligned immutable device buffer with `WeightArenaBuilder` / `WeightArena` (`WeightArena::bind`,
 `WeightArena::bind_with_prefixes`, `WeightArena::bind_set` -> `WeightedSetRun`, and `TensorArg::from_shared` / `TensorRef::from_shared` over
-`Arc<CudaSlice<u8>>`), and move owned I/O buffers into a self-contained `CapturedPlan<'static>` with `TensorArg::from_owned` /
-`TensorMut::from_owned`: `TensorRef`, `TensorMut`, `TensorArg`, and `CapturedPlan` are `Send`, while `PlanRun`, `SharedArena`, `WeightedRun`,
-`WeightedSetRun`, `WeightArena`, and `GreenContext` are `Send + Sync`. On CUDA 12.4+, `GreenContext::split`, `GreenContext::split_disjoint`,
+`Arc<CudaSlice<u8>>`), move owned I/O buffers into a self-contained `CapturedPlan<'static>` with `TensorArg::from_owned` /
+`TensorMut::from_owned`, and stage async prefix H2D/D2H transfers with cached portable page-locked memory via `PinnedHostBuffer<T>`: `TensorRef`,
+`TensorMut`, `TensorArg`, and `CapturedPlan` are `Send`, while `PlanRun`, `SharedArena`, `WeightedRun`,
+`WeightedSetRun`, `WeightArena`, `PinnedHostBuffer`, and `GreenContext` are `Send + Sync`. On CUDA 12.4+, `GreenContext::split`, `GreenContext::split_disjoint`,
 and `GreenContext::split_with_remainder` create SM-partitioned CUDA green contexts with a standard `cudarc` `CudaContext` (paired with
 `Manifest::with_sm_partition`, `LaunchPlan::with_sm_partition`, or `PlanSet::with_sm_partition`) and retire them safely via
 `cuGreenCtxDestroy` without ever calling `cuCtxDestroy_v2`. A plan set (several plans exported together with one manifest, `plans.json` its index)
