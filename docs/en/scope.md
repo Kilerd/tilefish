@@ -10,15 +10,16 @@ Rust or C/C++.
 
 1. **Types.** Every tensor carries its shape, dtype, layout and quantization format; operators have typed signatures.
 2. **Four declarations.**
-   - `@tilefish.kernel`: small kernels that tilefish lowers itself.
-   - `@tilefish.extern`: kernels written elsewhere. Triton, Gluon, CuTe DSL, and prebuilt PTX or cubin all come in this way.
+   - `@tilefish.kernel`: small memory-bound glue kernels (elementwise, row norms, activation/quantize prologues & epilogues) that tilefish lowers and fuses itself.
+   - `@tilefish.extern`: heavy kernels written elsewhere. Triton, Gluon, CuTe DSL, CUTLASS, and prebuilt PTX or cubin all come in this way.
    - `@tilefish.library`: pinned library calls (cuBLASLt GEMMs, cuDNN convolutions).
    - `@tilefish.graph`: a model step as a plan over these operators.
-3. **Build once, pin the result.** Cubins, the manifest and the plans are exported once and checked by digests. An
-   export is reproducible from any directory, and on another machine with the same toolchain and GPU architecture.
-4. **Thin hosts.** Python, Rust and C/C++ load the same artifact and launch it the same way. No host re-derives anything.
+3. **Pick the fastest backend, build once, lock the result.** Cubins, the manifest and the plans are exported once, verified by digests, and locked (`tilefish.lock.v3`) for deterministic CPU rebuilds.
+4. **Zero-overhead hosts.** Python (via `tilefish-py`) and Rust (`crates/tilefish`, enabling `forbid(unsafe_code)` in downstream engines) load the same artifact and launch it the same way. C++ host (`tilefish-capi`) is deferred until a concrete production consumer needs it.
 5. **Numerics written down.** Rounding points, accumulation types, reduction orders and what "exact" means are part
-   of the contract. This is what lets a model be migrated byte for byte from an existing implementation.
+   of the contract — enabling safe byte-identical migration as a verification step while keeping performance and maintainability as the long-term goal.
+
+See [`goal.md`](../../goal.md) for the full north star and phased roadmap.
 
 Supporting tools sit around the core: `tilefish-explain` with SASS checks, probes, the fusion advisor, and the exact
 fusion of graph-body arithmetic.

@@ -1517,14 +1517,16 @@ def _cute_grid(b: BuiltKernel) -> str:
     return "(" + ", ".join(str(int(g)) for g in b.cute["grid"]) + ")"
 
 
-def manifest_dict(built: "Iterable[BuiltKernel]", library: "Iterable[Any]" = ()) -> dict[str, Any]:
+def manifest_dict(
+    built: "Iterable[BuiltKernel]", library: "Iterable[Any]" = (), *, tilefish_version: "str | None" = None
+) -> dict[str, Any]:
     """The manifest as a JSON-compatible dict: one entry per kernel, in the order given, and the ``library`` entries (pinned library
     operations such as a cuBLASLt GEMM, each a :class:`~tilefish._library.BuiltLibrary`)."""
     from . import __version__
 
     return {
         "schema": MANIFEST_SCHEMA,
-        "tilefish": __version__,
+        "tilefish": tilefish_version if tilefish_version is not None else __version__,
         "kernels": [_kernel_entry(b) for b in built],
         "library": [lib.entry() for lib in library],
     }
@@ -1614,10 +1616,11 @@ def write_manifest_doc(
     merge: bool = False,
     overwrite: bool = False,
     library: "Iterable[Any]" = (),
+    tilefish_version: "str | None" = None,
 ) -> "tuple[pathlib.Path, dict[str, Any]]":
     """:func:`write_manifest`, returning the path and the manifest document that was written (what ``export`` checks the directory against)."""
     entries = list(built)
-    doc = manifest_dict(entries, library)
+    doc = manifest_dict(entries, library, tilefish_version=tilefish_version)
     keys = [(e["stem"], e["arch"]) for e in doc["kernels"]]
     if len(set(keys)) != len(keys):
         raise TilefishBuildError("a manifest needs one build per (stem, arch); some appear twice")

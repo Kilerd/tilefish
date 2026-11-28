@@ -1273,8 +1273,15 @@ def _export(
     from . import _selection
 
     selections = _selection.records(chosen, cap, _selection.config_for(lock))
+    tilefish_version = lock.doc["tilefish"] if lock is not None else None
     path, written = write_manifest_doc(
-        built, pathlib.Path(directory) / MANIFEST_NAME, cubins=True, merge=True, overwrite=overwrite, library=pinned_library
+        built,
+        pathlib.Path(directory) / MANIFEST_NAME,
+        cubins=True,
+        merge=True,
+        overwrite=overwrite,
+        library=pinned_library,
+        tilefish_version=tilefish_version,
     )
     loaded = Manifest.load(path, instrumented=True)  # (what this export wrote: the instrumented variant with instrument=, never merged with the other)
     expected = manifest_digest(written)

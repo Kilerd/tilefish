@@ -8,13 +8,15 @@ tilefish 是一门面向 GPU 推理的类型化 DSL。你用类型（形状、dt
 
 1. **类型。** 每个张量都带有它的形状、dtype、布局和量化格式；算子有类型化的签名。
 2. **四种声明。**
-   - `@tilefish.kernel`：由 tilefish 自己下沉（lowering）的小型 kernel（核函数）。
-   - `@tilefish.extern`：在别处编写的 kernel。Triton、Gluon、CuTe DSL 以及预构建的 PTX 或 cubin 都通过这种方式接入。
-   - `@tilefish.library`：已 pin（固定）的库调用（cuBLASLt GEMM（通用矩阵乘）、cuDNN 卷积）。
+   - `@tilefish.kernel`：严格收敛为内存受限的小型胶水融合 kernel（elementwise、row norm、激活/量化 prologue & epilogue），由 tilefish 自己下沉与融合。
+   - `@tilefish.extern`：重算子全部由外部后端接入（Triton、Gluon、CuTe DSL、CUTLASS 以及预构建的 PTX 或 cubin）。
+   - `@tilefish.library`：已 pin（固定）的库调用（cuBLASLt GEMM、cuDNN 卷积）。
    - `@tilefish.graph`：一个模型步骤，表示为基于这些算子的一份 plan（计划）。
-3. **一次构建，pin 住结果。** cubin、manifest 和 plan 只导出一次，并由 digest（摘要）检查。一次导出在任意目录下都可复现，在工具链和 GPU 架构相同的另一台机器上也可复现。
-4. **轻量的 host（宿主）。** Python、Rust 和 C/C++ 加载同一份产物，并以同样的方式启动它。没有哪个 host 会重新推导任何东西。
-5. **写明的数值语义。** 舍入点、累加类型、归约顺序以及“精确（exact）”的含义都是契约的一部分。正是这一点让一个模型可以从现有实现逐字节一致地迁移过来。
+3. **选优、一次构建、锁定结果。** cubin、manifest 和 plan 只导出一次，由 digest 校验并写入锁文件（`tilefish.lock.v3`），支持无 GPU 环境下在 CPU 上逐字节重建。
+4. **零损耗 host（宿主）。** Python（基于 `tilefish-py`）和 Rust（`crates/tilefish`，支持下游完全 `forbid(unsafe_code)`）加载同一份产物并以同样方式执行。C++ host（`tilefish-capi`）暂缓推进，待有明确生产消费方时再重启。
+5. **写明的数值语义。** 舍入点、累加类型、归约顺序以及“精确（exact）”的含义都是契约的一部分——用于安全验证迁移，长期价值则是性能、显存效率与确定性锁定。
+
+完整定位与分阶段路线图见 [`goal.md`](../../goal.md)。
 
 核心之外是一些辅助工具：带 SASS 检查的 `tilefish-explain`、probe（探针）、融合 advisor（建议器），以及 graph（计算图）函数体中算术运算的精确融合。
 

@@ -7,10 +7,10 @@ quantization format of every tensor live in its type, operators come from a
 typed library, and a model is built once into GPU binaries plus a manifest.
 Thin Python, C++ and Rust hosts are generated from the same signatures.
 
-**Status: early preview (0.0.16 on PyPI, 0.0.11 on crates.io; the C++ host builds from this repository).** tilefish types GPU kernels
-written in Triton, Gluon, CuTe DSL or PTX, pinned cuBLASLt and cuDNN calls and kernels it lowers itself, builds a model's graphs into launch plans
-over one arena, and runs the same pinned artefact from Python, Rust and C++. What it is and is not, and how features are added from now on, is in
-[`docs/en/scope.md`](docs/en/scope.md); the other documents are listed in [`docs/en/README.md`](docs/en/README.md).
+**Status: early preview (0.0.18 on PyPI and crates.io; C++ host deferred).** tilefish types GPU kernels
+written in Triton, Gluon, CuTe DSL or PTX, pinned cuBLASLt and cuDNN calls and small glue kernels it lowers itself, builds a model's graphs into launch plans
+over one arena, and runs the same pinned artefact from Python (via `tilefish-py`) and Rust (`crates/tilefish`). The core positioning and roadmap live in
+[`goal.md`](goal.md), scope boundaries in [`docs/en/scope.md`](docs/en/scope.md), and the full guide in [`docs/en/README.md`](docs/en/README.md).
 
 ## Why
 
