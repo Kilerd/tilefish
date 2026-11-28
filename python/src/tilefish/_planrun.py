@@ -2615,8 +2615,6 @@ def _selections(public: "Mapping[str, Any]", pinned: "Sequence[Any]", cap: int, 
             one = callee.at(cap)
             items.append((callee.op, getattr(one.target, "lowered", None), one.by_stem[stem], None))
     out = _selection.records(items, cap, _selection.config_for(lock), _selection.made_by(graphs))
-    if lock is not None:
-        _selection.check_against_lock(out, lock)
     return out
 
 

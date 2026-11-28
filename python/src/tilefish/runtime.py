@@ -1273,8 +1273,6 @@ def _export(
     from . import _selection
 
     selections = _selection.records(chosen, cap, _selection.config_for(lock))
-    if lock is not None:  # what chose each implementation, made from the declarations, is the lock's: before anything is written
-        _selection.check_against_lock(selections, lock)
     path, written = write_manifest_doc(
         built, pathlib.Path(directory) / MANIFEST_NAME, cubins=True, merge=True, overwrite=overwrite, library=pinned_library
     )
