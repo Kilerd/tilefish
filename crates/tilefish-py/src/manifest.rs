@@ -87,11 +87,7 @@ impl NativeManifest {
         instrumented: bool,
     ) -> PyResult<Self> {
         let pin = parse_pin(py, pin, trust_directory)?;
-        let res = if instrumented {
-            Manifest::load_instrumented(path, pin)
-        } else {
-            Manifest::load(path, pin)
-        };
+        let res = if instrumented { Manifest::load_instrumented(path, pin) } else { Manifest::load(path, pin) };
         Ok(Self { inner: res.map_err(|e| to_py_err(py, e))? })
     }
 
@@ -178,10 +174,7 @@ impl NativeManifest {
         let b = extract_buckets(buckets)?;
         let b_refs: Vec<(&str, u64)> = b.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         let arch = resolve_arch(py, arch, &ctx.inner)?;
-        let kernel = self
-            .inner
-            .kernel(&ctx.inner.ctx, name, &b_refs, arch)
-            .map_err(|e| to_py_err(py, e))?;
+        let kernel = self.inner.kernel(&ctx.inner.ctx, name, &b_refs, arch).map_err(|e| to_py_err(py, e))?;
         Ok(NativeKernel { inner: kernel, ctx: Arc::clone(&ctx.inner) })
     }
 
@@ -200,10 +193,7 @@ impl NativeManifest {
         let b = extract_buckets(buckets)?;
         let b_refs: Vec<(&str, u64)> = b.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         let arch = resolve_arch(py, arch, &ctx.inner)?;
-        let gemm = self
-            .inner
-            .gemm(&ctx.inner.ctx, name, &b_refs, arch)
-            .map_err(|e| to_py_err(py, e))?;
+        let gemm = self.inner.gemm(&ctx.inner.ctx, name, &b_refs, arch).map_err(|e| to_py_err(py, e))?;
         Ok(NativeGemm { inner: gemm, ctx: Arc::clone(&ctx.inner) })
     }
 
@@ -222,10 +212,7 @@ impl NativeManifest {
         let b = extract_buckets(buckets)?;
         let b_refs: Vec<(&str, u64)> = b.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         let arch = resolve_arch(py, arch, &ctx.inner)?;
-        let conv = self
-            .inner
-            .conv(&ctx.inner.ctx, name, &b_refs, arch)
-            .map_err(|e| to_py_err(py, e))?;
+        let conv = self.inner.conv(&ctx.inner.ctx, name, &b_refs, arch).map_err(|e| to_py_err(py, e))?;
         Ok(NativeConv { inner: conv, ctx: Arc::clone(&ctx.inner) })
     }
 }
@@ -339,9 +326,7 @@ impl NativeKernel {
         // SAFETY: `owned` stays alive during launch; `stream_ptr` is a valid CUstream of this context.
         let mut args: Vec<_> = owned.iter().map(|t| unsafe { t.as_arg(py) }).collect::<PyResult<_>>()?;
         let stream = unsafe { self.ctx.borrow_stream(stream_ptr) };
-        self.inner
-            .launch_probed_with(&stream, &mut args, &given_refs, &mut guard)
-            .map_err(|e| to_py_err(py, e))
+        self.inner.launch_probed_with(&stream, &mut args, &given_refs, &mut guard).map_err(|e| to_py_err(py, e))
     }
 }
 

@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use pyo3::prelude::*;
 use tilefish::cudarc::driver::sys::{self, CUcontext, CUstream};
 use tilefish::cudarc::driver::{CudaContext, CudaStream, DriverError, result};
-use tilefish::{Arch, CudnnHandle, Error};
+use tilefish::{Arch, CudnnHandle, Error, GreenContext};
 
 use crate::error::{runtime_err, to_py_err};
 
@@ -43,21 +43,26 @@ impl Drop for KeepCurrent {
     }
 }
 
-/// Shared context wrapper keeping a tracking stream alive so cudarc tracks its internal arena memory.
+/// Shared context wrapper keeping a tracking stream (and optional owning `GreenContext`) alive so cudarc tracks its internal arena memory.
 pub(crate) struct Ctx {
     _tracking: Arc<CudaStream>,
     pub(crate) ctx: Arc<CudaContext>,
+    _green: Option<Arc<GreenContext>>,
 }
 
 impl Ctx {
     fn new(py: Python<'_>, ctx: Arc<CudaContext>) -> PyResult<Arc<Self>> {
+        Self::new_with_green(py, ctx, None)
+    }
+
+    fn new_with_green(py: Python<'_>, ctx: Arc<CudaContext>, green: Option<Arc<GreenContext>>) -> PyResult<Arc<Self>> {
         // SAFETY: no allocations happen between disabling and re-enabling event tracking.
         unsafe { ctx.disable_event_tracking() };
         let tracking = ctx.new_stream();
         // SAFETY: as above.
         unsafe { ctx.enable_event_tracking() };
         let tracking = tracking.map_err(|e| driver_err(py, "cuStreamCreate", e))?;
-        Ok(Arc::new(Self { _tracking: tracking, ctx }))
+        Ok(Arc::new(Self { _tracking: tracking, ctx, _green: green }))
     }
 
     /// Borrow a caller's raw `CUstream` (0 for legacy default stream) as a `cudarc::CudaStream`.
@@ -164,9 +169,11 @@ impl NativeContext {
             .map_err(|e| driver_err(py, "cuDevicePrimaryCtxGetState", e))?;
         let is_primary = active != 0 && {
             // SAFETY: primary context is active; immediately released after pointer comparison.
-            let primary = unsafe { result::primary_ctx::retain(device) }.map_err(|e| driver_err(py, "cuDevicePrimaryCtxRetain", e))?;
+            let primary = unsafe { result::primary_ctx::retain(device) }
+                .map_err(|e| driver_err(py, "cuDevicePrimaryCtxRetain", e))?;
             // SAFETY: balances retain above.
-            unsafe { result::primary_ctx::release(device) }.map_err(|e| driver_err(py, "cuDevicePrimaryCtxRelease", e))?;
+            unsafe { result::primary_ctx::release(device) }
+                .map_err(|e| driver_err(py, "cuDevicePrimaryCtxRelease", e))?;
             primary == raw
         };
         let ctx = if is_primary {
@@ -211,4 +218,91 @@ impl NativeContext {
 pub(crate) struct NativeCudnnHandle {
     _handle: CudnnHandle,
     _ctx: Arc<Ctx>,
+}
+
+/// CUDA 12.4+ SM-partitioned green context backed by `tilefish::GreenContext`.
+#[pyclass(name = "NativeGreenContext", module = "tilefish._native", frozen)]
+pub(crate) struct NativeGreenContext {
+    inner: Arc<GreenContext>,
+    ctx: Arc<Ctx>,
+}
+
+impl NativeGreenContext {
+    fn wrap(py: Python<'_>, gctx: GreenContext) -> PyResult<Self> {
+        let inner = Arc::new(gctx);
+        let ctx = Ctx::new_with_green(py, Arc::clone(inner.context()), Some(Arc::clone(&inner)))?;
+        Ok(Self { inner, ctx })
+    }
+}
+
+#[pymethods]
+impl NativeGreenContext {
+    /// Split `device` to obtain one green context with at least `min_sm_count` SMs.
+    #[staticmethod]
+    fn split(py: Python<'_>, device: usize, min_sm_count: u32) -> PyResult<Self> {
+        if min_sm_count == 0 {
+            return Err(to_py_err(py, Error::Unsupported("a green context requires min_sm_count >= 1".to_owned())));
+        }
+        require_driver(py)?;
+        let _keep = KeepCurrent::new(py)?;
+        let gctx = GreenContext::split(device, min_sm_count).map_err(|e| to_py_err(py, e))?;
+        Self::wrap(py, gctx)
+    }
+
+    /// Split `device` into `count` disjoint, non-overlapping green contexts of at least `min_sm_count` SMs each.
+    #[staticmethod]
+    fn split_disjoint(py: Python<'_>, device: usize, count: u32, min_sm_count: u32) -> PyResult<Vec<Self>> {
+        if count == 0 {
+            return Err(to_py_err(py, Error::Unsupported("split_disjoint requires count >= 1".to_owned())));
+        }
+        if min_sm_count == 0 {
+            return Err(to_py_err(py, Error::Unsupported("a green context requires min_sm_count >= 1".to_owned())));
+        }
+        require_driver(py)?;
+        let _keep = KeepCurrent::new(py)?;
+        let parts = GreenContext::split_disjoint(device, count, min_sm_count).map_err(|e| to_py_err(py, e))?;
+        parts.into_iter().map(|g| Self::wrap(py, g)).collect()
+    }
+
+    /// Split `device` into one green context of at least `min_sm_count` SMs and an optional disjoint remainder green context.
+    #[staticmethod]
+    fn split_with_remainder(py: Python<'_>, device: usize, min_sm_count: u32) -> PyResult<(Self, Option<Self>)> {
+        if min_sm_count == 0 {
+            return Err(to_py_err(py, Error::Unsupported("a green context requires min_sm_count >= 1".to_owned())));
+        }
+        require_driver(py)?;
+        let _keep = KeepCurrent::new(py)?;
+        let (primary, rest) = GreenContext::split_with_remainder(device, min_sm_count).map_err(|e| to_py_err(py, e))?;
+        let primary = Self::wrap(py, primary)?;
+        let rest = match rest {
+            Some(g) => Some(Self::wrap(py, g)?),
+            None => None,
+        };
+        Ok((primary, rest))
+    }
+
+    #[getter]
+    fn context(&self) -> NativeContext {
+        NativeContext { inner: Arc::clone(&self.ctx) }
+    }
+
+    #[getter]
+    fn device(&self) -> usize {
+        self.inner.device_ordinal()
+    }
+
+    #[getter]
+    fn sm_count(&self) -> u32 {
+        self.inner.sm_count()
+    }
+
+    #[getter]
+    fn total_sm_count(&self) -> u32 {
+        self.inner.total_sm_count()
+    }
+
+    #[getter]
+    fn cu_ctx(&self) -> usize {
+        self.inner.context().cu_ctx() as usize
+    }
 }

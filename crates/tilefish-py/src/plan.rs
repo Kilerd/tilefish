@@ -4,9 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use tilefish::{
-    Access, CapturedPlan, LaunchPlan, PlanRun, PlanSet, SetRun, SharedArena, Tap, WeightedRun,
-};
+use tilefish::{Access, CapturedPlan, LaunchPlan, PlanRun, PlanSet, SetRun, SharedArena, Tap, WeightedRun};
 
 use crate::context::{Ctx, KeepCurrent, NativeContext, require_driver};
 use crate::error::{runtime_err, to_py_err};
@@ -34,11 +32,7 @@ impl NativeLaunchPlan {
         instrumented: bool,
     ) -> PyResult<Self> {
         let pin = parse_pin(py, pin, trust_directory)?;
-        let res = if instrumented {
-            LaunchPlan::load_instrumented(path, pin)
-        } else {
-            LaunchPlan::load(path, pin)
-        };
+        let res = if instrumented { LaunchPlan::load_instrumented(path, pin) } else { LaunchPlan::load(path, pin) };
         Ok(Self { inner: res.map_err(|e| to_py_err(py, e))? })
     }
 
@@ -141,6 +135,17 @@ impl NativeLaunchPlan {
         NativeManifest { inner: self.inner.manifest().clone() }
     }
 
+    #[getter]
+    fn sm_partition(&self) -> Option<u64> {
+        self.inner.sm_partition()
+    }
+
+    /// Return a clone of this plan configured for an SM partition (`None` for the whole device).
+    #[pyo3(signature = (sms=None))]
+    fn with_sm_partition(&self, sms: Option<u64>) -> Self {
+        Self { inner: self.inner.with_sm_partition(sms) }
+    }
+
     /// Instantiate the plan in `ctx` on `stream_ptr` (all buckets when `buckets=None`).
     #[pyo3(signature = (ctx, stream_ptr, buckets=None, probed=false))]
     fn instantiate(
@@ -207,11 +212,7 @@ impl NativePlanSet {
         instrumented: bool,
     ) -> PyResult<Self> {
         let pin = parse_pin(py, pin, trust_directory)?;
-        let res = if instrumented {
-            PlanSet::load_instrumented(directory, pin)
-        } else {
-            PlanSet::load(directory, pin)
-        };
+        let res = if instrumented { PlanSet::load_instrumented(directory, pin) } else { PlanSet::load(directory, pin) };
         Ok(Self { inner: res.map_err(|e| to_py_err(py, e))? })
     }
 
@@ -238,6 +239,17 @@ impl NativePlanSet {
     #[getter]
     fn manifest(&self) -> NativeManifest {
         NativeManifest { inner: self.inner.manifest().clone() }
+    }
+
+    #[getter]
+    fn sm_partition(&self) -> Option<u64> {
+        self.inner.sm_partition()
+    }
+
+    /// Return a clone of this plan configured for an SM partition (`None` for the whole device).
+    #[pyo3(signature = (sms=None))]
+    fn with_sm_partition(&self, sms: Option<u64>) -> Self {
+        Self { inner: self.inner.with_sm_partition(sms) }
     }
 
     fn plan(&self, py: Python<'_>, name: &str) -> PyResult<NativeLaunchPlan> {
@@ -415,16 +427,10 @@ impl NativePlanRun {
         let mut ext = unsafe { owned.as_args(py)? };
         let mut tap_args: Vec<Tap<'_>> = Vec::with_capacity(owned_taps.len());
         for t in &owned_taps {
-            tap_args.push(Tap {
-                buffer: t.buffer.as_str(),
-                after: t.after,
-                into: unsafe { t.into.as_arg(py)? },
-            });
+            tap_args.push(Tap { buffer: t.buffer.as_str(), after: t.after, into: unsafe { t.into.as_arg(py)? } });
         }
         let stream = unsafe { self.ctx.borrow_stream(stream_ptr) };
-        self.inner
-            .launch_tapped(&stream, &mut ext, &s_refs, &mut tap_args)
-            .map_err(|e| to_py_err(py, e))
+        self.inner.launch_tapped(&stream, &mut ext, &s_refs, &mut tap_args).map_err(|e| to_py_err(py, e))
     }
 
     #[pyo3(signature = (stream_ptr, bucket, step, buffers))]
@@ -443,9 +449,7 @@ impl NativePlanRun {
         // SAFETY: `owned` stays alive during launch.
         let mut bufs = unsafe { owned.as_args(py)? };
         let stream = unsafe { self.ctx.borrow_stream(stream_ptr) };
-        self.inner
-            .launch_step(&stream, &b_refs, step, &mut bufs)
-            .map_err(|e| to_py_err(py, e))
+        self.inner.launch_step(&stream, &b_refs, step, &mut bufs).map_err(|e| to_py_err(py, e))
     }
 
     /// Bind weights once; keeps references to the Python weight tensors alive for the lifetime of the run.
@@ -504,20 +508,12 @@ impl NativePlanRun {
         let args = unsafe { owned.as_static_args(py)? };
         let mut tap_args: Vec<Tap<'static>> = Vec::with_capacity(owned_taps.len());
         for t in &owned_taps {
-            let buf_str: &'static str = unsafe {
-                std::str::from_utf8_unchecked(std::slice::from_raw_parts(t.buffer.as_ptr(), t.buffer.len()))
-            };
-            tap_args.push(Tap {
-                buffer: buf_str,
-                after: t.after,
-                into: unsafe { t.into.as_static_arg(py)? },
-            });
+            let buf_str: &'static str =
+                unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(t.buffer.as_ptr(), t.buffer.len())) };
+            tap_args.push(Tap { buffer: buf_str, after: t.after, into: unsafe { t.into.as_static_arg(py)? } });
         }
         let stream = unsafe { self.ctx.borrow_stream(stream_ptr) };
-        let plan = self
-            .inner
-            .capture_tapped(&stream, args, &s_refs, tap_args)
-            .map_err(|e| to_py_err(py, e))?;
+        let plan = self.inner.capture_tapped(&stream, args, &s_refs, tap_args).map_err(|e| to_py_err(py, e))?;
         Ok(NativeCapturedPlan {
             inner: Mutex::new(Captured {
                 plan,
@@ -617,17 +613,10 @@ impl NativeWeightedRun {
         let mut ext = unsafe { owned.as_args(py)? };
         let mut tap_args: Vec<Tap<'_>> = Vec::with_capacity(owned_taps.len());
         for t in &owned_taps {
-            tap_args.push(Tap {
-                buffer: t.buffer.as_str(),
-                after: t.after,
-                into: unsafe { t.into.as_arg(py)? },
-            });
+            tap_args.push(Tap { buffer: t.buffer.as_str(), after: t.after, into: unsafe { t.into.as_arg(py)? } });
         }
         let stream = unsafe { self.inner.ctx.borrow_stream(stream_ptr) };
-        self.inner
-            .run
-            .launch_tapped(&stream, &mut ext, &s_refs, &mut tap_args)
-            .map_err(|e| to_py_err(py, e))
+        self.inner.run.launch_tapped(&stream, &mut ext, &s_refs, &mut tap_args).map_err(|e| to_py_err(py, e))
     }
 
     #[pyo3(signature = (stream_ptr, externals, devscalars=None))]

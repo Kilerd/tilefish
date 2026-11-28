@@ -160,11 +160,13 @@ The externals are given by the names of the plan's buffers: a parameter by its n
 returns a `WeightedRun`, whose `launch`, `launch_tapped`, `check` and `capture` take the inputs, the `inout` tensors and the outputs only (the
 weights are borrowed for the life of the `WeightedRun`). For `'static`, zero-`unsafe` ownership across structs and worker threads, pack model
 weights into one 256-byte aligned immutable device buffer with `WeightArenaBuilder` / `WeightArena` (`WeightArena::bind`,
-`WeightArena::bind_with_prefixes`, and `TensorArg::from_shared` / `TensorRef::from_shared` over `Arc<CudaSlice<u8>>`): `TensorRef`,
-`TensorMut`, `TensorArg`, and `CapturedPlan` are `Send`, while `PlanRun`, `SharedArena`, `WeightedRun`, `WeightArena`, and `GreenContext` are
-`Send + Sync`. On CUDA 12.4+, `GreenContext::split(device, min_sm_count)` creates an SM-partitioned CUDA green context with a standard
-`cudarc` `CudaContext` (paired with `Manifest::with_sm_partition(Some(gctx.sm_count()))`) and retires it safely via `cuGreenCtxDestroy` without
-ever calling `cuCtxDestroy_v2`. A plan set (several plans exported together with one manifest, `plans.json` its index)
+`WeightArena::bind_with_prefixes`, `WeightArena::bind_set` -> `WeightedSetRun`, and `TensorArg::from_shared` / `TensorRef::from_shared` over
+`Arc<CudaSlice<u8>>`), and move owned I/O buffers into a self-contained `CapturedPlan<'static>` with `TensorArg::from_owned` /
+`TensorMut::from_owned`: `TensorRef`, `TensorMut`, `TensorArg`, and `CapturedPlan` are `Send`, while `PlanRun`, `SharedArena`, `WeightedRun`,
+`WeightedSetRun`, `WeightArena`, and `GreenContext` are `Send + Sync`. On CUDA 12.4+, `GreenContext::split`, `GreenContext::split_disjoint`,
+and `GreenContext::split_with_remainder` create SM-partitioned CUDA green contexts with a standard `cudarc` `CudaContext` (paired with
+`Manifest::with_sm_partition`, `LaunchPlan::with_sm_partition`, or `PlanSet::with_sm_partition`) and retire them safely via
+`cuGreenCtxDestroy` without ever calling `cuCtxDestroy_v2`. A plan set (several plans exported together with one manifest, `plans.json` its index)
 loads with one pin: `PlanSet::load(dir, Pin::Digest(set_digest))`, then `set.plan(name)` for each `LaunchPlan`, which share the set's manifest
 (`Manifest` is cheap to clone, and its clones share the modules they load); a set this process verified already, and still holds, is not read again
 by a second `PlanSet::load` (one per worker, say), and `set.plans(&names)` loads many plans on several threads. Plans of a set that a host runs one at a time share one arena:
@@ -210,7 +212,7 @@ not compile:
 
 ```toml
 cudarc = { version = "0.19.10", default-features = false, features = ["driver", "cuda-13000"] }
-tilefish = { version = "0.0.12", default-features = false, features = ["cuda-13000"] }
+tilefish = { version = "0.0.18", default-features = false, features = ["cuda-13000"] }
 ```
 
 **Reproducible builds of a host.** The crate embeds no path of its own: it has no

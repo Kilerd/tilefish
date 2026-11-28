@@ -354,7 +354,7 @@ pub use probes::{
 };
 pub use region::DevicePtr;
 pub use tensor::{Bf16, DType, E4m3, E5m2, Element, F16, F32, I32, I64, Readable, TensorArg, TensorMut, TensorRef, U8};
-pub use weight_arena::{WEIGHT_ALIGNMENT, WeightArena, WeightArenaBuilder, WeightEntry};
+pub use weight_arena::{WEIGHT_ALIGNMENT, WeightArena, WeightArenaBuilder, WeightEntry, WeightedSetRun};
 
 /// What the compiler refuses, as tests (`cargo test --doc`): each `compile_fail` block is paired with a `no_run` block that is the
 /// same program without the one line that must not compile, so a failure of the first is about that line.
@@ -698,25 +698,30 @@ mod safety_doctests {
     /// ```
     fn an_external_of_a_captured_plan_is_written_through_it() {}
 
-    /// A [`WeightArena`] hands out `'static` tensors backed by `Arc<CudaSlice<u8>>`: a [`WeightedRun<'static>`] and its
-    /// [`CapturedPlan`] keep the weights alive without borrowing the arena or the weighted run, and all runtime handles are `Send`.
+    /// A [`WeightArena`] hands out `'static` tensors backed by `Arc<CudaSlice<u8>>`, and [`TensorMut::from_owned`] moves ownership of
+    /// writable I/O buffers into [`CapturedPlan<'static>`]: a host struct can own `CapturedPlan<'static>` directly with zero `unsafe`,
+    /// without borrowing the arena, the weighted run, or local slices, and all runtime handles are `Send`.
     ///
     /// ```no_run
     /// use tilefish::{Bf16, DType, GreenContext, LaunchPlan, Pin, TensorMut, WeightArenaBuilder};
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let gctx = GreenContext::split(0, 8)?;
+    /// let (gctx, _rest) = GreenContext::split_with_remainder(0, 8)?;
     /// let stream = gctx.new_stream()?;
-    /// let plan = LaunchPlan::load("build/", Pin::TrustDirectory)?;
+    /// let plan = LaunchPlan::load("build/", Pin::TrustDirectory)?
+    ///     .with_sm_partition(Some(u64::from(gctx.sm_count())));
     /// let run = plan.instantiate_all(&stream)?;
     /// let mut builder = WeightArenaBuilder::new();
     /// builder.push("w", DType::Bf16, vec![64, 64], &vec![0u8; 64 * 64 * 2])?;
     /// let weights = builder.upload(&stream)?;
     /// let weighted = weights.bind(&run)?;
     /// drop(weights); // `weighted` keeps the device weight allocation alive via Arc
-    /// let mut y = stream.alloc_zeros::<u8>(64 * 64 * 2)?;
-    /// let shape = [64usize, 64];
-    /// let mut graph = weighted.capture(&stream, vec![("out0", TensorMut::<Bf16>::from_cuda(&mut y, &shape)?.into_arg())], &[])?;
-    /// drop(weighted); // `graph` keeps both the plan run and the shared weight buffer alive
+    /// let y = stream.alloc_zeros::<u8>(64 * 64 * 2)?;
+    /// let mut graph: tilefish::CapturedPlan<'static> = weighted.capture(
+    ///     &stream,
+    ///     vec![("out0", TensorMut::<Bf16>::from_owned(y, vec![64, 64])?.into_arg())],
+    ///     &[],
+    /// )?;
+    /// drop(weighted); // `graph` owns both its I/O buffers and an Arc to the shared weights
     /// graph.replay(&stream)?;
     /// # Ok(()) }
     /// ```
@@ -734,12 +739,16 @@ mod send_sync_tests {
     fn runtime_handles_are_send_and_sync_where_sound() {
         assert_send::<TensorRef<'_, Bf16>>();
         assert_send::<TensorMut<'_, Bf16>>();
+        assert_send::<TensorMut<'static, Bf16>>();
         assert_send::<TensorArg<'_>>();
+        assert_send::<TensorArg<'static>>();
         assert_send::<Readable<'_, Bf16>>();
         assert_send_sync::<PlanRun>();
         assert_send_sync::<SharedArena>();
         assert_send_sync::<WeightedRun<'_>>();
         assert_send_sync::<WeightedRun<'static>>();
+        assert_send_sync::<WeightedSetRun<'_>>();
+        assert_send_sync::<WeightedSetRun<'static>>();
         assert_send::<CapturedPlan<'_>>();
         assert_send::<CapturedPlan<'static>>();
         assert_send_sync::<WeightArena>();

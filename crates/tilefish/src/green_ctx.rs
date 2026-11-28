@@ -2,8 +2,8 @@
 //!
 //! A [`GreenContext`] partitions a GPU's streaming multiprocessors into a dedicated subset using CUDA's green context API
 //! (`cuDeviceGetDevResource` -> `cuDevSmResourceSplitByCount` -> `cuGreenCtxCreate` -> `cuCtxFromGreenCtx`), exposing a standard
-//! `cudarc` [`CudaContext`] that works directly with [`crate::Manifest::with_sm_partition`], [`crate::LaunchPlan::instantiate`],
-//! [`crate::WeightArena`], and streams.
+//! `cudarc` [`CudaContext`] that works directly with [`crate::Manifest::with_sm_partition`], [`crate::LaunchPlan::with_sm_partition`],
+//! [`crate::PlanSet::with_sm_partition`], [`crate::WeightArena`], and streams.
 //!
 //! # Lifecycle
 //!
@@ -23,7 +23,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaStream};
 
 use crate::error::{Error, Result};
-use crate::ffi::green::{self, RawGreenContext};
+use crate::ffi::green::{self, GreenSplit, RawGreenContext};
 
 /// A CUDA 12.4+ green context backed by a dedicated SM partition (`Send + Sync`).
 #[derive(Debug)]
@@ -36,23 +36,46 @@ pub struct GreenContext {
 }
 
 impl GreenContext {
+    fn from_split(device_ordinal: usize, split: GreenSplit) -> Self {
+        Self {
+            ctx: split.context,
+            raw: Some(split.raw),
+            device_ordinal,
+            sm_count: split.sm_count,
+            total_sm_count: split.total_sm_count,
+        }
+    }
+
     /// Split `device_ordinal` to create a green context with at least `min_sm_count` SMs.
     ///
     /// CUDA rounds `min_sm_count` up to the architecture's SM partition granularity (for example, 8 SMs on Hopper/Blackwell); inspect the
-    /// actual count with [`GreenContext::sm_count`], and pass `Some(gctx.sm_count())` to [`crate::Manifest::with_sm_partition`] when
-    /// running SM-partition-pinned manifests.
+    /// actual count with [`GreenContext::sm_count`], and pass `Some(u64::from(gctx.sm_count()))` to [`crate::Manifest::with_sm_partition`],
+    /// [`crate::LaunchPlan::with_sm_partition`], or [`crate::PlanSet::with_sm_partition`] when running SM-partition-pinned manifests.
     ///
     /// Refused cleanly (without panicking) when `min_sm_count == 0`, when no CUDA driver is present, when the driver is older than 12.4, or
     /// when `min_sm_count` exceeds the device's total SMs.
     pub fn split(device_ordinal: usize, min_sm_count: u32) -> Result<Self> {
         let split = green::split_sm(device_ordinal, min_sm_count)?;
-        Ok(Self {
-            ctx: ManuallyDrop::new(split.context),
-            raw: Some(split.raw),
-            device_ordinal,
-            sm_count: split.sm_count,
-            total_sm_count: split.total_sm_count,
-        })
+        Ok(Self::from_split(device_ordinal, split))
+    }
+
+    /// Split `device_ordinal` into `count` hardware-isolated, non-overlapping green contexts of at least `min_sm_count` SMs each.
+    ///
+    /// Unlike calling [`GreenContext::split`] multiple times (which draws from the same root SM pool), every context returned here owns a
+    /// disjoint set of physical SMs. Refused cleanly when `count == 0`, `min_sm_count == 0`, no driver is present, or the device cannot form
+    /// `count` partitions of that size after hardware SM granularity rounding.
+    pub fn split_disjoint(device_ordinal: usize, count: u32, min_sm_count: u32) -> Result<Vec<Self>> {
+        let splits = green::split_disjoint(device_ordinal, count, min_sm_count)?;
+        Ok(splits.into_iter().map(|s| Self::from_split(device_ordinal, s)).collect())
+    }
+
+    /// Split `device_ordinal` into one green context with at least `min_sm_count` SMs and a second disjoint green context holding all
+    /// remaining SMs (`None` if no SMs remain after rounding up to hardware granularity).
+    ///
+    /// Useful for co-locating a latency-sensitive workload on a dedicated SM slice while giving another workload the rest of the GPU.
+    pub fn split_with_remainder(device_ordinal: usize, min_sm_count: u32) -> Result<(Self, Option<Self>)> {
+        let (primary, remainder) = green::split_with_remainder(device_ordinal, min_sm_count)?;
+        Ok((Self::from_split(device_ordinal, primary), remainder.map(|r| Self::from_split(device_ordinal, r))))
     }
 
     /// The `cudarc` [`CudaContext`] derived from this green context.
@@ -120,15 +143,18 @@ mod tests {
 
     #[test]
     fn split_refuses_zero_sms_without_driver() {
-        let err = GreenContext::split(0, 0).unwrap_err();
-        assert!(matches!(err, Error::Unsupported(_)), "unexpected error: {err}");
+        assert!(matches!(GreenContext::split(0, 0).unwrap_err(), Error::Unsupported(_)));
+        assert!(matches!(GreenContext::split_disjoint(0, 0, 8).unwrap_err(), Error::Unsupported(_)));
+        assert!(matches!(GreenContext::split_disjoint(0, 2, 0).unwrap_err(), Error::Unsupported(_)));
+        assert!(matches!(GreenContext::split_with_remainder(0, 0).unwrap_err(), Error::Unsupported(_)));
     }
 
     #[test]
     fn split_returns_err_instead_of_panicking_without_driver() {
         if !crate::driver_available() {
-            let err = GreenContext::split(0, 8).unwrap_err();
-            assert!(matches!(err, Error::Unsupported(_)), "unexpected error: {err}");
+            assert!(matches!(GreenContext::split(0, 8).unwrap_err(), Error::Unsupported(_)));
+            assert!(matches!(GreenContext::split_disjoint(0, 2, 8).unwrap_err(), Error::Unsupported(_)));
+            assert!(matches!(GreenContext::split_with_remainder(0, 8).unwrap_err(), Error::Unsupported(_)));
         }
     }
 }

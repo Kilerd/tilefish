@@ -407,6 +407,7 @@ pub(crate) fn enqueue(
                     Backing::Read(memory) => guards.push(memory.sync_read(stream)),
                     Backing::Shared(slice) => guards.push(sealed::Read::sync_read(&**slice, stream)),
                     Backing::Write(memory) => guards.push(memory.sync_write(stream)),
+                    Backing::Owned(slice) => guards.push(sealed::Write::sync_write(slice, stream)),
                 }
             }
             stream.context().bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
@@ -441,6 +442,7 @@ pub(crate) fn enqueue(
                     Backing::Read(memory) => Holder::Guard(memory.sync_read(stream)),
                     Backing::Shared(slice) => Holder::Guard(sealed::Read::sync_read(&**slice, stream)),
                     Backing::Write(memory) => Holder::Guard(memory.sync_write(stream)),
+                    Backing::Owned(slice) => Holder::Guard(sealed::Write::sync_write(slice, stream)),
                 });
                 continue;
             }
@@ -465,6 +467,13 @@ pub(crate) fn enqueue(
                         Holder::Write(&mut **memory)
                     } else {
                         Holder::WriteView(memory.bytes_from_mut(offset).ok_or_else(missing)?)
+                    }
+                }
+                Backing::Owned(slice) => {
+                    if offset == 0 {
+                        Holder::Write(slice)
+                    } else {
+                        Holder::WriteView(sealed::Write::bytes_from_mut(slice, offset).ok_or_else(missing)?)
                     }
                 }
             });
@@ -554,7 +563,9 @@ pub(crate) fn ordered(
     let owners = distinct_owners(tensors.iter().filter(|t| across(t)));
     // before the work: a writer waits for what is on the owning stream (see above); nothing is enqueued for it yet, so an error here
     // is a launch that did not happen
-    for owner in distinct_owners(tensors.iter().filter(|t| across(t) && matches!(t.backing, Backing::Write(_)))) {
+    for owner in distinct_owners(
+        tensors.iter().filter(|t| across(t) && matches!(t.backing, Backing::Write(_) | Backing::Owned(_))),
+    ) {
         let behind = owner.record_event(None).map_err(Error::driver("cuEventRecord"))?;
         stream.wait(&behind).map_err(Error::driver("cuStreamWaitEvent"))?;
     }
@@ -809,6 +820,7 @@ pub(crate) fn enqueue_gemm(gemm: &Gemm, stream: &CudaStream, call: &Call, tensor
                 Backing::Read(memory) => guards.push(memory.sync_read(stream)),
                 Backing::Shared(slice) => guards.push(sealed::Read::sync_read(&**slice, stream)),
                 Backing::Write(memory) => guards.push(memory.sync_write(stream)),
+                Backing::Owned(slice) => guards.push(sealed::Write::sync_write(slice, stream)),
             }
         }
         stream.context().bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
@@ -847,6 +859,7 @@ pub(crate) fn enqueue_conv(
                 Backing::Read(memory) => guards.push(memory.sync_read(stream)),
                 Backing::Shared(slice) => guards.push(sealed::Read::sync_read(&**slice, stream)),
                 Backing::Write(memory) => guards.push(memory.sync_write(stream)),
+                Backing::Owned(slice) => guards.push(sealed::Write::sync_write(slice, stream)),
             }
         }
         stream.context().bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;

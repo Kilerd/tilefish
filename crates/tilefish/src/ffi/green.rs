@@ -4,6 +4,7 @@
 //! `cuDevSmResourceSplitByCount`, `cuDevResourceGenerateDesc`), creating and destroying the `CUgreenCtx` (`cuGreenCtxCreate`,
 //! `cuGreenCtxDestroy`), and deriving a `CUcontext` (`cuCtxFromGreenCtx`) wrapped in a cudarc [`CudaContext`].
 
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, result, sys};
@@ -29,19 +30,26 @@ unsafe impl Send for RawGreenContext {}
 unsafe impl Sync for RawGreenContext {}
 
 /// The result of splitting a device's SMs into a new CUDA green context.
+///
+/// `context` is wrapped in [`ManuallyDrop`] right here so even a partial-creation rollback cannot accidentally run `CudaContext::drop`
+/// (`cuCtxDestroy_v2`).
 pub(crate) struct GreenSplit {
-    pub(crate) context: Arc<CudaContext>,
+    pub(crate) context: ManuallyDrop<Arc<CudaContext>>,
     pub(crate) raw: RawGreenContext,
     pub(crate) sm_count: u32,
     pub(crate) total_sm_count: u32,
 }
 
-/// Partition `device_ordinal` to obtain a green context with at least `min_sm_count` SMs.
-#[allow(unsafe_code)]
-pub(crate) fn split_sm(device_ordinal: usize, min_sm_count: u32) -> Result<GreenSplit> {
-    if min_sm_count == 0 {
-        return Err(Error::Unsupported("a green context requires min_sm_count >= 1".to_owned()));
+impl GreenSplit {
+    /// Cleanly destroy a newly created split during error rollback (no external `Arc` clones exist yet).
+    fn rollback(self) {
+        let _ = destroy(self.raw);
+        // `self.context` stays inside `ManuallyDrop` so `cuCtxDestroy_v2` never runs.
     }
+}
+
+#[allow(unsafe_code)]
+fn query_device_sm(device_ordinal: usize) -> Result<(sys::CUdevice, sys::CUdevResource, u32)> {
     if !crate::ffi::driver_available() {
         return Err(Error::Unsupported("no NVIDIA CUDA driver is available on this machine".to_owned()));
     }
@@ -60,28 +68,17 @@ pub(crate) fn split_sm(device_ordinal: usize, min_sm_count: u32) -> Result<Green
         .map_err(Error::driver("cuDeviceGetDevResource"))?;
     // SAFETY: `cuDeviceGetDevResource` with `CU_DEV_RESOURCE_TYPE_SM` populated the `sm` union member.
     let total_sm_count = unsafe { dev_sm.__bindgen_anon_1.sm.smCount };
-    if min_sm_count > total_sm_count {
-        return Err(Error::Unsupported(format!(
-            "requested {min_sm_count} SMs on device {device_ordinal}, which only has {total_sm_count} SMs"
-        )));
-    }
+    Ok((cu_device, dev_sm, total_sm_count))
+}
 
-    // SAFETY: `CUdevResource` is a plain C struct; zero-initialization is valid before `cuDevSmResourceSplitByCount`.
-    let mut group: sys::CUdevResource = unsafe { std::mem::zeroed() };
-    let mut nb_groups: u32 = 1;
-    // SAFETY: `group`, `nb_groups`, and `dev_sm` are live locals; null `remaining`/`remainder` tells the driver to discard the remainder.
-    unsafe {
-        sys::cuDevSmResourceSplitByCount(&mut group, &mut nb_groups, &dev_sm, std::ptr::null_mut(), 0, min_sm_count)
-    }
-    .result()
-    .map_err(Error::driver("cuDevSmResourceSplitByCount"))?;
-    if nb_groups < 1 {
-        return Err(Error::Unsupported(format!(
-            "cuDevSmResourceSplitByCount produced 0 SM partitions for min_sm_count={min_sm_count} on device {device_ordinal} \
-             (total SMs: {total_sm_count})"
-        )));
-    }
-    // SAFETY: `cuDevSmResourceSplitByCount` succeeded with `nb_groups >= 1`, populating `group.sm`.
+#[allow(unsafe_code)]
+fn create_from_sm_resource(
+    device_ordinal: usize,
+    cu_device: sys::CUdevice,
+    mut group: sys::CUdevResource,
+    total_sm_count: u32,
+) -> Result<GreenSplit> {
+    // SAFETY: `group` is a valid SM resource produced by `cuDevSmResourceSplitByCount`.
     let sm_count = unsafe { group.__bindgen_anon_1.sm.smCount };
 
     let mut desc: sys::CUdevResourceDesc = std::ptr::null_mut();
@@ -111,11 +108,11 @@ pub(crate) fn split_sm(device_ordinal: usize, min_sm_count: u32) -> Result<Green
         return Err(Error::driver("cuCtxFromGreenCtx")(e));
     }
 
-    // SAFETY: `cu_ctx` is a valid CUDA context derived from `gctx` on `cu_device` (`device_ordinal`). `GreenContext` wraps the returned
-    // `Arc<CudaContext>` in `ManuallyDrop` so `CudaContext::drop` (which would wrongly call `cuCtxDestroy_v2`) never executes; instead
+    // SAFETY: `cu_ctx` is a valid CUDA context derived from `gctx` on `cu_device` (`device_ordinal`). `GreenContext` keeps the returned
+    // `Arc<CudaContext>` inside `ManuallyDrop` so `CudaContext::drop` (which would wrongly call `cuCtxDestroy_v2`) never executes; instead
     // `GreenContext` calls `cuGreenCtxDestroy(gctx)` once no other `Arc` clones exist.
     let context = match unsafe { CudaContext::from_raw_context(device_ordinal, cu_device, cu_ctx) } {
-        Ok(ctx) => ctx,
+        Ok(ctx) => ManuallyDrop::new(ctx),
         Err(e) => {
             // SAFETY: `from_raw_context` failed before returning a handle; destroy `gctx` cleanly.
             let _ = unsafe { sys::cuGreenCtxDestroy(gctx) };
@@ -124,6 +121,145 @@ pub(crate) fn split_sm(device_ordinal: usize, min_sm_count: u32) -> Result<Green
     };
 
     Ok(GreenSplit { context, raw: RawGreenContext { raw: gctx }, sm_count, total_sm_count })
+}
+
+/// Partition `device_ordinal` to obtain a green context with at least `min_sm_count` SMs.
+#[allow(unsafe_code)]
+pub(crate) fn split_sm(device_ordinal: usize, min_sm_count: u32) -> Result<GreenSplit> {
+    if min_sm_count == 0 {
+        return Err(Error::Unsupported("a green context requires min_sm_count >= 1".to_owned()));
+    }
+    let (cu_device, dev_sm, total_sm_count) = query_device_sm(device_ordinal)?;
+    if min_sm_count > total_sm_count {
+        return Err(Error::Unsupported(format!(
+            "requested {min_sm_count} SMs on device {device_ordinal}, which only has {total_sm_count} SMs"
+        )));
+    }
+
+    // SAFETY: `CUdevResource` is a plain C struct; zero-initialization is valid before `cuDevSmResourceSplitByCount`.
+    let mut group: sys::CUdevResource = unsafe { std::mem::zeroed() };
+    let mut nb_groups: u32 = 1;
+    // SAFETY: `group`, `nb_groups`, and `dev_sm` are live locals; null remainder tells the driver to discard remaining SMs.
+    unsafe {
+        sys::cuDevSmResourceSplitByCount(&mut group, &mut nb_groups, &dev_sm, std::ptr::null_mut(), 0, min_sm_count)
+    }
+    .result()
+    .map_err(Error::driver("cuDevSmResourceSplitByCount"))?;
+    if nb_groups < 1 {
+        return Err(Error::Unsupported(format!(
+            "cuDevSmResourceSplitByCount produced 0 SM partitions for min_sm_count={min_sm_count} on device {device_ordinal} \
+             (total SMs: {total_sm_count})"
+        )));
+    }
+    create_from_sm_resource(device_ordinal, cu_device, group, total_sm_count)
+}
+
+/// Partition `device_ordinal` into `count` hardware-isolated, non-overlapping green contexts of at least `min_sm_count` SMs each.
+#[allow(unsafe_code)]
+pub(crate) fn split_disjoint(device_ordinal: usize, count: u32, min_sm_count: u32) -> Result<Vec<GreenSplit>> {
+    if count == 0 {
+        return Err(Error::Unsupported("split_disjoint requires count >= 1".to_owned()));
+    }
+    if min_sm_count == 0 {
+        return Err(Error::Unsupported("a green context requires min_sm_count >= 1".to_owned()));
+    }
+    let (cu_device, dev_sm, total_sm_count) = query_device_sm(device_ordinal)?;
+    if u64::from(count).saturating_mul(u64::from(min_sm_count)) > u64::from(total_sm_count) {
+        return Err(Error::Unsupported(format!(
+            "requested {count} disjoint partitions of {min_sm_count} SMs each on device {device_ordinal}, which only has \
+             {total_sm_count} SMs"
+        )));
+    }
+
+    // SAFETY: `CUdevResource` is a plain C struct; zero-initialization is valid before `cuDevSmResourceSplitByCount`.
+    let mut groups: Vec<sys::CUdevResource> = (0..count).map(|_| unsafe { std::mem::zeroed() }).collect();
+    let mut nb_groups = count;
+    // SAFETY: `groups` has length `count` == `nb_groups`; `dev_sm` is a valid device SM resource; null remainder discards leftover SMs.
+    unsafe {
+        sys::cuDevSmResourceSplitByCount(
+            groups.as_mut_ptr(),
+            &mut nb_groups,
+            &dev_sm,
+            std::ptr::null_mut(),
+            0,
+            min_sm_count,
+        )
+    }
+    .result()
+    .map_err(Error::driver("cuDevSmResourceSplitByCount"))?;
+    if nb_groups < count {
+        return Err(Error::Unsupported(format!(
+            "device {device_ordinal} ({total_sm_count} SMs) can only form {nb_groups} disjoint SM partition(s) of >= {min_sm_count} \
+             SMs (requested {count}; CUDA rounds partition sizes to hardware SM granularity)"
+        )));
+    }
+
+    let mut out = Vec::with_capacity(count as usize);
+    for group in groups.into_iter().take(count as usize) {
+        match create_from_sm_resource(device_ordinal, cu_device, group, total_sm_count) {
+            Ok(split) => out.push(split),
+            Err(e) => {
+                for created in out {
+                    created.rollback();
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Partition `device_ordinal` into one green context of at least `min_sm_count` SMs and a second disjoint green context holding all
+/// remaining SMs (`None` if no SMs remain after rounding up to hardware granularity).
+#[allow(unsafe_code)]
+pub(crate) fn split_with_remainder(
+    device_ordinal: usize,
+    min_sm_count: u32,
+) -> Result<(GreenSplit, Option<GreenSplit>)> {
+    if min_sm_count == 0 {
+        return Err(Error::Unsupported("a green context requires min_sm_count >= 1".to_owned()));
+    }
+    let (cu_device, dev_sm, total_sm_count) = query_device_sm(device_ordinal)?;
+    if min_sm_count > total_sm_count {
+        return Err(Error::Unsupported(format!(
+            "requested {min_sm_count} SMs on device {device_ordinal}, which only has {total_sm_count} SMs"
+        )));
+    }
+
+    // SAFETY: `CUdevResource` is a plain C struct; zero-initialization is valid before `cuDevSmResourceSplitByCount`.
+    let mut group: sys::CUdevResource = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let mut remainder: sys::CUdevResource = unsafe { std::mem::zeroed() };
+    let mut nb_groups: u32 = 1;
+    // SAFETY: `group`, `nb_groups`, `dev_sm`, and `remainder` are live locals.
+    unsafe { sys::cuDevSmResourceSplitByCount(&mut group, &mut nb_groups, &dev_sm, &mut remainder, 0, min_sm_count) }
+        .result()
+        .map_err(Error::driver("cuDevSmResourceSplitByCount"))?;
+    if nb_groups < 1 {
+        return Err(Error::Unsupported(format!(
+            "cuDevSmResourceSplitByCount produced 0 SM partitions for min_sm_count={min_sm_count} on device {device_ordinal} \
+             (total SMs: {total_sm_count})"
+        )));
+    }
+
+    let primary = create_from_sm_resource(device_ordinal, cu_device, group, total_sm_count)?;
+    // SAFETY: `cuDevSmResourceSplitByCount` writes `remainder.type_ = CU_DEV_RESOURCE_TYPE_SM` when remaining SMs exist (and
+    // `CU_DEV_RESOURCE_TYPE_INVALID` otherwise).
+    let rem_sms = if remainder.type_ == sys::CUdevResourceType::CU_DEV_RESOURCE_TYPE_SM {
+        unsafe { remainder.__bindgen_anon_1.sm.smCount }
+    } else {
+        0
+    };
+    if rem_sms == 0 {
+        return Ok((primary, None));
+    }
+    match create_from_sm_resource(device_ordinal, cu_device, remainder, total_sm_count) {
+        Ok(rest) => Ok((primary, Some(rest))),
+        Err(e) => {
+            primary.rollback();
+            Err(e)
+        }
+    }
 }
 
 /// Destroy a `CUgreenCtx` once no references to its derived [`CudaContext`] remain.

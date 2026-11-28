@@ -52,27 +52,19 @@ impl OwnedTensor {
     /// 2. A PyTorch `torch.Tensor` (or any tensor-like object with `.data_ptr()`, `.shape`, `.stride()`, `.storage_offset()`, `.dtype`, `.device`, `.untyped_storage()`).
     pub(crate) fn from_py(py: Python<'_>, obj: &Bound<'_, PyAny>, default_access: Access) -> PyResult<Self> {
         if let Ok(dict) = obj.downcast::<PyDict>() {
-            let addr: u64 = dict
-                .get_item("addr")?
-                .ok_or_else(|| runtime_err(py, "tensor dict missing 'addr'"))?
-                .extract()?;
+            let addr: u64 =
+                dict.get_item("addr")?.ok_or_else(|| runtime_err(py, "tensor dict missing 'addr'"))?.extract()?;
             let len_bytes: u64 = dict
                 .get_item("len_bytes")?
                 .ok_or_else(|| runtime_err(py, "tensor dict missing 'len_bytes'"))?
                 .extract()?;
-            let device: i32 = dict
-                .get_item("device")?
-                .ok_or_else(|| runtime_err(py, "tensor dict missing 'device'"))?
-                .extract()?;
-            let dtype_str: String = dict
-                .get_item("dtype")?
-                .ok_or_else(|| runtime_err(py, "tensor dict missing 'dtype'"))?
-                .extract()?;
+            let device: i32 =
+                dict.get_item("device")?.ok_or_else(|| runtime_err(py, "tensor dict missing 'device'"))?.extract()?;
+            let dtype_str: String =
+                dict.get_item("dtype")?.ok_or_else(|| runtime_err(py, "tensor dict missing 'dtype'"))?.extract()?;
             let dtype = parse_dtype(py, &dtype_str)?;
-            let shape_vec: Vec<usize> = dict
-                .get_item("shape")?
-                .ok_or_else(|| runtime_err(py, "tensor dict missing 'shape'"))?
-                .extract()?;
+            let shape_vec: Vec<usize> =
+                dict.get_item("shape")?.ok_or_else(|| runtime_err(py, "tensor dict missing 'shape'"))?.extract()?;
             let strides = match dict.get_item("strides")? {
                 Some(v) if !v.is_none() => Some(v.extract::<Vec<usize>>()?.into_boxed_slice()),
                 _ => None,
@@ -258,10 +250,7 @@ pub(crate) fn extract_devscalar(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyRes
         let bits: u64 = tup.get_item(1)?.extract()?;
         return Ok(DevScalar::Bits(bits));
     }
-    Err(runtime_err(
-        py,
-        format!("device scalar must be int, float, or ('bits', u64), got {obj:?}"),
-    ))
+    Err(runtime_err(py, format!("device scalar must be int, float, or ('bits', u64), got {obj:?}")))
 }
 
 pub(crate) fn extract_devscalars(py: Python<'_>, obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<(String, DevScalar)>> {
