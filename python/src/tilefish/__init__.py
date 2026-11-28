@@ -97,6 +97,7 @@ from ._epilogue import Hook, hook
 from ._sass import SassChecks, sass
 from ._probe import Instrument, instrument, probe
 from ._probes import ProbeTrace, Probes, TilefishProbeError
+from ._perf import NumericsReq, PerfDB, TargetEnv, TilefishPerfError
 from ._copyops import col2im1d, contiguous, im2col, im2col1d
 from .ops import reduce_mean as mean
 from .runtime import capture, run
@@ -180,8 +181,10 @@ __all__ = [
     "MayAlias",
     "Node",
     "Null",
+    "NumericsReq",
     "Op",
     "Out",
+    "PerfDB",
     "Instrument",
     "Persistent",
     "Plan",
@@ -192,6 +195,7 @@ __all__ = [
     "Scalar",
     "StrideOf",
     "Strided",
+    "TargetEnv",
     "Tensor",
     "TensorDesc",
     "TensorType",
@@ -205,6 +209,7 @@ __all__ = [
     "TilefishLoweringError",
     "TilefishManifestError",
     "TilefishOrderWarning",
+    "TilefishPerfError",
     "TilefishPicklingError",
     "TilefishPlanError",
     "TilefishPreconditionError",
