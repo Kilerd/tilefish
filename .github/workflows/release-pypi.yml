@@ -28,8 +28,8 @@ jobs:
           - target: aarch64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Build manylinux_2_28 abi3-py310 wheel
@@ -46,16 +46,16 @@ jobs:
           .smoke/bin/pip install --no-deps python/dist/*.whl
           .smoke/bin/python -c "import tilefish; assert tilefish._native.parse_strict_json('{\"ok\": 1}') == {'ok': 1}; print(tilefish.__version__)"
           .smoke/bin/tilefish-lock --help
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: wheels-linux-${{ matrix.target }}
           path: python/dist/*.whl
 
   macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Build macOS arm64 abi3-py310 wheel
@@ -71,7 +71,7 @@ jobs:
           .smoke/bin/pip install --no-deps python/dist/*.whl
           .smoke/bin/python -c "import tilefish; assert tilefish._native.parse_strict_json('{\"ok\": 1}') == {'ok': 1}; print(tilefish.__version__)"
           .smoke/bin/tilefish-lock --help
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: wheels-macos-arm64
           path: python/dist/*.whl
@@ -79,14 +79,14 @@ jobs:
   sdist:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build sdist
         uses: PyO3/maturin-action@v1
         with:
           working-directory: python
           command: sdist
           args: --out dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: sdist
           path: python/dist/*.tar.gz
@@ -99,7 +99,7 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           path: dist
           merge-multiple: true
