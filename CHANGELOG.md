@@ -5,6 +5,36 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
+## tilefish 0.0.19 (2026-11-28)
+
+Unified PyPI and crates.io release (`0.0.19`), verified end-to-end on real **NVIDIA GeForce RTX 5090 (`sm_120`, Blackwell)** with cuBLASLt 13.4 (`130401`), CUDA 13.2, and Triton 3.9.0. Manifest schema 3 and plan schema 1 (`tilefish.plan.v1`) remain backward-compatible.
+
+### Block-Scaled Quantization & `cublaslt.scaled_gemm`
+
+- **Unified data-driven quantization formats**: Added `ScalarFormat` and `BlockScaledFormat` (`MXFP8`, `MXFP4`, `NVFP4`, plus custom formats) in `crates/tilefish`, with compile-time `ScaleLayout` (`row_major` / `cublaslt_128x4`) and single-source-of-truth PyO3 `swizzle_scales_128x4` / `unswizzle_scales_128x4` exposed through `tilefish._native` (no duplicate Python quantizer).
+- **Paired buffer lowering (`(data, __scale[, __global_scale])`)**: End-to-end lowering of `BlockScaled` tensors across `dtypes`, `aot`, `_launch`, `_plan`, and `runtime` with zero `tilefish.plan.v1` schema changes.
+- **WeightArena block-scaled packing**: Added `WeightArenaBuilder::push_block_scaled` (always swizzling logical row-major scales for `cublaslt_128x4`, including exact 128×4 multiples) and `push_block_scaled_preswizzled`.
+- **Pinned `cublaslt.scaled_gemm`**: End-to-end Python and Rust (`Manifest::gemm` / `Gemm::launch`) support for `FP8` (`scalar_32f`), `MXFP8` (`vec32_ue8m0`), and `NVFP4` (`vec16_ue4m3`), verified 100.00% bit-exact between Python and Rust on RTX 5090 (`sm_120`).
+- **Rust `TensorArg::reborrow`**: Exposed as `pub` so downstream Rust callers can mix `'static` `WeightArena::tensor()` read-only args with local `TensorMut` slices in the same launch call.
+
+### Zero-Copy Cross-`GreenContext` `WeightArena` Sharing & Decoupled Lock Recipe
+
+- **Zero-copy `WeightArena` across same-device `GreenContext` SM partitions**: A single `WeightArena` uploaded on the primary context can now be bound zero-copy across the primary context and every same-device `GreenContext` SM partition (verified on RTX 5090 `64 SMs + 106 SMs` with concurrent `CapturedPlan` replay; saves `-832 MiB` cold VRAM / `-47.2%` on production vocoder decode+encode workloads).
+- **Decoupled `COMPILER_RECIPE`**: `tilefish.lock.v3` verification now keys on `compiler_recipe` (`1`) instead of patch version string, allowing patch upgrades without breaking committed locks.
+
+### Advisor Fusion Pattern Matcher & Modern CUDA/Triton Compatibility
+
+- **Fusion Pattern Matcher (`tilefish advise`)**: Matches 7 canonical fusion patterns (`norm_quant_glue`, `residual_norm_glue`, `gemm_cublaslt_epilogue`, `gemm_hook_epilogue`, `quant_scaled_gemm`, `conv_epilogue`, `swiglu_gate_glue`, `elementwise_chain_glue`) with structured `matched_pattern` JSON output.
+- **RTX 5090 / cuBLASLt 13.4 / Triton 3.9 fixes**: Supported CUTLASS 3 Blackwell `NUMERICAL_IMPL_FLAGS == 0` (id 70) and FP8 (id 67) algo vetting, Triton 3.9 `CodeGenerator.__init__` naming hook, `cluster_dims` fallback, `ptxas_blackwell` selection on `sm_100+`, and `tilefish from-torch --load` CUDA parameter device inference.
+
+## tilefish 0.0.18 (2026-11-28)
+
+Unified PyPI and crates.io release (`0.0.18`) delivering `forbid(unsafe_code)` safe Rust serving primitives (`GreenContext`, `WeightArena`, `TensorArg::from_owned`, `CapturedPlan<'static>`, `PinnedHostBuffer`), unified `tilefish` CLI (`version`, `verify`, `lock`, `profile`, `advise`, `tune`, `from-torch`, `perf`, `explain`), heterogeneous backend racing (`tilefish tune`), and `tilefish from-torch`.
+
+## tilefish 0.0.17 (2026-11-28)
+
+Compact `tilefish.lock.v3` stabilization, `prune_weights` export optimizations, and unified Python/Rust native runtime polish.
+
 ## tilefish 0.0.16 (2026-11-28)
 
 A Python release (`tilefish` 0.0.16 on PyPI, now shipping prebuilt `abi3-py310` native wheels backed by `crates/tilefish-py`); the Rust crates on

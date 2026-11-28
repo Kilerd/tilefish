@@ -21,6 +21,7 @@ The tutorial and the migration guide, then the reference of each stage, from a d
 * [`guide/migrate.md`](guide/migrate.md): migrating an existing model: the method as a checklist (the original's ops, an implementation per op,
   the graph, verifying layer by layer, deploying with a shadow run, performance last), the common pitfalls, GPT-2 from transformers as a worked
   example (`python/examples/gpt2/`), and a hand-written engine.
+* [`guide/from-torch.md`](guide/from-torch.md): PyTorch quick import (`tilefish from-torch`): turning a PyTorch `nn.Module` (or serialized IR) into a runnable `@tilefish.graph` skeleton and static fusion report.
 * [`guide/glossary.md`](guide/glossary.md): the glossary of the tutorial and the migration guide.
 * [`guide/build.md`](guide/build.md): how a build works: its steps, the `jit`, `reference` and `replay` modes, pins and reproducible exports,
   what identifies a binary (its Triton IR), the build cache, what `replay` refuses, the TF32 guard, trust, and what CI checks on a GPU.
@@ -28,6 +29,8 @@ The tutorial and the migration guide, then the reference of each stage, from a d
   views that do not start on 16 bytes, device scalars, a dimension only an `Out` tensor has, prebuilt PTX and cubin, null pointers and 64-bit
   dimension scalars, Gluon kernels, one implementation per architecture, TMA descriptors, warp-specialised kernels, launch shapes, pinned cuBLASLt
   GEMMs (f16, f32 with TF32 off, the four layouts, SM partitions, cuBLASLt epilogues), pinned cuDNN convolutions and CuTe DSL kernels.
+* [`guide/quantization.md`](guide/quantization.md): quantization and block-scaled GEMMs (`FP8`, `MXFP8`, `MXFP4`, `NVFP4`, `scale_layout`, `swizzle_scales_128x4`, `WeightArenaBuilder::push_block_scaled`, `cublaslt.scaled_gemm`, and the real-GPU hardware support matrix).
+* [`guide/cli-and-tune.md`](guide/cli-and-tune.md): unified `tilefish` CLI, heterogeneous backend racing (`tilefish tune`), and the Fusion Pattern Matcher in `tilefish advise`.
 * [`guide/lowering.md`](guide/lowering.md): masks, indices, gathers and copies in a lowered `@kernel`, with their numerics: comparisons and
   selects, `iota`, `argmax`, `gather_rows` and `scatter_rows`, integer casts, IEEE math, the primitives for reproducing a CUDA kernel, the CUDA
   math guard, ordered sums, broadcasts, `contiguous`, `im2col`, `im2col1d` and `col2im1d`.
