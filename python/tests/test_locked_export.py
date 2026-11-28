@@ -163,6 +163,7 @@ def test_a_locked_export_writes_the_bytes_of_the_export_on_the_gpu_and_asks_no_h
     assert got.digest == doc["digests"]["set"]
     # the lock: compact v3 with deduplicated content-addressed pins, op-grouped library entries, no duplicated selections/graphs
     assert doc["schema"] == "tilefish.lock.v3" and doc["tilefish"] == tilefish.__version__
+    assert doc["compiler_recipe"] == _lock.COMPILER_RECIPE
     assert "selections" not in doc and "graphs" not in doc
     assert doc["device"] == {"arch": "sm_103", "sm_count": SMS}
     assert doc["toolchain"] == {"cublaslt": CUBLASLT, "cudnn": CUDNN, "ptxas": PTXAS, "triton": "3.5.1"}
@@ -288,21 +289,55 @@ def test_a_missing_pin_or_verification_is_refused_with_a_re_lock(fake, monkeypat
         runtime.export(GRAPHS, tmp_path / "declaration", lock=bad)
 
 
-def test_a_toolchain_or_a_tilefish_of_another_version_is_refused(fake, monkeypatch, tmp_path):
-    _, lock, _ = lock_on_gpu(monkeypatch, tmp_path)
+def test_a_toolchain_or_a_compiler_recipe_mismatch_is_refused(fake, monkeypatch, tmp_path):
+    gpu_dir, lock, _ = lock_on_gpu(monkeypatch, tmp_path)
     bad = edited(lock, tmp_path, lambda d: d["toolchain"].update(ptxas="Cuda compilation tools, release 12.8, V12.8.93"))
     with pytest.raises(TilefishLockError, match=r"was made with the ptxas 'Cuda compilation tools, release 12.8, V12.8.93', and this process compiles with '.*V12.9.86'"):
         runtime.export(GRAPHS, tmp_path / "a", lock=bad)
     bad = edited(lock, tmp_path, lambda d: d["toolchain"].update(triton="3.6.0"))
     with pytest.raises(TilefishLockError, match=r"was made with Triton 3.6.0, and this process has Triton 3.5.1: .*install Triton 3.6.0, or re-lock"):
         runtime.export(GRAPHS, tmp_path / "b", lock=bad)
-    bad = edited(lock, tmp_path, lambda d: d.update(tilefish="0.0.1"))
-    with pytest.raises(TilefishLockError, match=rf"was made by tilefish 0.0.1, and this is tilefish {tilefish.__version__}"):
+    # a lock with a different compiler_recipe is refused with a clear re-lock message
+    bad = edited(lock, tmp_path, lambda d: d.update(compiler_recipe=_lock.COMPILER_RECIPE + 1))
+    with pytest.raises(TilefishLockError, match=rf"was made with compiler recipe {_lock.COMPILER_RECIPE + 1}.*compiler recipe {_lock.COMPILER_RECIPE}.*re-lock"):
         runtime.export(GRAPHS, tmp_path / "c", lock=bad)
+    # tampering with tilefish version in the lock still fails byte-for-byte manifest verification
+    bad = edited(lock, tmp_path, lambda d: d.update(tilefish="0.0.1"))
+    with pytest.raises(TilefishLockError, match=r"the manifest the export wrote, 'manifest.json', is not the lock's"):
+        runtime.export(GRAPHS, tmp_path / "c2", lock=bad)
     # a binary built by another ptxas than the one the lock records (TILEFISH_PTXAS_PATH apart from Triton's)
     monkeypatch.setattr(_binary, "build_binary", lambda spec, target, *, arch: fake_binary_build(spec, target, arch=f"sm_{arch}", ptxas_version="ptxas 13.0"))
     with pytest.raises(TilefishLockError, match=r"'lt_axpy' \(sm_103\) was built with the ptxas 'ptxas 13.0', and the lock .* was made with '.*V12.9.86': install the lock's, or re-lock with this toolchain on a GPU"):
         runtime.export(GRAPHS, tmp_path / "d", lock=lock)
+
+
+def test_a_lock_from_another_tilefish_version_with_same_recipe_rebuilds_byte_for_byte(fake, monkeypatch, tmp_path):
+    # Simulate a GPU export and lock made under an earlier tilefish version (e.g. 0.0.17) with the same COMPILER_RECIPE.
+    with monkeypatch.context() as m:
+        m.setattr(tilefish, "__version__", "0.0.17")
+        gpu_dir, lock, doc = lock_on_gpu(monkeypatch, tmp_path)
+    assert doc["tilefish"] == "0.0.17"
+    assert tilefish.__version__ != "0.0.17"
+    # Rebuilding under the newer tilefish version succeeds and reproduces every file byte for byte.
+    got = runtime.export(GRAPHS, tmp_path / "cpu_with_recipe", lock=lock)
+    assert files_of(tmp_path / "cpu_with_recipe") == files_of(gpu_dir)
+    assert got.digest == doc["digests"]["set"]
+    # Legacy 0.0.17 / 0.0.18 tilefish.lock.v3 files that omit compiler_recipe default to recipe 1 and also rebuild byte for byte.
+    legacy = edited(lock, tmp_path, lambda d: d.pop("compiler_recipe"), name="legacy.lock.json")
+    got_legacy = runtime.export(GRAPHS, tmp_path / "cpu_legacy", lock=legacy)
+    assert files_of(tmp_path / "cpu_legacy") == files_of(gpu_dir)
+    assert got_legacy.digest == doc["digests"]["set"]
+    # Single-graph and kernel-only locked exports work across versions too.
+    with monkeypatch.context() as m:
+        m.setattr(tilefish, "__version__", "0.0.17")
+        gpu_one, lock_one, _ = lock_on_gpu(monkeypatch, tmp_path / "one", ops=lt_mlp)
+    runtime.export(lt_mlp, tmp_path / "one" / "cpu", lock=lock_one)
+    assert files_of(tmp_path / "one" / "cpu") == files_of(gpu_one)
+    # Bumping COMPILER_RECIPE refuses both explicit and legacy locks.
+    with monkeypatch.context() as m:
+        m.setattr(_lock, "COMPILER_RECIPE", _lock.COMPILER_RECIPE + 1)
+        with pytest.raises(TilefishLockError, match=r"compiler recipe 1 \(tilefish 0\.0\.17\)"):
+            runtime.export(GRAPHS, tmp_path / "cpu_bumped", lock=legacy)
 
 
 def test_a_lock_of_another_device_is_refused(fake, monkeypatch, tmp_path):
@@ -319,6 +354,7 @@ def test_a_malformed_lock_is_refused(fake, monkeypatch, tmp_path):
     c_pid = doc["library"]["lt_conv1d"]["entries"]["lt_conv1d.T64"]["pin"]
     for edit, message in (
         (lambda d: d.update(schema="tilefish.lock.v4"), "schema must be 'tilefish.lock.v3'"),
+        (lambda d: d.update(compiler_recipe=0), "compiler_recipe must be a positive int"),
         (lambda d: d.pop("files"), r"must have the fields .*missing \['files'\]"),
         (lambda d: d["pins"][g_pid].update(algo="xyz"), rf"pins\.{g_pid}\.algo must be 128 lowercase hex digits"),
         (lambda d: d["pins"][g_pid]["config"].pop("id"), rf"pins\.{g_pid}\.config must be the nine attributes of a cuBLASLt algorithm"),

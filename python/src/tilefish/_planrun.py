@@ -2615,7 +2615,8 @@ def export_graph(
     checked = _verify_fusion(graph, p, cap, verify) if lock is None else _lock.locked_fusion(graph, verify, lock)
     built, pinned, traces = _build_callees(sorted(p.callees.items(), key=lambda kv: kv[0]), cap, trace, at=True, instrument=instrument, lock=lock)
     selections = _selections(p.callees, pinned, cap, [graph], lock)
-    written = write_export(p, built, pinned, directory, cap, overwrite)
+    tilefish_version = lock.doc["tilefish"] if lock is not None else None
+    written = write_export(p, built, pinned, directory, cap, overwrite, tilefish_version=tilefish_version)
     _write_fusion_report(graph, directory, checked)
     _selection.write(directory, cap, selections)
     if trace:
@@ -2714,7 +2715,16 @@ def _pin_library(spec: Any, cap: int) -> Any:
     return _conv.build_conv(spec, arch=cap, canary=True) if isinstance(spec, _conv.ConvSpec) else _library.build_library(spec, arch=cap, canary=True)
 
 
-def write_export(p: Plan, built: "Sequence[Any]", pinned: "Sequence[Any]", directory: "str | os.PathLike[str]", cap: int, overwrite: bool) -> Plan:
+def write_export(
+    p: Plan,
+    built: "Sequence[Any]",
+    pinned: "Sequence[Any]",
+    directory: "str | os.PathLike[str]",
+    cap: int,
+    overwrite: bool,
+    *,
+    tilefish_version: "str | None" = None,
+) -> Plan:
     """The half of :func:`export_graph` that writes: the builds (``BuiltKernel`` and ``BuiltLibrary``, one per entry of the plan) go to the manifest in
     ``directory`` (merged into one that is there), ``plan.json`` is written next to it against the digest of the manifest as read back, and the plan is
     loaded back from the directory (verified) and returned."""
@@ -2736,7 +2746,13 @@ def write_export(p: Plan, built: "Sequence[Any]", pinned: "Sequence[Any]", direc
                 "directory, or pass overwrite=True)"
             )
     path, written = write_manifest_doc(
-        built, directory / MANIFEST_NAME, cubins=True, merge=True, overwrite=overwrite, library=pinned
+        built,
+        directory / MANIFEST_NAME,
+        cubins=True,
+        merge=True,
+        overwrite=overwrite,
+        library=pinned,
+        tilefish_version=tilefish_version,
     )
     loaded = Manifest.load(path, instrumented=True)  # (what this export wrote: either variant, never the two merged)
     expected = manifest_digest(written)
@@ -2745,7 +2761,7 @@ def write_export(p: Plan, built: "Sequence[Any]", pinned: "Sequence[Any]", direc
             f"the manifest in {str(path.parent)!r} has digest {loaded.digest} when it is read back, but the manifest that was written has digest "
             f"{expected}: the directory changed while it was being exported"
         )
-    final = p.with_manifest(f"sm_{cap}", loaded.digest)
+    final = p.with_manifest(f"sm_{cap}", loaded.digest, tilefish_version=tilefish_version)
     _plan.validate_doc(final._doc)
     _plan.check_against_manifest(final._doc, loaded)
     write_file(plan_path, final.to_json().encode("utf-8"))
@@ -2811,7 +2827,8 @@ def export_graphs(
                 raise TilefishRuntimeError(f"two plans of the set launch different binaries under one name '{stem}': rename one of the operators")
     built, pinned, traces = _build_callees(sorted(callees.items(), key=lambda kv: kv[0]), cap, trace, at=False, instrument=instrument, lock=lock)
     selections = _selections(public, pinned, cap, [p.graph for p in plans], lock)
-    written = write_plan_set(plans, built, pinned, directory, cap, overwrite)
+    tilefish_version = lock.doc["tilefish"] if lock is not None else None
+    written = write_plan_set(plans, built, pinned, directory, cap, overwrite, tilefish_version=tilefish_version)
     for p in plans:
         _write_fusion_report(p.graph, directory, checked[p.name])
     _selection.write(directory, cap, selections)
@@ -2827,7 +2844,14 @@ def export_graphs(
 
 
 def write_plan_set(
-    plans: "Sequence[Plan]", built: "Sequence[Any]", pinned: "Sequence[Any]", directory: "str | os.PathLike[str]", cap: int, overwrite: bool
+    plans: "Sequence[Plan]",
+    built: "Sequence[Any]",
+    pinned: "Sequence[Any]",
+    directory: "str | os.PathLike[str]",
+    cap: int,
+    overwrite: bool,
+    *,
+    tilefish_version: "str | None" = None,
 ) -> "_plan.PlanSet":
     """The half of :func:`export_graphs` that writes: one manifest of every build (merged into one that is there), each plan against its digest as
     ``<graph>.plan.json``, the index ``plans.json``; then the set is read back (verified, every plan through the set's pin) and returned."""
@@ -2838,20 +2862,28 @@ def write_plan_set(
     directory = pathlib.Path(directory)
     if (directory / PLAN_NAME).exists() and not overwrite:
         raise TilefishManifestError(f"{str(directory)!r} holds the plan of one graph (plan.json): a plan set goes to another directory (or pass overwrite=True)")
-    path, written = write_manifest_doc(built, directory / MANIFEST_NAME, cubins=True, merge=True, overwrite=overwrite, library=pinned)
+    path, written = write_manifest_doc(
+        built,
+        directory / MANIFEST_NAME,
+        cubins=True,
+        merge=True,
+        overwrite=overwrite,
+        library=pinned,
+        tilefish_version=tilefish_version,
+    )
     loaded = Manifest.load(path, instrumented=True)
     if loaded.digest != manifest_digest(written):
         raise TilefishManifestError(f"the manifest in {str(path.parent)!r} changed while the plan set was being exported")
     digests: "dict[str, str]" = {}
     for p in plans:
-        final = p.with_manifest(f"sm_{cap}", loaded.digest)
+        final = p.with_manifest(f"sm_{cap}", loaded.digest, tilefish_version=tilefish_version)
         _plan.validate_doc(final._doc)
         _plan.check_against_manifest(final._doc, loaded)
         write_file(directory / _plan.plan_file_name(p.name), final.to_json().encode("utf-8"))
         digests[p.name] = final.digest
     index: "dict[str, Any]" = {
         "schema": _plan.PLAN_SET_SCHEMA,
-        "tilefish": __version__,
+        "tilefish": tilefish_version if tilefish_version is not None else __version__,
         "arch": f"sm_{cap}",
         "manifest_digest": loaded.digest,
         "plans": dict(sorted(digests.items())),

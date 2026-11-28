@@ -40,7 +40,11 @@ if TYPE_CHECKING:
 
 LOCK_SCHEMA = "tilefish.lock.v3"
 OLD_LOCK_SCHEMAS = ("tilefish.lock.v1", "tilefish.lock.v2")
+# Compiler/exporter recipe for locked exports: bumped ONLY when tilefish changes generated binaries, lowering, fusion, or exported JSON bytes.
+# Pure runtime, CLI, PerfDB, docs, or package __version__ bumps do NOT change COMPILER_RECIPE, so existing GPU locks keep working on CPU.
+COMPILER_RECIPE = 1
 TOP_KEYS = ("schema", "tilefish", "device", "toolchain", "pins", "library", "fusion", "kernels", "digests", "files")
+OPTIONAL_TOP_KEYS = ("compiler_recipe",)
 TOOLCHAIN_KEYS = {"triton": str, "ptxas": str, "cublaslt": int, "cudnn": int}
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _HEX128 = re.compile(r"[0-9a-f]{128}\Z")
@@ -114,6 +118,11 @@ def canonical(doc: "dict[str, Any]") -> bytes:
     ordered = [
         ("schema", _inline(doc["schema"])),
         ("tilefish", _inline(doc["tilefish"])),
+        *(
+            [("compiler_recipe", _inline(doc["compiler_recipe"]))]
+            if "compiler_recipe" in doc
+            else []
+        ),
         ("device", _inline(doc["device"])),
         ("toolchain", _inline(doc["toolchain"])),
         ("pins", "\n".join(_lines_map(doc["pins"], " "))),
@@ -244,10 +253,10 @@ def _selection_algo_configs(directory: pathlib.Path, found: "dict[str, Any]", ar
     return configs
 
 
-def lock_of(directory: "str | os.PathLike[str]") -> "dict[str, Any]":
+def lock_of(directory: "str | os.PathLike[str]", *, include_recipe: bool = True) -> "dict[str, Any]":
     """The lock document of an export directory (:func:`write_lock`). Reads files only: the manifest (verified as a load verifies it: every cubin
     against its digests), the plans (each against its digest and the manifest's), the fusion reports, ``selection.json`` and the sha256 of every file."""
-    from . import __version__, _selection
+    from . import _selection
     from ._build import CUTE_DIGEST_KIND
     from ._fusion import REPORT_SCHEMA
     from ._manifest import MANIFEST_NAME, Manifest
@@ -257,11 +266,9 @@ def lock_of(directory: "str | os.PathLike[str]") -> "dict[str, Any]":
     if not (directory / MANIFEST_NAME).is_file():
         raise TilefishLockError(f"{str(directory)!r} has no {MANIFEST_NAME}: a lock is made from the directory tilefish.runtime.export wrote")
     m = Manifest.load(directory, instrumented=True)
-    if m.doc.get("tilefish") != __version__:
-        raise TilefishLockError(
-            f"the manifest in {str(directory)!r} was written by tilefish {m.doc.get('tilefish')!r}, and this is tilefish {__version__}: a locked export "
-            "writes this version's files, so lock an export of this version"
-        )
+    manifest_version = m.doc.get("tilefish")
+    if not isinstance(manifest_version, str) or not manifest_version:
+        raise TilefishLockError(f"the manifest in {str(directory)!r} has no tilefish version string")
     arches = sorted({e["arch"] for e in [*m.doc["kernels"], *m.doc["library"]]})
     if len(arches) != 1:
         raise TilefishLockError(
@@ -356,10 +363,20 @@ def lock_of(directory: "str | os.PathLike[str]") -> "dict[str, Any]":
         index = read_plan_set(directory)
         if index["manifest_digest"] != m.digest:
             raise TilefishLockError(f"{PLAN_SET_NAME} in {str(directory)!r} is of another manifest than the one next to it: lock the directory an export wrote")
+        if index.get("tilefish") != manifest_version:
+            raise TilefishLockError(
+                f"{PLAN_SET_NAME} in {str(directory)!r} was written by tilefish {index.get('tilefish')!r}, while {MANIFEST_NAME} was written by "
+                f"{manifest_version!r}: lock the directory one export wrote"
+            )
         for name, digest in sorted(index["plans"].items()):
             doc = read_plan(directory / plan_file_name(name))
             if doc["plan_digest"] != digest or doc["manifest_digest"] != m.digest:
                 raise TilefishLockError(f"the plan of '{name}' in {str(directory)!r} is not the one {PLAN_SET_NAME} lists: lock the directory an export wrote")
+            if doc.get("tilefish") != manifest_version:
+                raise TilefishLockError(
+                    f"the plan of '{name}' in {str(directory)!r} was written by tilefish {doc.get('tilefish')!r}, while {MANIFEST_NAME} was written by "
+                    f"{manifest_version!r}: lock the directory one export wrote"
+                )
             digests["plans"][name] = digest
             known.add(plan_file_name(name))
             docs.append(doc)
@@ -369,6 +386,11 @@ def lock_of(directory: "str | os.PathLike[str]") -> "dict[str, Any]":
         doc = read_plan(directory)
         if doc["manifest_digest"] != m.digest:
             raise TilefishLockError(f"{PLAN_NAME} in {str(directory)!r} is of another manifest than the one next to it: lock the directory an export wrote")
+        if doc.get("tilefish") != manifest_version:
+            raise TilefishLockError(
+                f"{PLAN_NAME} in {str(directory)!r} was written by tilefish {doc.get('tilefish')!r}, while {MANIFEST_NAME} was written by "
+                f"{manifest_version!r}: lock the directory one export wrote"
+            )
         digests["plans"][doc["graph"]] = doc["plan_digest"]
         known.add(PLAN_NAME)
         docs.append(doc)
@@ -418,18 +440,25 @@ def lock_of(directory: "str | os.PathLike[str]") -> "dict[str, Any]":
             f"{str(directory)!r} has files an export does not write ({', '.join(unknown[:5])}{' ...' if len(unknown) > 5 else ''}): a lock holds every file "
             "of the directory, so lock a directory that holds one export and nothing else"
         )
-    return {
+    out: "dict[str, Any]" = {
         "schema": LOCK_SCHEMA,
-        "tilefish": __version__,
-        "device": {"arch": arch, "sm_count": sm_count},
-        "toolchain": dict(sorted(toolchain.items())),
-        "pins": pins,
-        "library": library,
-        "fusion": dict(sorted(fusion.items())),
-        "kernels": dict(sorted(kernels.items())),
-        "digests": digests,
-        "files": files,
+        "tilefish": manifest_version,
     }
+    if include_recipe:
+        out["compiler_recipe"] = COMPILER_RECIPE
+    out.update(
+        {
+            "device": {"arch": arch, "sm_count": sm_count},
+            "toolchain": dict(sorted(toolchain.items())),
+            "pins": pins,
+            "library": library,
+            "fusion": dict(sorted(fusion.items())),
+            "kernels": dict(sorted(kernels.items())),
+            "digests": digests,
+            "files": files,
+        }
+    )
+    return out
 
 
 def write_lock(directory: "str | os.PathLike[str]", path: "str | os.PathLike[str]") -> "dict[str, Any]":
@@ -468,6 +497,11 @@ class Lock:
     @property
     def sm_count(self) -> "int | None":
         return self.doc["device"]["sm_count"]
+
+    @property
+    def compiler_recipe(self) -> int:
+        # Locks written by tilefish 0.0.17 / 0.0.18 omit compiler_recipe and correspond to recipe 1.
+        return int(self.doc.get("compiler_recipe", 1))
 
     @property
     def toolchain(self) -> "dict[str, Any]":
@@ -638,11 +672,13 @@ def _check_doc(path: str, doc: Any) -> "tuple[dict[str, tuple[str, dict[str, Any
             f"the lock {path!r} is a {old} lock, and this tilefish reads {LOCK_SCHEMA} (deduplicated pins, op-grouped library entries, no duplicated "
             f"selections/graphs): {RELOCK_HERE}"
         )
-    _keys(path, "the document", doc, TOP_KEYS)
+    _keys(path, "the document", doc, TOP_KEYS, OPTIONAL_TOP_KEYS)
     if doc["schema"] != LOCK_SCHEMA:
         _bad(path, f"schema must be {LOCK_SCHEMA!r}, got {doc['schema']!r}")
-    if not isinstance(doc["tilefish"], str):
-        _bad(path, "tilefish must be a version string")
+    if not isinstance(doc["tilefish"], str) or not doc["tilefish"]:
+        _bad(path, "tilefish must be a non-empty version string")
+    if "compiler_recipe" in doc and not _int(doc["compiler_recipe"], 1):
+        _bad(path, f"compiler_recipe must be a positive int, got {doc['compiler_recipe']!r}")
     _keys(path, "device", doc["device"], ("arch", "sm_count"))
     if not (isinstance(doc["device"]["arch"], str) and _ARCH.match(doc["device"]["arch"])):
         _bad(path, f"device.arch must look like 'sm_103', got {doc['device']['arch']!r}")
@@ -732,13 +768,13 @@ def target(lock: Lock, arch: "int | str | None") -> int:
 
 
 def check_versions(lock: Lock) -> None:
-    """The tilefish version and the toolchain versions the lock was made with must be this process's (another one writes other bytes)."""
+    """The compiler recipe and toolchain versions the lock was made with must match this process's (another recipe or toolchain writes other bytes)."""
     from . import __version__
 
-    if lock.doc["tilefish"] != __version__:
+    if lock.compiler_recipe != COMPILER_RECIPE:
         raise TilefishLockError(
-            f"the lock {lock.path!r} was made by tilefish {lock.doc['tilefish']}, and this is tilefish {__version__}: the manifest and the plans name the "
-            f"version that writes them, so no file would be the lock's; install tilefish {lock.doc['tilefish']}, or {RELOCK_HERE}"
+            f"the lock {lock.path!r} was made with compiler recipe {lock.compiler_recipe} (tilefish {lock.doc['tilefish']}), and this is tilefish "
+            f"{__version__} (compiler recipe {COMPILER_RECIPE}): the export format or lowering changed, so {RELOCK_HERE}"
         )
     toolchain = lock.toolchain
     if "triton" in toolchain:
@@ -933,7 +969,7 @@ def verify_tree(directory: "str | os.PathLike[str]", lock: Lock) -> None:
     # whose files and digests disagree (a digest a host would be told to pin, edited by hand) is refused too
     from .aot import _first_difference, _show
 
-    found = _first_difference(lock.doc, lock_of(directory), "")
+    found = _first_difference(lock.doc, lock_of(directory, include_recipe="compiler_recipe" in lock.doc), "")
     if found is not None:
         path, want_v, got_v = found
         raise TilefishLockError(
@@ -972,7 +1008,7 @@ def inspect_lock(path: "str | os.PathLike[str]") -> str:
     doc = lock.doc
     stems = sum(len(g["entries"]) for g in doc["library"].values())
     lines = [
-        f"lock: {path} ({doc['schema']}, tilefish {doc['tilefish']})",
+        f"lock: {path} ({doc['schema']}, tilefish {doc['tilefish']}, recipe {lock.compiler_recipe})",
         f"device: {lock.device_words}",
         f"toolchain: {_inline(doc['toolchain'])}",
         f"digests: manifest={doc['digests']['manifest'][:16]}..."

@@ -1294,9 +1294,11 @@ class Plan:
             self._layout = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
         return self._layout
 
-    def with_manifest(self, arch: str, manifest_digest: str) -> "Plan":
+    def with_manifest(self, arch: str, manifest_digest: str, *, tilefish_version: "str | None" = None) -> "Plan":
         """The same plan built against the manifest ``manifest_digest`` for ``arch`` (its digest changes with them)."""
         doc = {k: v for k, v in self._doc.items() if k != "plan_digest"}
+        if tilefish_version is not None:
+            doc["tilefish"] = tilefish_version
         doc["arch"] = arch
         doc["manifest_digest"] = manifest_digest
         doc["plan_digest"] = plan_digest(doc)
