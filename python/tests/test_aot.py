@@ -276,14 +276,18 @@ def test_pointer_dtypes_in_the_signature():
     assert spec.args[9].access == "inout"
 
 
-def test_block_scaled_tensors_are_not_supported_yet():
+def test_block_scaled_tensors_expand_into_paired_pointers():
     K32 = Dim("K32", divisible_by=32)
 
     @tilefish.extern(triton="my_kernels:q", grid=(1,))
     def q(w: Tensor[M, K32, BlockScaled(e4m3, ue8m0, 32)]): ...
 
-    with pytest.raises(TilefishSpecError, match="block-scaled tensors"):
-        compile_specs(q)
+    (spec,) = compile_specs(q)
+    assert [a.name for a in spec.args] == ["w", "w__scale"]
+    assert [a.index for a in spec.args] == [0, 1]
+    assert list(spec.signature.items()) == [("w", "*fp8e4nv"), ("w__scale", "*u8")]
+    assert spec.args[0].shape == ("M", "K32")
+    assert spec.args[1].shape == ("M", "cdiv(K32, 32)")
 
 
 def test_triton_reference_from_an_object():

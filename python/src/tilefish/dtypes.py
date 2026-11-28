@@ -271,6 +271,58 @@ class BlockScaled:
         padded_cols = ((k_blocks + 3) // 4) * 4
         return (padded_rows, padded_cols)
 
+    def data_storage_shape_expr(
+        self, shape: "tuple[DimExpr, ...]", known: "Mapping[DimExpr, int] | None" = None
+    ) -> "tuple[DimExpr, ...]":
+        """Symbolic physical storage shape of the packed data buffer."""
+        from .dims import cdiv
+
+        self.check_shape(shape, known)
+        axis = self.normalized_axis(len(shape))
+        out = list(shape)
+        if self.elem.elems_per_byte > 1:
+            out[axis] = cdiv(shape[axis], self.elem.elems_per_byte)
+        return tuple(out)
+
+    def scale_storage_shape_expr(
+        self, shape: "tuple[DimExpr, ...]", known: "Mapping[DimExpr, int] | None" = None
+    ) -> "tuple[DimExpr, ...]":
+        """Symbolic physical storage shape of the scale buffer (linear or padded ``cublaslt_128x4``)."""
+        from .dims import DimExpr, cdiv, products
+
+        logical = self.scale_shape(shape, known)
+        if self.scale_layout == "row_major":
+            return logical
+        axis = self.normalized_axis(len(shape))
+        if len(logical) < 2 or axis != len(logical) - 1:
+            raise TilefishTypeError(
+                f"{self!r}: scale_layout='cublaslt_128x4' requires rank >= 2 with blocked last axis, got shape {shape}"
+            )
+        with products():
+            rows: DimExpr = logical[0]
+            for d in logical[1:-1]:
+                rows = rows * d
+        k_blocks = logical[-1]
+        return (cdiv(rows, 128) * 128, cdiv(k_blocks, 4) * 4)
+
+    def buffer_specs(
+        self, name: str, shape: "tuple[DimExpr, ...]", known: "Mapping[DimExpr, int] | None" = None
+    ) -> "tuple[tuple[str, DType, tuple[DimExpr, ...]], ...]":
+        """Physical ``(buffer_name, storage_dtype, storage_shape)`` buffers implementing one block-scaled tensor.
+
+        Matches Rust ``WeightArenaBuilder::push_block_scaled`` naming 1:1: ``name``, ``f"{name}__scale"``, and (when
+        ``global_scale`` is set, e.g. :data:`NVFP4`) ``f"{name}__global_scale"`` of shape ``(1,)``.
+        """
+        from .dims import DimExpr
+
+        specs: "list[tuple[str, DType, tuple[DimExpr, ...]]]" = [
+            (name, self.data_storage_dtype, self.data_storage_shape_expr(shape, known)),
+            (f"{name}__scale", self.scale_storage_dtype, self.scale_storage_shape_expr(shape, known)),
+        ]
+        if self.global_scale is not None:
+            specs.append((f"{name}__global_scale", self.global_scale, (DimExpr.const(1),)))
+        return tuple(specs)
+
     def __repr__(self) -> str:
         parts = f"elem={self.elem}, scale={self.scale}, block={self.block}, axis={self.axis}"
         if self.global_scale is not None:

@@ -73,3 +73,138 @@ def test_storage_shapes_and_native_128x4_swizzle():
 
     with pytest.raises(TilefishRuntimeError):
         swizzle_scales_128x4(b"short", rows, k_blocks)
+
+
+def test_aot_compile_specs_expand_nvfp4_and_mxfp8_with_128x4_layout():
+    M = Dim("M", buckets=[64, 200])
+    nvfp4_lt = NVFP4.with_layout("cublaslt_128x4")
+
+    # Dynamic-M extern: one binary serves all buckets with symbolic 128x4 scale shape.
+    @tilefish.extern(triton="my_kernels:nvfp4_gemm", grid=lambda M: (tilefish.cdiv(M, 64),))
+    def nvfp4_gemm_dyn(
+        a: Tensor[M, 144, nvfp4_lt],
+        b: Tensor[256, 144, nvfp4_lt],
+        out: tilefish.Out[Tensor[M, 256, tilefish.bf16]],
+        m_dim: tilefish.i32[M],
+    ): ...
+
+    (dyn_spec,) = tilefish.aot.compile_specs(nvfp4_gemm_dyn)
+    assert [(a.index, a.name, a.kind, a.type) for a in dyn_spec.args] == [
+        (0, "a", "pointer", "*u8"),
+        (1, "a__scale", "pointer", "*fp8e4nv"),
+        (2, "a__global_scale", "pointer", "*fp32"),
+        (3, "b", "pointer", "*u8"),
+        (4, "b__scale", "pointer", "*fp8e4nv"),
+        (5, "b__global_scale", "pointer", "*fp32"),
+        (6, "out", "pointer", "*bf16"),
+        (7, "m_dim", "scalar", "i32"),
+    ]
+    assert dyn_spec.args[0].shape == ("M", "72")
+    assert dyn_spec.args[1].shape == ("128*cdiv(M, 128)", "12")
+    assert dyn_spec.args[2].shape == ("1",)
+    assert dyn_spec.args[3].shape == ("256", "72")
+    assert dyn_spec.args[4].shape == ("256", "12")
+
+    # Bucket-specialized extern: folds exact per-bucket 128x4 padded scale shapes.
+    @tilefish.extern(triton="my_kernels:nvfp4_gemm_b", grid=lambda M: (tilefish.cdiv(M, 64),))
+    def nvfp4_gemm_bucketed(
+        a: Tensor[M, 144, nvfp4_lt],
+        b: Tensor[256, 144, nvfp4_lt],
+        out: tilefish.Out[Tensor[M, 256, tilefish.bf16]],
+        BM: tilefish.const[tilefish.i32] = M,
+    ): ...
+
+    s64, s200 = tilefish.aot.compile_specs(nvfp4_gemm_bucketed)
+    assert s64.args[0].shape == ("64", "72")
+    assert s64.args[1].shape == ("128", "12")
+    assert s200.args[0].shape == ("200", "72")
+    assert s200.args[1].shape == ("256", "12")
+    assert s64.constants == {(7,): 64}
+    assert s200.constants == {(7,): 200}
+
+
+def test_plan_allocates_paired_block_scaled_weights_intermediates_and_reuses_arena():
+    M = Dim("M", buckets=[64, 200])
+    nvfp4_lt = NVFP4.with_layout("cublaslt_128x4")
+
+    @tilefish.extern(triton="q:quant", grid=lambda M: (M,))
+    def quant_nvfp4(x: Tensor[M, 256, tilefish.bf16], y: tilefish.Out[Tensor[M, 256, nvfp4_lt]]): ...
+
+    @tilefish.extern(triton="q:gemm", grid=lambda M: (M,))
+    def gemm_nvfp4(
+        a: Tensor[M, 256, nvfp4_lt],
+        w: Tensor[256, 256, nvfp4_lt],
+        out: tilefish.Out[Tensor[M, 256, tilefish.bf16]],
+    ): ...
+
+    @tilefish.graph(inputs=("x",), weights=("w1", "w2"), outputs=("y",))
+    def two_layer_nvfp4(
+        x: Tensor[M, 256, tilefish.bf16],
+        w1: Tensor[256, 256, nvfp4_lt],
+        w2: Tensor[256, 256, nvfp4_lt],
+    ) -> Tensor[M, 256, tilefish.bf16]:
+        q1 = quant_nvfp4(x)
+        h = gemm_nvfp4(q1, w1)
+        q2 = quant_nvfp4(h)
+        return gemm_nvfp4(q2, w2)
+
+    p = tilefish.plan(two_layer_nvfp4)
+    by_name = {b["name"]: b for b in p.buffers}
+
+    # Weight buffers match Rust WeightArenaBuilder::push_block_scaled naming & shapes 1:1.
+    assert p.weights == ["w1", "w1__scale", "w1__global_scale", "w2", "w2__scale", "w2__global_scale"]
+    assert (by_name["w1"]["dtype"], by_name["w1"]["shape"]) == ("u8", [256, 128])
+    assert (by_name["w1__scale"]["dtype"], by_name["w1__scale"]["shape"]) == ("e4m3", [256, 16])
+    assert (by_name["w1__global_scale"]["dtype"], by_name["w1__global_scale"]["shape"]) == ("f32", [1])
+
+    # Dynamic intermediates (q1 -> t0, h -> t1, q2 -> t2) get paired scale buffers & reuse arena memory!
+    assert "t0" in by_name and "t0__scale" in by_name and "t0__global_scale" in by_name
+    assert "t2" in by_name and "t2__scale" in by_name and "t2__global_scale" in by_name
+    assert p.shape_of("t0", M=64) == (64, 128)
+    assert p.shape_of("t0__scale", M=64) == (128, 16)
+    assert p.shape_of("t0__scale", M=200) == (256, 16)
+    assert p.shape_of("t0__global_scale", M=200) == (1,)
+    assert p.arena_bytes_with_reuse < p.arena_bytes_without_reuse
+
+    # Step bindings wire all 3 pointers for each NVFP4 operand cleanly.
+    s0 = p.steps(M=64)[0]
+    assert [(a["name"], a["binding"]) for a in s0["args"]] == [
+        ("x", "x"),
+        ("y", "t0"),
+        ("y__scale", "t0__scale"),
+        ("y__global_scale", "t0__global_scale"),
+    ]
+    s1 = p.steps(M=64)[1]
+    assert [(a["name"], a["binding"]) for a in s1["args"]] == [
+        ("a", "t0"),
+        ("a__scale", "t0__scale"),
+        ("a__global_scale", "t0__global_scale"),
+        ("w", "w1"),
+        ("w__scale", "w1__scale"),
+        ("w__global_scale", "w1__global_scale"),
+        ("out", "t1"),
+    ]
+
+    # Rust _native plan_digest validates the emitted tilefish.plan.v1 JSON document.
+    from tilefish import _native
+
+    doc = p.doc
+    digest = doc.pop("plan_digest")
+    assert _native.plan_digest(doc) == digest
+
+
+def test_plan_returning_block_scaled_output_names_paired_outputs():
+    M = Dim("M", buckets=[64])
+    mx = MXFP8.with_layout("cublaslt_128x4")
+
+    @tilefish.extern(triton="q:quant_mx", grid=lambda M: (M,))
+    def quant_mx(x: Tensor[M, 128, tilefish.bf16], y: tilefish.Out[Tensor[M, 128, mx]]): ...
+
+    @tilefish.graph(inputs=("x",), outputs=("q",))
+    def only_quant(x: Tensor[M, 128, tilefish.bf16]) -> Tensor[M, 128, mx]:
+        return quant_mx(x)
+
+    p = tilefish.plan(only_quant)
+    assert p.outputs == ["q", "q__scale"]
+    assert p.shape_of("q", M=64) == (64, 128)
+    assert p.shape_of("q__scale", M=64) == (128, 4)

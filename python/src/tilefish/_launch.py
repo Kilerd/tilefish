@@ -214,6 +214,18 @@ def bind_call(op_name: str, sig: "Signature", args: Sequence[Any], kwargs: Mappi
     return Call(tensors, infos, consts, bind_infos(op_name, sig, infos))
 
 
+def _logical_shape_for_param(p: "Param", actual_shape: "tuple[int, ...]") -> "tuple[int, ...]":
+    """Recover logical element shape from physical storage shape for a BlockScaled parameter."""
+    ptype = p.type
+    assert ptype is not None
+    if isinstance(ptype.dtype, BlockScaled) and ptype.dtype.elem.elems_per_byte > 1:
+        axis = ptype.dtype.normalized_axis(len(actual_shape))
+        out = list(actual_shape)
+        out[axis] = actual_shape[axis] * ptype.dtype.elem.elems_per_byte
+        return tuple(out)
+    return actual_shape
+
+
 def bind_infos(op_name: str, sig: "Signature", infos: "Mapping[str, TensorInfo]") -> "dict[Dim, int]":
     """Check the supplied tensors (``infos``: every ``In`` and ``InOut`` tensor parameter of ``sig``, by name) against their declared types
     and unify their shapes (and, for a ``Strided[...]`` parameter, their strides) into dimension values.
@@ -228,7 +240,8 @@ def bind_infos(op_name: str, sig: "Signature", infos: "Mapping[str, TensorInfo]"
         info = infos[p.name]
         check_tensor(p, info)
         assert p.type is not None
-        for axis, (pattern, actual) in enumerate(zip(p.type.shape, info.shape)):
+        logical_shape = _logical_shape_for_param(p, info.shape)
+        for axis, (pattern, actual) in enumerate(zip(p.type.shape, logical_shape)):
             equations.append((p.name, axis, pattern, actual, str(p.type), "dimension"))
         if p.strided:  # the strides of the view bind the stride dimensions (and must be the fixed ones where the signature fixes them)
             assert p.type.strides is not None
@@ -255,7 +268,8 @@ def bind_outputs(op_name: str, sig: "Signature", infos: "Mapping[str, TensorInfo
             continue
         check_tensor(p, info)
         assert p.type is not None
-        for axis, (pattern, actual) in enumerate(zip(p.type.shape, info.shape)):
+        logical_shape = _logical_shape_for_param(p, info.shape)
+        for axis, (pattern, actual) in enumerate(zip(p.type.shape, logical_shape)):
             equations.append((p.name, axis, pattern, actual, str(p.type), "dimension"))
     return solve_dims(op_name, equations, dims) if equations else dict(dims)
 
@@ -267,7 +281,10 @@ def check_tensor(p: "Param", info: TensorInfo) -> None:
     one element, of shape ``()`` or ``(1,)``.
     """
     ptype: "TensorType" = p.type  # type: ignore[assignment]
-    want = TORCH_DTYPE_NAMES[tf_dtype_name(ptype.dtype, f"parameter '{p.name}'")]
+    if isinstance(ptype.dtype, BlockScaled):
+        want = TORCH_DTYPE_NAMES[ptype.dtype.data_storage_dtype.name]
+    else:
+        want = TORCH_DTYPE_NAMES[tf_dtype_name(ptype.dtype, f"parameter '{p.name}'")]
     if info.dtype != want:
         raise TilefishPreconditionError(
             f"argument '{p.name}' has dtype {info.dtype}, but the signature requires {ptype.dtype} ({want})",

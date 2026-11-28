@@ -8,18 +8,18 @@
 2. **路径 2（AI 辅助迭代闭环）**：由 AI Agent（或工程师）接手骨架，在 GPU 上通过统一 CLI 跑通确定性优化与锁定闭环：
 
 ```console
-# 1. 生成可运行 tilefish 骨架 + 静态 A+B->C 融合报告
+# 1. Generate a runnable tilefish skeleton + static A+B->C report
 tilefish from-torch --load my_model:SwiGLUBlock --shape 64x1024:bf16 \
   --dynamic-dim M --buckets 32,64,128 --out swiglu_tf.py --json
 
-# 2. 在目标 GPU 导出并排序真实瓶颈与融合收益
+# 2. Export on the target GPU and rank real bottlenecks / fusion savings
 tilefish profile build/ --out timing.json --load swiglu_tf:swiglu_block --bucket M=64 --trust-directory
 tilefish advise build/ --timing timing.json --perf-db perf/ --json
 
-# 3. 跨异构后端（cuBLASLt / cuDNN / Triton / Gluon / CuTe）自动竞赛并回流 PerfDB
+# 3. Race heterogeneous backends (cuBLASLt / cuDNN / Triton / Gluon / CuTe) and feed PerfDB
 tilefish tune --load swiglu_race:RACE --arch sm_103 --perf-db perf/ --out-perf perf/team.jsonl --json
 
-# 4. 锁定胜出导出，支持无 GPU CPU 逐字节重建
+# 4. Lock the winning export for byte-identical CPU rebuilds
 tilefish lock write build/ locks/sm_103.lock.json --json
 tilefish verify build/ --lock locks/sm_103.lock.json --json
 ```
