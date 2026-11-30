@@ -131,5 +131,5 @@ gemm.launch(&stream, &mut args)?;
 
 CUDA 13 环境注意事项：
 
-* `crates/tilefish` 默认启用 `cuda-12080`（加载 `libcublasLt.so.12`）。在 CUDA 13 wheel 环境（例如 PyTorch `cu130`/`cu132` 附带的 `libcublasLt.so.13`）下，请使用 `--no-default-features --features cuda-13000` 或 `cuda-13020` 编译。
+* `crates/tilefish` 默认启用 `cuda-12080` 驱动绑定，在 Unix 上其动态加载器按显式 `preload_cuda_lib` 句柄 → `RTLD_DEFAULT` → `RTLD_NOLOAD` 带版本 SONAME → 版本优先回退的顺序解析 `libcublasLt` / `libcudnn`（Python 预加载同时支持发现 `nvidia.cu13.lib` wheel）。因此默认的 `cuda-12080` 预编译 wheel 可直接与 PyTorch `cu130`/`cu132`（`libcublasLt.so.13` 与 `libcudnn.so.9`）顺畅协同，不会双重加载冲突的系统 CUDA Toolkit 动态库；仅在 Rust/C++ 中明确需要 CUDA 13 驱动 API 绑定时才需使用 `--no-default-features --features cuda-13000` 或 `cuda-13020`。
 * `e5m2 × e5m2` 不是 cuBLASLt 支持的 Tensor Core 操作数组合（推理标准组合为 `e4m3 × e4m3`）。

@@ -90,9 +90,9 @@ cargo add tilefish                    # the Rust host (default bindings: cuda-12
 cmake -S crates/tilefish-capi -B build && cmake --build build   # the C/C++ host, from this repository
 ```
 
-Rust 和 C/C++ host 默认启用 `cuda-12080` 绑定（要求 CUDA 12.8 或更新的驱动）；如需其他驱动版本（`cuda-12040`、`cuda-13000`、`cuda-13020`），可通过 `--no-default-features --features cuda-12040`（CMake 用 `-DTILEFISH_CARGO_FEATURES=cuda-12040`）指定。
+Rust 和 C/C++ host 默认启用 `cuda-12080` 绑定（要求 CUDA 12.8 或更新的驱动）；在 Unix 上，默认的 `cuda-12080` 预编译 wheel 与 crate 会直接复用进程已映射的 `libcublasLt.so.13` / `libcudnn.so.9`（例如 `torch+cu130` 与 `nvidia.cu13.lib` wheel），不会双重加载冲突的系统 CUDA Toolkit 动态库。如需直接指定其他 CUDA 驱动绑定（`cuda-12040`、`cuda-13000`、`cuda-13020`），可通过 `--no-default-features --features cuda-12040`（CMake 用 `-DTILEFISH_CARGO_FEATURES=cuda-12040`）指定。
 
-为 sm_103 构建需要比 Triton 3.5.1 自带的版本更新的 `ptxas`（自带的是 CUDA 12.8 的 `ptxas`，无法以 `sm_103a` 为目标）：把 `TRITON_PTXAS_PATH` 设为 CUDA 12.9 或更新版本的 `ptxas`。因这个原因失败的构建会说明这一点；为该 `ptxas` 无法作为目标的架构构建的 GPU 测试会跳过，并给出该架构的名字。
+面向 Blackwell 架构（`sm_100+`，包括 B300 `sm_103` 与 RTX 5090 `sm_120`）构建时，tilefish 会自动探测 `triton/backends/nvidia/bin/ptxas-blackwell` 与 `torch/bin/ptxas`（并校验目标架构支持），随后再回退到 Triton 默认的 `ptxas` 与 `PATH`。若当前环境仅自带无法支持目标架构的旧版 `ptxas`（例如 Triton 3.5.1 自带的 CUDA 12.8 `ptxas` 无法以 `sm_103a` 为目标），可将 `TRITON_PTXAS_PATH`（始终高于自动探测优先级）设为 CUDA 12.9 或更新版本的 `ptxas`（预构建 PTX 汇编仍以 `TILEFISH_PTXAS_PATH` 为最高优先级）。因这个原因失败的构建会说明这一点；为该 `ptxas` 无法作为目标的架构构建的 GPU 测试会跳过，并给出该架构的名字。
 
 ## 快速上手
 

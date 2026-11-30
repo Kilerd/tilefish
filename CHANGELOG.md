@@ -5,6 +5,22 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
+## Unreleased
+
+### CUDA 13 & Single-Handle `libcublasLt` / `libcudnn` Loading
+
+- **Single-handle dynamic loading on Unix (`crates/tilefish/src/ffi/dl.rs`, `preload_cuda_lib`)**: Replaced `cudarc`'s unversioned-first `libloading` path with a POSIX `dlopen`/`dlsym` loader that resolves `libcublasLt` and `libcudnn` in strict precedence order: explicit `preload_cuda_lib` handle → `RTLD_DEFAULT` → `RTLD_NOLOAD` across known versioned SONAMEs (zero disk search) → versioned-first fallback (`libcublasLt.so.12` / `.so.13`, `libcudnn.so.9`). Default `cuda-12080` prebuilt wheels and Rust crates now cleanly reuse PyTorch's already-mapped `libcublasLt.so.13` and `libcudnn.so.9` without dual-loading conflicting system CUDA Toolkit libraries.
+- **CUDA 13 wheel discovery (`_native_runtime.py`, `_cublaslt.py`, `_cudnn.py`)**: Python CUDA library preloading and ctypes discovery now also locate `libcublasLt` and `libcudnn` in `nvidia.cu13.lib` wheels (prioritizing `nvidia.cu13.lib` when PyTorch reports a CUDA 13 runtime).
+
+### Deduplicated Fusion Verification
+
+- **Isomorphic region verification deduplication & on-device sampling (`_fusion.py`, `_planrun.py`)**: `verify()` and `export(..., verify=True)` now deduplicate isomorphic fused regions and hooked epilogues across layers, redundant buckets, and graphs in a plan set by canonical IR digest plus concrete shapes, strides, offsets, dtypes, seeds, and device; build unfused single-op decompositions lazily only on cache misses; and sample verification tensors directly on device. Identical byte-for-byte verification guarantees, `<graph>.fusion.json`, and `tilefish.lock.v3` schemas are preserved while multi-layer, multi-bucket exports run dramatically faster.
+
+### Automatic Blackwell `ptxas` Detection
+
+- **Architecture-aware `ptxas` probing on `sm_100+` (`_ptxas.py`)**: When targeting Blackwell architectures (`sm_100+`, including B300 `sm_103` and RTX 5090 `sm_120`), tilefish now automatically probes `triton/backends/nvidia/bin/ptxas-blackwell` and `torch/bin/ptxas` (verifying target capability via `ptxas --help`) before falling back to Triton's default `ptxas` and `PATH`, across Triton compilation (`_build.py`), prebuilt PTX assembly (`_binary.py`), contraction checking (`_fpcontract.py`), SASS disassembly (`_sass.py`), and lock checking (`_lock.py`).
+- **Explicit override precedence preserved**: User-explicit `TRITON_PTXAS_PATH` always takes highest priority over auto-detection and `TRITON_PTXAS_BLACKWELL_PATH` (and `TILEFISH_PTXAS_PATH` remains highest priority for prebuilt PTX assembly).
+
 ## tilefish 0.0.19 (2026-11-28)
 
 Unified PyPI and crates.io release (`0.0.19`), verified end-to-end on real **NVIDIA GeForce RTX 5090 (`sm_120`, Blackwell)** with cuBLASLt 13.4 (`130401`), CUDA 13.2, and Triton 3.9.0. Manifest schema 3 and plan schema 1 (`tilefish.plan.v1`) remain backward-compatible.

@@ -223,8 +223,9 @@ The listing is `nvdisasm -c -g -gi` (the code, with line information and the lin
 
 Triton 3.5.1 bundles CUDA 12.8's `nvdisasm`, which cannot decode sm_103. Where no `nvdisasm` decodes the architecture, the PTX is assembled again for the
 base of its family (`sm_100a` for `sm_103a`, `sm_120a` for `sm_121a`; the same instruction set; only the member's `.target` is rewritten) by the `ptxas`
-and with the flags the binary was assembled with: Triton's (`TRITON_PTXAS_PATH` or its bundled one; `-lineinfo`, `--fmad=false` where the kernel does not
-contract, `-v`, `--opt-level 0` and `-g` with `disable_ptxas_opt`, `ptx_options`), or a prebuilt PTX's (`find_ptxas()`, `-lineinfo -v`). Its ELF file is then
+and with the flags the binary was assembled with: Triton's (the `ptxas` tilefish resolves for the architecture: `TRITON_PTXAS_PATH` when set, else on
+`sm_100+` `TRITON_PTXAS_BLACKWELL_PATH` or auto-detected `ptxas-blackwell` / `torch/bin/ptxas` before Triton's bundled `ptxas` and `PATH`; `-lineinfo`, `--fmad=false` where the kernel does not
+contract, `-v`, `--opt-level 0` and `-g` with `disable_ptxas_opt`, `ptx_options`), or a prebuilt PTX's (`find_ptxas()`, which checks `TILEFISH_PTXAS_PATH` first and then the same resolution, `-lineinfo -v`). Its ELF file is then
 compared with the binary's: every function's registers, stack frame and code size.
 
 * **They match**: the SASS is judged on the re-assembly, and every message, view, trace entry and `BuiltKernel.sass_checked` says so ("the SASS of its PTX
