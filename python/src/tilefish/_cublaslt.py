@@ -111,6 +111,7 @@ import ctypes
 import glob
 import os
 import re
+import sys
 import threading
 from dataclasses import dataclass
 from typing import Any, Iterator
@@ -578,19 +579,29 @@ def _mapped_paths() -> "list[str]":
 
 
 def _wheel_path() -> "str | None":
-    """The libcublasLt of the ``nvidia.cublas`` wheel, when it is installed (found without importing it)."""
+    """The libcublasLt of the ``nvidia.cublas`` or ``nvidia.cu13`` wheel, when installed (found without importing it)."""
     import importlib.util
 
-    try:
-        spec = importlib.util.find_spec("nvidia.cublas.lib")
-    except (ImportError, ValueError):
-        return None
-    if spec is None or not spec.submodule_search_locations:
-        return None
-    for directory in spec.submodule_search_locations:
-        candidates = sorted(p for p in glob.glob(os.path.join(directory, "libcublasLt.so*")) if _LIB_NAME.match(os.path.basename(p)))
-        if candidates:
-            return os.path.realpath(candidates[-1])
+    torch_mod = sys.modules.get("torch")
+    cuda_ver = getattr(getattr(torch_mod, "version", None), "cuda", None) if torch_mod is not None else None
+    pkgs = (
+        ("nvidia.cu13.lib", "nvidia.cublas.lib")
+        if isinstance(cuda_ver, str) and cuda_ver.startswith("13")
+        else ("nvidia.cublas.lib", "nvidia.cu13.lib")
+    )
+    for pkg in pkgs:
+        try:
+            spec = importlib.util.find_spec(pkg)
+        except (ImportError, ValueError):
+            continue
+        if spec is None or not spec.submodule_search_locations:
+            continue
+        for directory in spec.submodule_search_locations:
+            candidates = sorted(
+                p for p in glob.glob(os.path.join(directory, "libcublasLt.so*")) if _LIB_NAME.match(os.path.basename(p))
+            )
+            if candidates:
+                return os.path.realpath(candidates[-1])
     return None
 
 

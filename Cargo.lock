@@ -474,6 +474,7 @@ name = "tilefish"
 version = "0.0.19"
 dependencies = [
  "cudarc",
+ "libc",
  "ryu",
  "serde",
  "serde_json",

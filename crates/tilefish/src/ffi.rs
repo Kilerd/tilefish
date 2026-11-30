@@ -29,9 +29,12 @@ use crate::tensor::{Backing, TensorArg};
 
 pub(crate) mod cublaslt;
 pub(crate) mod cudnn;
+pub(crate) mod dl;
 pub(crate) mod green;
 pub(crate) mod pinned;
 pub(crate) mod plan;
+
+pub use dl::preload_cuda_lib;
 
 #[cfg(target_endian = "big")]
 compile_error!("tilefish packs a 32-bit kernel argument into the low bytes of a 64-bit slot: little-endian hosts only");

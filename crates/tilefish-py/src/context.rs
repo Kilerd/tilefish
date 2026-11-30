@@ -95,30 +95,15 @@ pub(crate) fn cudnn_version() -> Option<u64> {
     tilefish::cudnn_version()
 }
 
-/// Promote or open a shared library (e.g. torch's bundled `libcublasLt.so.12` / `libcudnn.so.9`) with
-/// `RTLD_NOW | RTLD_GLOBAL` so `cudarc`'s dynamic loader resolves to the exact library PyTorch mapped.
+/// Promote or open a shared library (e.g. torch's bundled `libcublasLt.so.13` / `libcudnn.so.9`) with
+/// `RTLD_NOW | RTLD_GLOBAL` and register its handle in `tilefish`'s dynamic loader so Rust binds to the exact
+/// library PyTorch mapped without dual-loading a system copy.
 #[pyfunction]
 pub(crate) fn preload_cuda_lib(py: Python<'_>, path: &str) -> PyResult<bool> {
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        let c_path = CString::new(path).map_err(|_| runtime_err(py, format!("invalid library path {path:?}")))?;
-        // First try promoting an already-mapped handle (`RTLD_NOLOAD | RTLD_GLOBAL`) so no duplicate copy is loaded.
-        // SAFETY: `c_path` is a NUL-terminated path string.
-        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL | libc::RTLD_NOLOAD) };
-        if !handle.is_null() {
-            return Ok(true);
-        }
-        // Fallback: open it globally by explicit path.
-        // SAFETY: as above.
-        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
-        Ok(!handle.is_null())
+    if path.as_bytes().contains(&0) {
+        return Err(runtime_err(py, format!("invalid library path {path:?}")));
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (py, path);
-        Ok(false)
-    }
+    Ok(tilefish::preload_cuda_lib(path))
 }
 
 /// A CUDA context handle for launching binaries and plans in Python (`primary` or `borrow`).
