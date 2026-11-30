@@ -5,6 +5,20 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
+## Unreleased
+
+### Deterministic Line-Number-Free Builds & Lock Compatibility
+
+- **Strip source line info by default (`_source.py`, `_build.py`, `_cache.py`, `_sass.py`, `explain.py`)**: Triton-compiled cubins now disable debug line info by default (`triton.knobs.compilation.disable_line_info = True`), so adding comments or reformatting Python kernel files does not change cubin hashes or invalidate committed locks. Pass `line_info=True` to `build()` / `export()` or set `TILEFISH_LINE_INFO=1` when source-line SASS annotations are needed for `tilefish explain` (`CACHE_RECIPE` bumped to `6`, `COMPILER_RECIPE` bumped to `2`).
+- **Explicit lock & runtime compatibility contract (`docs/{en,zh-CN}/guide/locked-export.md`)**: Documented the `tilefish.lock.v3` compatibility matrix separating exporter `compiler_recipe` compatibility from Rust/C++/Python runtime schema (`manifest` schema 3, `tilefish.plan.v1`, `tilefish.plan-set.v1`) compatibility, with cross-version Rust and Python regression tests.
+
+### Host Codegen, Explicit Export Device, Public Runtime Info & PR CI
+
+- **Host codegen fixes (`hosts/rust.py`, `hosts/cpp.py`)**: Fixed Rust host validation and doc generation for 5-pointer `cublaslt.scaled_gemm` entries (`a`, `a__scale`, `b`, `b__scale`, `out`, `scale_mode`) and mapped paired block-scaled suffixes (`__scale` → `_scale`, `__global_scale` → `_global_scale`) in C++ host identifier generation while continuing to reject C++ reserved identifiers.
+- **Explicit `device=` on `export()` and `verify_fusion()`**: Added `device=` (`int`, `"cuda"`, `"cuda:<n>"`, or CUDA `torch.device`) to `tilefish.runtime.export()` and `tilefish.verify_fusion()`, forwarding the target device through architecture discovery, library/CuTe pinning, and fusion verification (refused with `lock=`).
+- **Public `tilefish.runtime_info()` (`__init__.py`, `_native_runtime.py`, `crates/tilefish-py`)**: Added a JSON-serializable `tilefish.runtime_info(device=None, arch=None)` API returning `tilefish_version`, `cuda_driver_available`, `cublaslt_version`, `cudnn_version`, resolved `ptxas_path`/`ptxas_version`, device info (`index`, `arch`, `sm_count`, `name`), and schema/recipe metadata without reaching into private modules.
+- **PR CI workflow (`.github/workflows/ci.yml`)**: Added automated pull-request and `main` CI running Rust `clippy` + tests (`tilefish`, `tilefish-capi`, `tilefish-py`, plus `cuda-12040`/`cuda-13020` feature checks) and Python CPU `pytest -m "not gpu"`.
+
 ## tilefish 0.0.20 (2026-11-30)
 
 Unified PyPI and crates.io release (`0.0.20`), verified end-to-end on real **NVIDIA B300 MIG (`sm_103`, Blackwell)** with PyTorch 2.10+cu130, cuBLASLt 13.1 (`130100`), and Triton 3.6.0. Manifest schema 3 and plan schema 1 (`tilefish.plan.v1`) remain backward-compatible.

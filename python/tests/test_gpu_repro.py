@@ -118,8 +118,8 @@ def test_no_file_of_an_export_names_a_directory_of_its_build(exports):
         for path in (export["root"] / "out").iterdir():
             data = path.read_bytes()
             assert root not in data and b"tilefish-gen-" not in data and b"site-packages" not in data, path.name
-            if path.suffix == ".cubin" and not path.name.startswith("repro_axpy"):  # a Triton binary names its sources by module path
-                assert b"triton/language" in data or b"tilefish_generated" in data or b"repro_graph.py" in data, path.name
+            if path.suffix == ".cubin" and not path.name.startswith("repro_axpy"):  # default builds strip line info (opt in via TILEFISH_LINE_INFO=1)
+                assert b"repro_graph.py" not in data, path.name
 
 
 def test_an_export_of_this_process_is_the_same_and_replays_with_the_pin_of_another(exports, tmp_path):

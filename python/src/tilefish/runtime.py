@@ -1158,6 +1158,7 @@ def export(
     trace: "bool | None" = None,
     instrument: Any = None,
     lock: Any = None,
+    line_info: "bool | None" = None,
 ) -> Any:
     """Build every binary of one or several kernels and externs and write them as a manifest directory.
 
@@ -1235,6 +1236,7 @@ def export(
             trace=trace,
             instrument=instrument,
             lock=locked,
+            line_info=line_info,
         )
 
 
@@ -1264,12 +1266,14 @@ def _export(
     instrument: Any,
     lock: Any = None,
     device: Any = None,
+    line_info: "bool | None" = None,
 ) -> Any:
     """:func:`export`, inside its session (``lock``: a :class:`tilefish._lock.Lock`, a locked export)."""
-    from . import _lock
+    from . import _lock, _source
 
     if lock is not None and device is not None:
         raise TilefishRuntimeError("device= cannot be combined with lock=: a locked export uses no GPU")
+    _source.resolve_line_info(line_info)
     items = list(ops) if isinstance(ops, (list, tuple)) else [ops]
     is_graph = [
         (isinstance(o, GraphOp) and not isinstance(o, KernelOp))
@@ -1298,6 +1302,7 @@ def _export(
                 trace=traced,
                 instrument=cfg,
                 lock=lock,
+                line_info=line_info,
             )
         from ._planrun import export_graph
 
@@ -1314,6 +1319,7 @@ def _export(
             trace=traced,
             instrument=cfg,
             lock=lock,
+            line_info=line_info,
         )
     if verify is not None:
         raise TilefishRuntimeError("verify= is for exporting a graph (it checks the graph's fused regions); kernels and externs have none")
@@ -1369,7 +1375,16 @@ def _export(
                 built.append(build_binary(spec, extern.binary, arch=cap))
             else:
                 jit = target.jit_function(spec)
-                built.append(build(spec, arch=cap, fn=jit, stages=traced, instrument=cfg if cfg is not None and cfg.covers(spec.op) else None))
+                built.append(
+                    build(
+                        spec,
+                        arch=cap,
+                        fn=jit,
+                        stages=traced,
+                        instrument=cfg if cfg is not None and cfg.covers(spec.op) else None,
+                        line_info=line_info,
+                    )
+                )
             if lock is not None:  # the lock's binary, before anything is written
                 _lock.check_built(built[-1], lock)
             if traced:
