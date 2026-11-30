@@ -36,6 +36,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Phase 2: CUDA context & library queries
     m.add_function(wrap_pyfunction!(context::driver_available, m)?)?;
+    m.add_function(wrap_pyfunction!(context::device_info, m)?)?;
     m.add_function(wrap_pyfunction!(context::cublaslt_version, m)?)?;
     m.add_function(wrap_pyfunction!(context::cudnn_version, m)?)?;
     m.add_function(wrap_pyfunction!(context::preload_cuda_lib, m)?)?;

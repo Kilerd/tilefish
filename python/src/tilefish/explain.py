@@ -186,6 +186,11 @@ class Explained:
         """The binary's instructions: its kernel's function, then any other function of its code (:func:`tilefish._sass.kernel_instructions`)."""
         return _sass.kernel_instructions(self.listing, self.symbol)
 
+    @property
+    def has_line_info(self) -> bool:
+        """Whether any instruction in this binary carries source line information."""
+        return any(i.file is not None for i in self.instructions)
+
     def summary(self) -> "dict[str, Any]":
         """The instruction mix and the attributes (:func:`tilefish._sass.summary`), with what is explained and where its SASS comes from."""
         arch = int(self.arch[3:]) if self.arch.startswith("sm_") and self.arch[3:].isdigit() else None
@@ -240,6 +245,8 @@ class Explained:
             out.append("  " + self.context["label"])
         if not self.traced:
             out.append("  (no trace: the cubin of the manifest was disassembled; export with trace=True for the ops of generated lines)")
+        if self.instructions and not self.has_line_info:
+            out.append("  (no line information: cubins strip line tables by default; rebuild with line_info=True or TILEFISH_LINE_INFO=1 for source annotations)")
         return out
 
     def annotate(self, *, ptx: bool = False) -> str:
@@ -336,6 +343,8 @@ def diff(a: Explained, b: Explained) -> str:
             text = (x or y or {}).get("text", "")
             rows.append((abs(cy - cx), f"  {cx:>5} -> {cy:<5} {where}  {delta}" + (f"  | {text}" if text else "")))
     out += ["", "source lines whose instructions differ:"] + ([r for _, r in sorted(rows, key=lambda t: -t[0])] or ["  (none)"])
+    if (a.instructions and not a.has_line_info) or (b.instructions and not b.has_line_info):
+        out.append("  (no line information: cubins strip line tables by default; rebuild with line_info=True or TILEFISH_LINE_INFO=1 for source-line diffs)")
     return "\n".join(out) + "\n"
 
 

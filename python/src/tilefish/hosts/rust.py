@@ -83,7 +83,7 @@ from typing import Any, Iterable
 
 from .._build import expected_entry, write_file
 from .._conv import IMPL as CONV_IMPL
-from .._library import CUBLASLT_IMPLS, IMPL_MATMUL, bias_of
+from .._library import CUBLASLT_IMPLS, IMPL_MATMUL, IMPL_SCALED_GEMM, bias_of
 from .._conv import conv_specs
 from .._library import library_specs, validate_entry as validate_library_entry
 from .._manifest import Manifest
@@ -126,7 +126,7 @@ _IMPLEMENTATION_FIELDS = (
 _LIBRARY_SHARED_FIELDS = (
     "op impl abi buckets dims preconditions dtypes compute_type scale_type transa transb m n k lda ldb ldc ldd epilogue workspace_bytes "
     "heuristic algo_source allow_bf16_reduction allow_f16_reduction allow_f32_reduction sm_count_target"  # (the last six are absent by default: compared as present or not too)
-    " beta"  # (of a cublaslt.matmul: its contract, verification and canary are what the pin of each architecture found)
+    " beta scale_mode"  # (beta: cublaslt.matmul; scale_mode: cublaslt.scaled_gemm)
 ).split()
 # what the entries of a cuDNN convolution on several architectures share (the pin, its cuDNN, the device and the digest are per architecture)
 _CONV_SHARED_FIELDS = (
@@ -674,16 +674,22 @@ def _validate_library_entry(entry: Any) -> None:
     for key in ("m", "n", "k", "workspace_bytes", "cublaslt_version", "sm_count"):
         _count(who, key, entry.get(key), 1)
     params = _field(who, "abi.params", _field(who, "abi", entry, "abi", dict), "params", list)
-    want = 3 + bias_of(impl, entry.get("epilogue")) + (impl == IMPL_MATMUL and entry.get("beta") == 1)  # a, b, [bias], [c], out
+    want = (
+        5
+        if impl == IMPL_SCALED_GEMM
+        else 3 + bias_of(impl, entry.get("epilogue")) + (impl == IMPL_MATMUL and entry.get("beta") == 1)
+    )  # a, [a__scale], b, [b__scale], [bias], [c], out
     if len(params) != want:
         _bad(who, f"{impl} has {want} pointers, the ABI lists {len(params)}")
+    allowed_dtypes = ("bf16", "f16", "f32", "e4m3", "e5m2", "u8") if impl == IMPL_SCALED_GEMM else ("bf16", "f16", "f32")
     for i, p in enumerate(params):
         where = f"abi.params[{i}]"
         _name(who, f"{where}.name", p.get("name") if isinstance(p, dict) else None)
         _validate_pointer(who, f"{where} ('{p['name']}')", p)
-        # (the reader held the dtype of each pointer to the entry's dtypes: bf16 or f16 operands, a result and a bias of their type or f32)
-        if p["dtype"] not in ("bf16", "f16", "f32") or p["access"] != ("out" if i == len(params) - 1 else "in") or "strides" in p:
-            _bad(who, f"{where} must be a dense bf16, f16 or f32 pointer with access {'out' if i == len(params) - 1 else 'in'}")
+        # (the reader held the dtype of each pointer to the entry's dtypes: bf16/f16/f32 for plain GEMMs, or physical FP8/FP4/scale dtypes in RUST_ELEMENTS for scaled_gemm)
+        if p["dtype"] not in allowed_dtypes or p["access"] != ("out" if i == len(params) - 1 else "in") or "strides" in p:
+            allowed_text = ", ".join(allowed_dtypes[:-1]) + " or " + allowed_dtypes[-1]
+            _bad(who, f"{where} must be a dense {allowed_text} pointer with access {'out' if i == len(params) - 1 else 'in'}")
     _validate_dims(who, entry)
 
 
@@ -1323,20 +1329,30 @@ _CUBLASLT_EPILOGUES = {"none": "DEFAULT", "bias": "BIAS", "relu": "RELU", "relu_
 def _doc_gemm(g: _Gemm) -> "list[str]":
     e = g.entry
     matmul = e["impl"] == IMPL_MATMUL
+    scaled = e["impl"] == IMPL_SCALED_GEMM
     m, n, k, bias = e["m"], e["n"], e["k"], bias_of(e["impl"], e["epilogue"])
     with_c = matmul and e["beta"] == 1
     lines: "list[str]" = []
     if g.signature:
         lines += [f"`{g.signature}`", ""]
     lines += _wrap(f"The pinned cuBLASLt GEMM `{g.stem}` of operator `{e['op']}` (`{e['impl']}`), for {', '.join(g.archs)}.")
-    a, b = (g.arg_names[p["name"]] for p in g.params[:2])
+    if scaled:
+        a, a_scale, b, b_scale = (g.arg_names[p["name"]] for p in g.params[:4])
+    else:
+        a, b = (g.arg_names[p["name"]] for p in g.params[:2])
+        a_scale = b_scale = ""
     out = g.arg_names[g.params[-1]["name"]]
     dtype, out_dtype = e["dtypes"]["a"], e["dtypes"]["out"]
     nn = e["transa"] == "N"  # the layouts NN and NT: b is [k, n] and is not transposed
     at = e["transb"] == "T"  # the layouts TT and NT: a is [k, m] and is transposed
     product = (f"{a}[{k}, {m}]^T @ " if at else f"{a}[{m}, {k}] @ ") + (f"{b}[{k}, {n}]" if nn else f"{b}[{n}, {k}]^T")
     lines.append("")
-    if matmul:  # the formula of the epilogue on the product (docs/en/manifest-schema-3.md, section 9.5), with the names of the launch
+    if scaled:
+        lines += _wrap(
+            f"It computes scaled `{out}[{m}, {n}] = {product}` on {dtype} operands with scales `{a_scale}` and `{b_scale}` "
+            f"(scale_mode `{e['scale_mode']}`) and an f32 accumulator, and rounds to {out_dtype} once. Every operand is contiguous and 16-byte aligned."
+        )
+    elif matmul:  # the formula of the epilogue on the product (docs/en/manifest-schema-3.md, section 9.5), with the names of the launch
         x = product + (f" + {g.arg_names[g.params[2 + bias]['name']]}[{m}, {n}]" if with_c else "")
         if bias:
             x = (f"({x})" if with_c else x) + f" + {g.arg_names[g.params[2]['name']]}[{n}]"

@@ -39,7 +39,8 @@ s.digest   # the lock's digests.set: the pin the hosts load the plans with
 | 字段 | 内容 |
 |---|---|
 | `schema` | `"tilefish.lock.v3"`（`"tilefish.lock.v1"` 与 `"tilefish.lock.v2"` 会被拒绝，并提示重新锁定） |
-| `tilefish` | 写出这次导出的版本（manifest 和 plan 中记有它，所以锁定导出需要同一个版本） |
+| `tilefish` | 写出 GPU 导出的版本号（锁定导出时会把该版本号写回 manifest 和 plan 以保持字节一致；兼容性由 `compiler_recipe` 控制，而非要求包 `__version__` 完全一致） |
+| `compiler_recipe` | 整数编译/导出配方号（本版本为 `2`；早期 `tilefish.lock.v3` 省略该字段并默认为 `1`）。仅当生成的二进制文件、lowering、融合或导出 JSON 字节发生变化时递增 |
 | `device` | `{"arch": "sm_103", "sm_count": 30}`：导出运行所在的设备（没有库条目记录 SM 数时，`sm_count` 为 `null`） |
 | `toolchain` | 导出记录的版本，每一项只在有它的二进制文件或条目时出现：`triton` 和 `ptxas`（manifest 的 `toolchain` 文本），`cublaslt` 和 `cudnn`（整数） |
 | `pins` | 去重后的设备 pin 字典，以内容寻址短 ID 为键（cuDNN pin 为 `c:<hex>`，cuBLASLt `{"algo", "config"}` 为 `g:<hex>`），新增 pin 不会导致既有 ID 重编号 |
@@ -122,7 +123,7 @@ tilefish-lock diff locks/old.lock.json locks/new.lock.json
 
 ## 锁定导出按顺序检查什么
 
-1. lock 被严格读取（没有重复的键，每个字段都有类型，每个 pin ID 均被引用且与库类型匹配）；`arch=` 是 lock 的架构；tilefish、Triton 和 ptxas 的版本是 lock 的版本（即 tilefish 为 `arch=` 解析出的 `ptxas`：设置了 `TRITON_PTXAS_PATH` 时优先使用它，否则在 `sm_100+` 上依次尝试 `TRITON_PTXAS_BLACKWELL_PATH` 以及自动探测的 `triton/backends/nvidia/bin/ptxas-blackwell` / `torch/bin/ptxas`，再回退到 Triton 默认的 `ptxas` 和 `PATH`；对只有预构建 PTX 的导出，`TILEFISH_PTXAS_PATH` 优先）。
+1. lock 被严格读取（没有重复的键，每个字段都有类型，每个 pin ID 均被引用且与库类型匹配）；`arch=` 是 lock 的架构；`compiler_recipe`、Triton 和 ptxas 的版本是 lock 的版本（即 tilefish 为 `arch=` 解析出的 `ptxas`：设置了 `TRITON_PTXAS_PATH` 时优先使用它，否则在 `sm_100+` 上依次尝试 `TRITON_PTXAS_BLACKWELL_PATH` 以及自动探测的 `triton/backends/nvidia/bin/ptxas-blackwell` / `torch/bin/ptxas`，再回退到 Triton 默认的 `ptxas` 和 `PATH`；对只有预构建 PTX 的导出，`TILEFISH_PTXAS_PATH` 优先）。
 2. 每个库步骤取 lock 中它的 stem 的记录（`library.<op>.entries.<stem>` + `pins.<id>`），其 `declaration_digest` 必须是该声明在一个 SM 数与 lock 相同的设备上的 digest（改变了的算子、选项或 bucket 会被拒绝）；声明了 `contract="measured-exact"` 的 `cublaslt.matmul` 会拒绝一个 `binary-defined` 的 pin，带 canary 的（默认如此）需要 lock 中的 canary，与导出一样；由它生成的条目必须通过 manifest 读取方的每一条规则（`docs/zh-CN/manifest-schema-3.md` 第 9 节）。**不询问任何启发式，不加载任何库，不在设备上运行任何东西，无论有没有设备。**
 3. 导出会验证的每个融合区域（graph 的 `verify`，或 `verify=`）取 lock 中对它的记录。
 4. 每个二进制文件构建出来后，在写出任何东西之前，先与 `kernels.<stem>` 对照（先比工具链，再比 `sha256`，并说明机器码是否不同）。
@@ -148,14 +149,32 @@ lock 中没有的 stem、区域或二进制文件会被拒绝，并提示 **在�
 
 所以导出所做的检查，在没有 GPU 时运行也没有一项被漏掉：加载所做的每项检查都和以前一样进行，而只有导出才测量的东西（启发式的选择、matmul pin 的验证和融合区域的验证）是在生成 lock 的那块 GPU 上测量的，测量的正是锁定导出被要求逐字节一致的那些二进制文件。lock 和 pin 一样是信任锚：一个手工编辑、pin 和哈希一起改过的 lock，会写出它所说的东西。请把 lock 的 diff 当作它所描述的产物的变更来审阅，并把它和代码提交在一起。
 
+## 兼容性矩阵
+
+兼容性分为两个彼此独立的边界——从 lock 文件重建导出产物，以及在运行时加载已导出的产物：
+
+| 边界 | 决定因素 | 不受影响的因素 |
+|---|---|---|
+| `tilefish.lock.v3` ↔ Python 导出器 | `compiler_recipe`（省略时默认为 `1`）、精确的 `triton` 与 `ptxas` 版本，以及 `device.arch` | 精确的 `tilefish.__version__`（保持同一 `compiler_recipe` 的 patch/minor 导出器升级无需重新锁定，可逐字节重建；锁定导出会把 lock 的 `tilefish` 版本字符串写回输出 JSON） |
+| 导出产物 ↔ Rust / C++ / Python 运行时 | `MANIFEST_SCHEMA`（`3`）、`PLAN_SCHEMA`（`tilefish.plan.v1`）、`PLAN_SET_SCHEMA`（`tilefish.plan-set.v1`），以及运行时 CUDA 库与设备检查（`cublaslt`、`cudnn`、`arch`、`sm_count`） | 导出器的 `tilefish.__version__` 和 `compiler_recipe`（顶层 `"tilefish"` 字段不计入 `manifest_digest`、`plan_digest` 和 `set_digest`） |
+
+**哪些变更会递增 `compiler_recipe`，哪些不会：**
+
+* **会递增 `compiler_recipe`（需要重新锁定）：** 改变 Triton/ptxas 构建标志或默认 cubin 字节（例如配方 `2` 默认剥离源码行号表）、kernel lowering 或代码生成、融合划分，或导出的 manifest / plan / `selection.json` 格式变更。
+* **不会递增 `compiler_recipe`（既有 lock 继续可用）：** 纯 Rust/C++/Python 运行时改进、CLI 命令、`tilefish-explain` / advisor / PerfDB 更新、文档，或不改变导出字节的包 `__version__` 发布。
+
+**默认剥离行号信息（`line_info=False`）：**
+
+Triton 构建默认剥离源码行号表（`disable_line_info=True`），因此重新格式化 Python 源文件——增删注释、空行或把 `@tilefish.kernel` / `@tilefish.extern` 定义下移若干行——仍能生成逐字节一致的 cubin，不会破坏锁定导出或 CI 锁定构建。需要用 `tilefish-explain` 或 profiler 按源码行查看 SASS 时，可通过 `build(..., line_info=True)` 或 `TILEFISH_LINE_INFO=1` 显式开启（注意开启行号信息会改变 cubin 字节，因此锁定导出须与录制 lock 时的行号开关保持一致）。
+
 ## 何时重新锁定
 
-当实现改变时（一个 kernel、一个声明、`by_arch=`、`by_bucket=` 或 `algos=` 所选择的东西、一个选项、一个 bucket、导出的算子），当 tilefish、Triton 或 ptxas 升级时，当 cuBLASLt 或 cuDNN 升级时（一个 pin 属于一个库版本：host 会拒绝别的版本），以及每个新的目标设备。失败的锁定导出会说明哪里不同；请在那个设备的 GPU 上重新锁定，并审阅 diff。
+当实现改变时（一个 kernel、一个声明、`by_arch=`、`by_bucket=` 或 `algos=` 所选择的东西、一个选项、一个 bucket、导出的算子），当 tilefish 的 `compiler_recipe` 变化时，当 Triton 或 ptxas 升级时，当 cuBLASLt 或 cuDNN 升级时（一个 pin 属于一个库版本：host 会拒绝别的版本），以及每个新的目标设备。失败的锁定导出会说明哪里不同；请在那个设备的 GPU 上重新锁定，并审阅 diff。
 
 ## 限制
 
 * **CuTe DSL kernel** 由 DSL 在 GPU 上编译，它们的启动（grid、cluster（线程块簇）、编译出的 host 函数的参数）也在 GPU 上捕获（`docs/zh-CN/cute.md`）：锁定导出拒绝它们，`write_lock` 也拒绝。含有 CuTe DSL kernel 的 plan set 请在 GPU 上导出。
-* **两台机器上使用同一套工具链**：tilefish、Triton 和 ptxas 的版本会被检查；其他任何改变二进制文件的东西（一个 Triton 设置、`TILEFISH_DEBUG_PATHS`）都会改变它的 `sha256`，锁定导出会拒绝它。Python 版本不会影响二进制文件（上面的 3.11 和 3.12）。
+* **两台机器上使用同一套工具链**：`compiler_recipe`、Triton 和 ptxas 的版本会被检查（保持同一 `compiler_recipe` 的 tilefish 升级无需重新锁定）；其他任何改变二进制文件的东西（一个 Triton 设置、`TILEFISH_LINE_INFO`、`TILEFISH_DEBUG_PATHS`）都会改变它的 `sha256`，锁定导出会拒绝它。Python 版本不会影响二进制文件（上面的 3.11 和 3.12）。
 * **每个设备一个 lock。** 架构会被检查；同一架构但 SM 数不同的两种设备（一块 MIG 切片、整块 GPU）在没有 GPU 时无法区分：用错 lock 的锁定导出会成功，而 host 在加载时会拒绝它的库条目（"pinned on a device with 30 SMs, but this device has 148"）。
 * **每个目录一次导出**：lock 覆盖其目录中的每个文件，所以合并了多个架构的 manifest 的目录不能被锁定。
 * lock 不是导入的表（`algos=`、`AlgoTable`、`CudnnTable`）：那些是声明的一部分，也是其 digest 的一部分，由它们生成的条目写着 `"algo_source": "imported"`，因此无法重现一次询问了启发式的导出。lock 记录导出 pin 了什么，无论它是怎么 pin 的，`cublaslt.matmul` 也包括在内（它不接受 `algos=`）。

@@ -936,6 +936,53 @@ def _always_compile(triton: Any) -> "Iterator[None]":
             compilation.always_compile = previous
 
 
+@contextlib.contextmanager
+def _with_line_info(triton: Any, enabled: bool) -> "Iterator[None]":
+    """Control whether Triton emits source line tables into PTX/cubin for the duration of the block.
+
+    By default tilefish builds with ``disable_line_info=True`` (``enabled=False``) so reformatting Python source
+    files (comments, blank lines, line shifts) does not change cubin hashes. Pass ``line_info=True`` or set
+    ``TILEFISH_LINE_INFO=1`` to opt in for ``tilefish-explain`` and profilers. MLIR locations in TTIR/TTGIR remain
+    intact for the TF32 guard and probe site tracking.
+    """
+    disable = not enabled
+    knobs = getattr(triton, "knobs", None)
+    compilation = getattr(knobs, "compilation", None)
+    saved_env = os.environ.get("TRITON_DISABLE_LINE_INFO")
+    with _compile_lock, contextlib.ExitStack() as stack:
+        def _restore_env() -> None:
+            if saved_env is None:
+                os.environ.pop("TRITON_DISABLE_LINE_INFO", None)
+            else:
+                os.environ["TRITON_DISABLE_LINE_INFO"] = saved_env
+
+        stack.callback(_restore_env)
+        if compilation is not None:
+            has_scope = callable(getattr(compilation, "scope", None))
+            if has_scope:
+                stack.enter_context(compilation.scope())
+            else:
+                inst_dict = getattr(compilation, "__dict__", None)
+                if isinstance(inst_dict, dict):
+                    existed = "disable_line_info" in inst_dict
+                    previous = inst_dict.get("disable_line_info")
+
+                    def _restore_attr() -> None:
+                        if existed:
+                            inst_dict["disable_line_info"] = previous
+                        else:
+                            inst_dict.pop("disable_line_info", None)
+
+                    stack.callback(_restore_attr)
+                elif hasattr(compilation, "disable_line_info"):
+                    previous = compilation.disable_line_info
+                    stack.callback(setattr, compilation, "disable_line_info", previous)
+            if hasattr(compilation, "disable_line_info") or isinstance(getattr(compilation, "__dict__", None), dict):
+                setattr(compilation, "disable_line_info", disable)
+        os.environ["TRITON_DISABLE_LINE_INFO"] = "1" if disable else "0"
+        yield
+
+
 def _check_generated(jit: Any, spec: "CompileSpec") -> None:
     """For a lowered kernel, check that the function behind ``jit`` is the generated source the spec is for.
 
@@ -1021,6 +1068,7 @@ def build(
     cache: bool = True,
     stages: bool = False,
     instrument: "_probe.Instrument | None" = None,
+    line_info: "bool | None" = None,
 ) -> BuiltKernel:
     """Compile one spec to a cubin for ``arch`` (``"sm_103"`` or ``103``) with Triton.
 
@@ -1076,12 +1124,13 @@ def build(
     the file, not by its path, and Triton reads them later, during the compile: they are hashed again afterwards, and a build
     in which one of them changed is refused and stores nothing (a file rewritten and put back within the compile is not seen).
 
-    **Reproducible bytes.** Triton writes the file of the kernel, and of every jit function it calls, into the locations of the IR,
-    and ``ptxas`` writes them into the cubin's ``.debug_line`` and ``.nv_debug_ptx_txt``. The frontend of a compile here names
-    each file by its module path instead of where it is (:func:`tilefish._ir.host_independent_paths`: ``kernels/rms.py``,
+    **Reproducible bytes.** By default, Triton compiles with ``disable_line_info=True`` (``line_info=False``) so source line tables are stripped from
+    PTX and cubin and reformatting a Python file (comments, blank lines, line shifts) does not change cubin hashes. Pass ``line_info=True`` or set
+    ``TILEFISH_LINE_INFO=1`` to opt into line tables for ``tilefish-explain`` and profilers; when line tables are emitted, the frontend names each
+    file by its module path instead of where it is (:func:`tilefish._ir.host_independent_paths`: ``kernels/rms.py``,
     ``tilefish_generated/rmsnorm.py``, ``triton/language/standard.py``), so the cubin does not depend on the checkout, the
     virtual environment, the directory a generated source was written to, the working directory or the process: two builds of one
-    spec with one toolchain are the same file. The machine code (``sha256_code``) is what it was before this naming.
+    spec with one toolchain are the same file. The machine code (``sha256_code``) is unchanged either way.
 
     **Stages.** ``stages=True`` keeps every level of the compile in :attr:`BuiltKernel.stages` (the frontend's IR, TTIR, TTGIR, LLVM IR, PTX), what
     an export with ``trace=True`` writes next to the manifest (:mod:`tilefish._trace`). The cache holds binaries, not their IR, so such a build
@@ -1099,6 +1148,7 @@ def build(
     waits for a compile in progress.
     """
     cap = parse_arch(arch)
+    want_line_info = _source.resolve_line_info(line_info)
     inp = spec.ast_source_inputs()  # raises TilefishSpecError for a spec that is not verified
     check_implementation_arch(spec, cap)
     triton = _import_triton()
@@ -1127,7 +1177,7 @@ def build(
     cache_id = ""
     ptxas_path = _ptxas.resolve_ptxas(cap)
     triton_version, ptxas = str(triton.__version__), _ptxas.call_with_arch(ptxas_version, cap)
-    environment = _cache.codegen_environment()
+    environment = _cache.codegen_environment(line_info=want_line_info)
     keyed = _cache.keyed_contents(files, environment)  # the content of every file the binary is identified by: hashed again after the compile
     if cache and instrument is None:  # (an instrumented variant is a diagnostic build: it is compiled every time, and never served for a production one)
         store = _cache.default_cache()
@@ -1157,7 +1207,7 @@ def build(
     if instrument is not None:
         _probe.install_stage_hook()  # (the PTX stage of an instrumented build adds @begin, @calib and @end)
     try:
-        with _always_compile(triton), _ptxas.triton_ptxas_override(triton, ptxas_path), _ir.ptxas_in_an_empty_directory(), _probe.instrumenting(instrument):
+        with _always_compile(triton), _with_line_info(triton, want_line_info), _ptxas.triton_ptxas_override(triton, ptxas_path), _ir.ptxas_in_an_empty_directory(), _probe.instrumenting(instrument):
             compiled = triton.compile(src, target=GPUTarget("cuda", cap, 32), options=opts)
     except Exception as e:  # noqa: BLE001 - a compile failure of any kind is a build error, with Triton's message
         hint = _ptxas_target_hint(e, triton, ptxas, path=ptxas_path)

@@ -107,10 +107,11 @@ CACHE_FORMAT = "tilefish.build-cache.v2"
 # key, so a change of any of that must bump it: an entry made by an older recipe is then not found, instead of served as the binary
 # of the new one. The tilefish version is part of the key as well (a release can change what goes into a binary without anyone
 # remembering to bump this).
-CACHE_RECIPE = 5  # 3: a binary is keyed by the IR digest of its kernel (the source digest of 2 is gone), and by the Triton knobs that change code generation;
+CACHE_RECIPE = 6  # 3: a binary is keyed by the IR digest of its kernel (the source digest of 2 is gone), and by the Triton knobs that change code generation;
 # 4: a build refuses a kernel that asks for IEEE f32 dots and was compiled into TF32 MMAs (tilefish._tf32guard), so no entry stored without that check is served;
 # 5: the debug information of a binary names its source files by host-independent paths (tilefish._ir.host_independent_paths), so an entry whose cubin
-# names the directory it was built in (the same machine code, other bytes) is not served into a manifest that is meant to be the same everywhere
+# names the directory it was built in (the same machine code, other bytes) is not served into a manifest that is meant to be the same everywhere;
+# 6: Triton builds strip source line info by default (line_info=False / disable_line_info=True), so cached entries with line tables are not served to default builds
 ENV_DIR = "TILEFISH_CACHE_DIR"
 _TAG = b"tilefish.build-cache-key.v1\0"
 _warned_writes: "set[str]" = set()
@@ -238,12 +239,13 @@ def compile_files(options: "Mapping[str, Any]") -> "dict[str, str]":
     return out
 
 
-def codegen_environment() -> "dict[str, Any]":
+def codegen_environment(line_info: "bool | None" = None) -> "dict[str, Any]":
     """What Triton's later stages read from the environment and its knobs, as it is now (see the module docstring for the list).
 
-    ``env`` is the environment variables of the codegen families, ``knobs`` the effective value of each codegen knob as
-    ``triton.knobs`` reports it (a knob can be set by a program without the environment), and ``libdevice`` the sha256 of the
-    libdevice file when ``TRITON_LIBDEVICE_PATH`` (or the knob) names one. Empty where Triton is not importable.
+    ``env`` is the environment variables of the codegen families plus the effective ``TILEFISH_LINE_INFO`` setting
+    (``"1"`` or ``"0"``), ``knobs`` the effective value of each codegen knob as ``triton.knobs`` reports it (a knob can
+    be set by a program without the environment, with ``compilation.disable_line_info`` reflecting ``line_info``), and
+    ``libdevice`` the sha256 of the libdevice file when ``TRITON_LIBDEVICE_PATH`` (or the knob) names one.
     """
     out: dict[str, Any] = {
         "env": {
@@ -255,8 +257,10 @@ def codegen_environment() -> "dict[str, Any]":
     for name in FILE_ENV:
         if os.environ.get(name):
             out.setdefault("env_files", {})[name] = _sha256_file(os.environ[name], name)
-    from ._source import debug_paths
+    from ._source import LINE_INFO_ENV, debug_paths, resolve_line_info
 
+    effective_line_info = resolve_line_info(line_info)
+    out["env"][LINE_INFO_ENV] = "1" if effective_line_info else "0"
     if debug_paths() == "absolute":  # TILEFISH_DEBUG_PATHS=absolute: other bytes in the debug sections (keyed only when set: other keys are unchanged)
         out["debug_paths"] = "absolute"
     try:
@@ -270,6 +274,8 @@ def codegen_environment() -> "dict[str, Any]":
         for name in names:
             try:
                 value = getattr(holder, name)
+                if (group, name) == ("compilation", "disable_line_info"):
+                    value = not effective_line_info
                 knobs[f"{group}.{name}"] = repr(value)
                 if (group, name) == ("nvidia", "libdevice_path"):
                     libdevice_path = value

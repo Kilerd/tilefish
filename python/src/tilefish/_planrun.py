@@ -2595,6 +2595,8 @@ def export_graph(
     trace: bool = False,
     instrument: Any = None,
     lock: Any = None,
+    device: Any = None,
+    line_info: "bool | None" = None,
 ) -> Plan:
     """:func:`tilefish.runtime.export` of a graph: build the binary of every step (and pin every GEMM), write the manifest (merged into one that is
     already there) and ``plan.json`` next to it, read both back, and return the plan loaded from the directory, which has the digest to pin.
@@ -2605,16 +2607,33 @@ def export_graph(
     from . import _lock
     from ._build import parse_arch
 
+    if lock is not None and device is not None:
+        raise TilefishRuntimeError("device= cannot be combined with lock=: a locked export uses no GPU")
     p = make_plan(graph, buckets, reuse=reuse)
     if lock is not None:
         cap = _lock.target(lock, arch)
+        dev_index = None
     elif arch is None:
         torch = runtime._torch()
-        cap = runtime._capability(torch, torch.cuda.current_device())
+        dev_index = runtime._resolve_cuda_device_index(device, torch)
+        cap = runtime._capability(torch, torch.cuda.current_device() if dev_index is None else dev_index)
     else:
+        dev_index = runtime._resolve_export_device(device)
         cap = parse_arch(arch)
-    checked = _verify_fusion(graph, p, cap, verify) if lock is None else _lock.locked_fusion(graph, verify, lock)
-    built, pinned, traces = _build_callees(sorted(p.callees.items(), key=lambda kv: kv[0]), cap, trace, at=True, instrument=instrument, lock=lock)
+    if lock is None:
+        checked = _verify_fusion(graph, p, cap, verify) if dev_index is None else _verify_fusion(graph, p, cap, verify, device=dev_index)
+    else:
+        checked = _lock.locked_fusion(graph, verify, lock)
+    built, pinned, traces = _build_callees(
+        sorted(p.callees.items(), key=lambda kv: kv[0]),
+        cap,
+        trace,
+        at=True,
+        instrument=instrument,
+        lock=lock,
+        device=dev_index,
+        line_info=line_info,
+    )
     selections = _selections(p.callees, pinned, cap, [graph], lock)
     tilefish_version = lock.doc["tilefish"] if lock is not None else None
     written = write_export(p, built, pinned, directory, cap, overwrite, tilefish_version=tilefish_version)
@@ -2647,7 +2666,14 @@ def _selections(public: "Mapping[str, Any]", pinned: "Sequence[Any]", cap: int, 
 
 
 def _build_callees(
-    callees: "Sequence[tuple[str, Any]]", cap: int, trace: bool, at: bool, instrument: Any = None, lock: Any = None
+    callees: "Sequence[tuple[str, Any]]",
+    cap: int,
+    trace: bool,
+    at: bool,
+    instrument: Any = None,
+    lock: Any = None,
+    device: Any = None,
+    line_info: "bool | None" = None,
 ) -> "tuple[list, list, list]":
     """Build (or pin) the binary of every ``(stem, callee)`` for ``sm_<cap>`` (``at``: take the callee's implementation of the architecture first);
     with ``trace``, keep every level of each compile and the trace items (:mod:`tilefish._trace`); with ``instrument``, the instrumented variant of
@@ -2658,6 +2684,7 @@ def _build_callees(
     from ._binary import build_binary
     from ._cute import build_cute
 
+    dev_index = runtime._resolve_export_device(device)
     built: list = []
     pinned: list = []
     traces: list = []
@@ -2667,18 +2694,23 @@ def _build_callees(
         spec = callee.by_stem[stem]
         jit = None
         if callee.kind == "library":
-            pinned.append(_pin_library(spec, cap) if lock is None else _lock.locked_library(spec, lock, cap))
+            if lock is not None:
+                pinned.append(_lock.locked_library(spec, lock, cap))
+            elif dev_index is None:
+                pinned.append(_pin_library(spec, cap))
+            else:
+                pinned.append(_pin_library(spec, cap, device=dev_index))
             continue
         elif callee.extern.binary is not None and callee.extern.binary.kind == "cute":  # type: ignore[union-attr]
             if lock is not None:
                 _lock.refuse_cute(stem, lock)
-            built.append(build_cute(spec, callee.extern.binary, arch=cap))  # type: ignore[union-attr]
+            built.append(build_cute(spec, callee.extern.binary, arch=cap, device_index=dev_index))  # type: ignore[union-attr]
         elif callee.extern.binary is not None:  # type: ignore[union-attr]
             built.append(build_binary(spec, callee.extern.binary, arch=cap))  # type: ignore[union-attr]
         else:
             jit = callee.target.jit_function(spec)
             cfg = instrument if instrument is not None and instrument.covers(spec.op) else None
-            built.append(build(spec, arch=cap, fn=jit, stages=trace, instrument=cfg))
+            built.append(build(spec, arch=cap, fn=jit, stages=trace, instrument=cfg, line_info=line_info))
         if lock is not None:
             _lock.check_built(built[-1], lock)
         if trace:
@@ -2694,6 +2726,7 @@ def _verify_fusion(
     cap: int,
     verify: "bool | None",
     *,
+    device: Any = None,
     _verified: "set[Any] | None" = None,
 ) -> "dict[int, Any] | None":
     """The export-time check of a graph's fused regions against their unfused composition, at every bucket of its plan (:mod:`tilefish._fusion`)."""
@@ -2701,7 +2734,7 @@ def _verify_fusion(
 
     if verify is not None and not isinstance(verify, bool):
         raise TilefishRuntimeError(f"verify= is True, False or None (the graph's tilefish.fusion(verify=...)), got {verify!r}")
-    return _fusion.verify_for_export(graph, p.buckets(), cap, verify, _verified=_verified)
+    return _fusion.verify_for_export(graph, p.buckets(), cap, verify, device=device, _verified=_verified)
 
 
 def _write_fusion_report(graph: GraphOp, directory: Any, checked: "dict[int, Any] | None") -> None:
@@ -2716,11 +2749,16 @@ def _write_fusion_report(graph: GraphOp, directory: Any, checked: "dict[int, Any
     write_file(pathlib.Path(directory) / f"{graph.graph.name}.fusion.json", (json.dumps(doc, indent=1, sort_keys=True) + "\n").encode("utf-8"))
 
 
-def _pin_library(spec: Any, cap: int) -> Any:
+def _pin_library(spec: Any, cap: int, *, device: Any = None) -> Any:
     """Pin a library step's spec for ``cap``: a cuBLASLt GEMM's algorithm or a cuDNN convolution's pin."""
     from . import _conv, _library
 
-    return _conv.build_conv(spec, arch=cap, canary=True) if isinstance(spec, _conv.ConvSpec) else _library.build_library(spec, arch=cap, canary=True)
+    dev_index = runtime._resolve_export_device(device)
+    return (
+        _conv.build_conv(spec, arch=cap, device_index=dev_index, canary=True)
+        if isinstance(spec, _conv.ConvSpec)
+        else _library.build_library(spec, arch=cap, device_index=dev_index, canary=True)
+    )
 
 
 def write_export(
@@ -2794,6 +2832,8 @@ def export_graphs(
     trace: bool = False,
     instrument: Any = None,
     lock: Any = None,
+    device: Any = None,
+    line_info: "bool | None" = None,
 ) -> "_plan.PlanSet":
     """:func:`tilefish.runtime.export` of several graphs: a **plan set**, one manifest for all of them (each binary built once, whichever plans
     launch it), ``<graph>.plan.json`` per graph and the index ``plans.json`` (``docs/en/plan-schema-1.md``, section 15). An item is a graph, or
@@ -2802,6 +2842,8 @@ def export_graphs(
     from . import _lock
     from ._build import parse_arch
 
+    if lock is not None and device is not None:
+        raise TilefishRuntimeError("device= cannot be combined with lock=: a locked export uses no GPU")
     plans: "list[Plan]" = []
     for item in graphs:
         g, b = _graph_and_buckets(item)
@@ -2815,20 +2857,26 @@ def export_graphs(
         raise TilefishRuntimeError(f"the graphs of a plan set have distinct names (a plan's file is <graph>.plan.json), got {names}")
     if lock is not None:
         cap = _lock.target(lock, arch)
+        dev_index = None
     elif arch is None:
         torch = runtime._torch()
-        cap = runtime._capability(torch, torch.cuda.current_device())
+        dev_index = runtime._resolve_cuda_device_index(device, torch)
+        cap = runtime._capability(torch, torch.cuda.current_device() if dev_index is None else dev_index)
     else:
+        dev_index = runtime._resolve_export_device(device)
         cap = parse_arch(arch)
     if lock is None:
         seen: "set[Any]" = set()
         params = inspect.signature(_verify_fusion).parameters
         accepts_verified = "_verified" in params or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+        accepts_device = "device" in params or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
         with _ir.frontend_scope():
+            vf_kwargs: "dict[str, Any]" = {}
             if accepts_verified:
-                checked = {p.name: _verify_fusion(p.graph, p, cap, verify, _verified=seen) for p in plans}
-            else:
-                checked = {p.name: _verify_fusion(p.graph, p, cap, verify) for p in plans}
+                vf_kwargs["_verified"] = seen
+            if accepts_device:
+                vf_kwargs["device"] = dev_index
+            checked = {p.name: _verify_fusion(p.graph, p, cap, verify, **vf_kwargs) for p in plans}
     else:
         checked = {p.name: _lock.locked_fusion(p.graph, verify, lock) for p in plans}
     callees: "dict[str, Any]" = {}
@@ -2840,7 +2888,16 @@ def export_graphs(
             other = callees.setdefault(stem, callee)
             if other is not callee and callee.by_stem[stem] != other.by_stem[stem]:
                 raise TilefishRuntimeError(f"two plans of the set launch different binaries under one name '{stem}': rename one of the operators")
-    built, pinned, traces = _build_callees(sorted(callees.items(), key=lambda kv: kv[0]), cap, trace, at=False, instrument=instrument, lock=lock)
+    built, pinned, traces = _build_callees(
+        sorted(callees.items(), key=lambda kv: kv[0]),
+        cap,
+        trace,
+        at=False,
+        instrument=instrument,
+        lock=lock,
+        device=dev_index,
+        line_info=line_info,
+    )
     selections = _selections(public, pinned, cap, [p.graph for p in plans], lock)
     tilefish_version = lock.doc["tilefish"] if lock is not None else None
     written = write_plan_set(plans, built, pinned, directory, cap, overwrite, tilefish_version=tilefish_version)

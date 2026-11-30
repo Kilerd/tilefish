@@ -678,6 +678,55 @@ def _capability(torch: Any, device_index: int) -> int:
     return major * 10 + minor
 
 
+def _resolve_cuda_device_index(device: Any, torch: Any | None = None) -> "int | None":
+    """Resolve a CUDA device selector (``None``, ``int``, ``"cuda"``, ``"cuda:<n>"``, or ``torch.device``) to a non-negative CUDA ordinal."""
+    if device is None:
+        return None
+    if isinstance(device, bool):
+        raise TilefishRuntimeError(f"device= must be a CUDA device (int, 'cuda', 'cuda:<n>', or torch.device('cuda:...')), got {device!r}")
+    if isinstance(device, int):
+        if device < 0:
+            raise TilefishRuntimeError(f"device= CUDA device index must be non-negative, got {device!r}")
+        return int(device)
+    if isinstance(device, str):
+        s = device.strip()
+        if s == "cuda":
+            return int(torch.cuda.current_device()) if torch is not None else 0
+        if s.startswith("cuda:"):
+            rest = s[len("cuda:") :]
+            if rest.isascii() and rest.isdigit():
+                return int(rest)
+        raise TilefishRuntimeError(f"device= must be a CUDA device ('cuda' or 'cuda:<n>'), got {device!r}")
+    dev_type = getattr(device, "type", None)
+    if isinstance(dev_type, str) and hasattr(device, "index"):
+        if dev_type != "cuda":
+            raise TilefishRuntimeError(f"device= must be a CUDA device, got {device!r}")
+        idx = device.index
+        if idx is None:
+            return int(torch.cuda.current_device()) if torch is not None else 0
+        if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+            raise TilefishRuntimeError(f"device= CUDA device index must be non-negative, got {device!r}")
+        return int(idx)
+    raise TilefishRuntimeError(f"device= must be a CUDA device (int, 'cuda', 'cuda:<n>', or torch.device('cuda:...')), got {device!r}")
+
+
+def _resolve_export_device(device: Any, torch: Any | None = None) -> "int | None":
+    """Resolve ``device`` for export paths, consulting ``_torch()`` only when an unqualified ``"cuda"`` selector needs the current ordinal."""
+    if device is None:
+        return None
+    if torch is None and (
+        (isinstance(device, str) and device.strip() == "cuda")
+        or (getattr(device, "type", None) == "cuda" and getattr(device, "index", None) is None)
+    ):
+        try:
+            cand = _torch()
+            if getattr(cand, "cuda", None) is not None and cand.cuda.is_available():
+                torch = cand
+        except TilefishRuntimeError:
+            torch = None
+    return _resolve_cuda_device_index(device, torch)
+
+
 def _ir_digest_of(spec: CompileSpec, fn: Any, cap: int, extra: "dict[str, Any]") -> str:
     """The IR digest of the kernel ``fn`` as this process holds it, for ``spec`` on architecture ``cap`` (see :mod:`tilefish._ir`)."""
     inputs = spec.ast_source_inputs()
@@ -1101,6 +1150,7 @@ def export(
     directory: "str | os.PathLike[str]",
     *,
     arch: "int | str | None" = None,
+    device: Any = None,
     overwrite: bool = False,
     buckets: Any = None,
     reuse: bool = False,
@@ -1108,12 +1158,16 @@ def export(
     trace: "bool | None" = None,
     instrument: Any = None,
     lock: Any = None,
+    line_info: "bool | None" = None,
 ) -> Any:
     """Build every binary of one or several kernels and externs and write them as a manifest directory.
 
     For each compile spec of each operator (one per bucket) the cubin is built for ``arch`` (default: the
-    architecture of the current CUDA device) and written to ``directory`` together with ``manifest.json``, which is
-    what ``tilefish.run(..., mode="replay", manifest=directory)`` loads, and what a C++ or Rust host reads.
+    architecture of ``device``, or the current CUDA device when ``device`` is ``None``) and written to ``directory``
+    together with ``manifest.json``, which is what ``tilefish.run(..., mode="replay", manifest=directory)`` loads,
+    and what a C++ or Rust host reads. ``device`` accepts a CUDA ordinal (``int``), ``"cuda"``, ``"cuda:<n>"``, or
+    a CUDA ``torch.device``, and is used for architecture discovery, library/CuTe pinning, and fusion verification
+    (refused together with ``lock=``, since a locked export uses no GPU).
 
     An existing manifest in ``directory`` is merged, not replaced: its entries for other architectures and other
     kernels stay, and a new binary replaces the entry of the same stem and architecture. An existing entry that is a
@@ -1156,7 +1210,7 @@ def export(
     export learns from a device (each library entry's pin, its verification and its canary, the cuBLASLt and cuDNN versions, the SM count, the
     verification of the fused regions) is taken from the lock, no heuristic is asked, and the files are what an export on that device with those pins
     writes, byte for byte: each binary is held to the lock's sha256 before anything is written, and every file of ``directory`` (but ``trace/``) to it
-    afterwards. Whatever differs (another tilefish, Triton or ptxas, an ``arch=`` that is not the lock's, a library operation or a fused region the lock
+    afterwards. Whatever differs (another compiler recipe, Triton or ptxas, an ``arch=`` that is not the lock's, a library operation or a fused region the lock
     has no record of, a file of other bytes) raises :class:`~tilefish.errors.TilefishLockError` naming the first difference and what to do: most often,
     re-lock on a GPU. A CuTe DSL kernel is compiled on a GPU, and a locked export refuses it.
 
@@ -1171,7 +1225,18 @@ def export(
     locked = None if lock is None else _lock.lock_arg(lock)
     with export_session():
         return _export(
-            ops, directory, arch=arch, overwrite=overwrite, buckets=buckets, reuse=reuse, verify=verify, trace=trace, instrument=instrument, lock=locked
+            ops,
+            directory,
+            arch=arch,
+            device=device,
+            overwrite=overwrite,
+            buckets=buckets,
+            reuse=reuse,
+            verify=verify,
+            trace=trace,
+            instrument=instrument,
+            lock=locked,
+            line_info=line_info,
         )
 
 
@@ -1200,10 +1265,15 @@ def _export(
     trace: "bool | None",
     instrument: Any,
     lock: Any = None,
+    device: Any = None,
+    line_info: "bool | None" = None,
 ) -> Any:
     """:func:`export`, inside its session (``lock``: a :class:`tilefish._lock.Lock`, a locked export)."""
-    from . import _lock
+    from . import _lock, _source
 
+    if lock is not None and device is not None:
+        raise TilefishRuntimeError("device= cannot be combined with lock=: a locked export uses no GPU")
+    _source.resolve_line_info(line_info)
     items = list(ops) if isinstance(ops, (list, tuple)) else [ops]
     is_graph = [
         (isinstance(o, GraphOp) and not isinstance(o, KernelOp))
@@ -1221,24 +1291,51 @@ def _export(
             from ._planrun import export_graphs
 
             return export_graphs(
-                items, directory, arch=arch, overwrite=overwrite, buckets=buckets, reuse=reuse, verify=verify, trace=traced, instrument=cfg, lock=lock
+                items,
+                directory,
+                arch=arch,
+                device=device,
+                overwrite=overwrite,
+                buckets=buckets,
+                reuse=reuse,
+                verify=verify,
+                trace=traced,
+                instrument=cfg,
+                lock=lock,
+                line_info=line_info,
             )
         from ._planrun import export_graph
 
         graph, own = items[0] if isinstance(items[0], tuple) else (items[0], buckets)
-        return export_graph(graph, directory, arch=arch, overwrite=overwrite, buckets=own, reuse=reuse, verify=verify, trace=traced, instrument=cfg, lock=lock)
+        return export_graph(
+            graph,
+            directory,
+            arch=arch,
+            device=device,
+            overwrite=overwrite,
+            buckets=own,
+            reuse=reuse,
+            verify=verify,
+            trace=traced,
+            instrument=cfg,
+            lock=lock,
+            line_info=line_info,
+        )
     if verify is not None:
         raise TilefishRuntimeError("verify= is for exporting a graph (it checks the graph's fused regions); kernels and externs have none")
     if buckets is not None or reuse:
         raise TilefishRuntimeError("buckets= and reuse= are for exporting a graph (they shape its launch plan); kernels and externs are built for the buckets of their own dimensions")
     if lock is not None:  # a locked export: the lock's architecture, and no device
         cap = _lock.target(lock, arch)
+        dev_index = None
     elif arch is None:
         torch = _torch()
-        cap = _capability(torch, torch.cuda.current_device())
+        dev_index = _resolve_cuda_device_index(device, torch)
+        cap = _capability(torch, torch.cuda.current_device() if dev_index is None else dev_index)
     else:
         from ._build import parse_arch
 
+        dev_index = _resolve_export_device(device)
         cap = parse_arch(arch)
     built: "list[BuiltKernel]" = []
     pinned_library: "list[Any]" = []
@@ -1253,7 +1350,11 @@ def _export(
                 if lock is not None:  # what the export on the lock's device pinned, from the lock: no heuristic, no library
                     pinned_library.append(_lock.locked_library(lspec, lock, cap))
                 else:
-                    pinned_library.append(build_conv(lspec, arch=cap, canary=True) if is_conv(op) else build_library(lspec, arch=cap, canary=True))
+                    pinned_library.append(
+                        build_conv(lspec, arch=cap, device_index=dev_index, canary=True)
+                        if is_conv(op)
+                        else build_library(lspec, arch=cap, device_index=dev_index, canary=True)
+                    )
                 chosen.append((op, None, lspec, pinned_library[-1]))
             continue
         target = _target(op).at(cap)  # an extern declared with by_arch=: the implementation of the target architecture
@@ -1267,14 +1368,23 @@ def _export(
 
                 if lock is not None:
                     _lock.refuse_cute(spec.stem, lock)
-                built.append(build_cute(spec, extern.binary, arch=cap))
+                built.append(build_cute(spec, extern.binary, arch=cap, device_index=dev_index))
             elif extern.binary is not None:
                 from ._binary import build_binary
 
                 built.append(build_binary(spec, extern.binary, arch=cap))
             else:
                 jit = target.jit_function(spec)
-                built.append(build(spec, arch=cap, fn=jit, stages=traced, instrument=cfg if cfg is not None and cfg.covers(spec.op) else None))
+                built.append(
+                    build(
+                        spec,
+                        arch=cap,
+                        fn=jit,
+                        stages=traced,
+                        instrument=cfg if cfg is not None and cfg.covers(spec.op) else None,
+                        line_info=line_info,
+                    )
+                )
             if lock is not None:  # the lock's binary, before anything is written
                 _lock.check_built(built[-1], lock)
             if traced:

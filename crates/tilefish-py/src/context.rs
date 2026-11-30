@@ -83,6 +83,49 @@ pub(crate) fn driver_available() -> bool {
     *DRIVER.get_or_init(tilefish::driver_available)
 }
 
+/// Query `(arch, sm_count, name)` for CUDA device `device` via the CUDA driver API, or `None` if
+/// no CUDA driver is available or `device` is out of range.
+#[pyfunction]
+pub(crate) fn device_info(device: i32) -> PyResult<Option<(String, i32, String)>> {
+    if device < 0 || !driver_available() {
+        return Ok(None);
+    }
+    if result::init().is_err() {
+        return Ok(None);
+    }
+    let Ok(count) = result::device::get_count() else {
+        return Ok(None);
+    };
+    if device >= count {
+        return Ok(None);
+    }
+    let Ok(dev) = result::device::get(device) else {
+        return Ok(None);
+    };
+    // SAFETY: `dev` is a valid device handle returned by `result::device::get`.
+    let Ok(major) = (unsafe {
+        result::device::get_attribute(dev, sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+    }) else {
+        return Ok(None);
+    };
+    // SAFETY: `dev` is a valid device handle returned by `result::device::get`.
+    let Ok(minor) = (unsafe {
+        result::device::get_attribute(dev, sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+    }) else {
+        return Ok(None);
+    };
+    // SAFETY: `dev` is a valid device handle returned by `result::device::get`.
+    let Ok(sm_count) = (unsafe {
+        result::device::get_attribute(dev, sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+    }) else {
+        return Ok(None);
+    };
+    let Ok(name) = result::device::get_name(dev) else {
+        return Ok(None);
+    };
+    Ok(Some((format!("sm_{}", major * 10 + minor), sm_count, name)))
+}
+
 /// The version of `libcublasLt` loaded in this process (`120804` for 12.8.4), or `None`.
 #[pyfunction]
 pub(crate) fn cublaslt_version() -> Option<u64> {

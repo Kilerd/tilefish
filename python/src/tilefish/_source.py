@@ -34,6 +34,7 @@ from .errors import TilefishBuildError
 _MAX_UNWRAP = 8
 _SOURCE_NAMES: "dict[str, str]" = {}  # the path of a file tilefish wrote a generated source to -> the name its debug information gives it
 DEBUG_PATHS_ENV = "TILEFISH_DEBUG_PATHS"  # "absolute": a build keeps the absolute source paths in a binary's debug information (debug_paths)
+LINE_INFO_ENV = "TILEFISH_LINE_INFO"  # "1"/"true": include source line tables in PTX/cubin; default strips them for formatting-resilient builds
 
 
 def _attr(obj: Any, name: str) -> Any:
@@ -178,3 +179,30 @@ def debug_paths() -> str:
         f"{DEBUG_PATHS_ENV}={value!r}: set it to 'absolute' to keep the absolute source paths in a binary's debug information (for a profiler; "
         "exports are then not reproducible across directories and machines), or leave it unset"
     )
+
+
+def resolve_line_info(line_info: "bool | None" = None) -> bool:
+    """Whether a Triton build emits source line tables into PTX and cubin.
+
+    By default (``False``) Triton compiles with ``disable_line_info=True`` so reformatting a Python source file
+    (comments, blank lines, shifted line numbers) does not change cubin hashes or break locked exports. Opt in via
+    ``line_info=True`` or ``TILEFISH_LINE_INFO=1`` (for ``tilefish-explain`` and profilers). When
+    ``TILEFISH_DEBUG_PATHS=absolute`` is set and neither ``line_info=False`` nor ``TILEFISH_LINE_INFO=0``/``false``
+    was given explicitly, line tables are kept so profiler source views continue to work.
+    """
+    if line_info is not None:
+        if not isinstance(line_info, bool):
+            raise TilefishBuildError(f"line_info must be True, False, or None, got {line_info!r}")
+        return line_info
+    raw = os.environ.get(LINE_INFO_ENV, "")
+    value = raw.strip().lower()
+    if value in ("1", "true"):
+        return True
+    if value in ("0", "false"):
+        return False
+    if value != "":
+        raise TilefishBuildError(
+            f"{LINE_INFO_ENV}={raw!r}: set it to '1'/'true' to emit source line information in compiled binaries "
+            "(for tilefish-explain and profilers), or '0'/'false' (or unset) to strip it for reproducible builds"
+        )
+    return debug_paths() == "absolute"

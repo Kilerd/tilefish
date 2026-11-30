@@ -612,6 +612,68 @@ def test_the_doc_text_a_library_entry_carries_is_the_validated_text(tmp_path):
     assert "pwned" not in source
 
 
+def test_scaled_gemm_five_pointer_library_entries_validate_and_render(tmp_path):
+    """5-pointer ``cublaslt.scaled_gemm`` entries (MXFP8, MXFP4, NVFP4, per-tensor FP8) validate and emit typed Rust launchers."""
+    from tilefish import BlockScaled, MXFP4, MXFP8, e2m1, e4m3
+
+    M = Dim("M", buckets=[64])
+    mx8 = MXFP8.with_layout("cublaslt_128x4")
+    mx4 = MXFP4.with_layout("cublaslt_128x4")
+    nv4 = BlockScaled(e2m1, e4m3, 16, scale_layout="cublaslt_128x4")
+
+    @tilefish.library("scaled_mxfp8", acc=f32, impl="cublaslt.scaled_gemm")
+    def scaled_mxfp8(a: Tensor[M, 128, mx8], b: Tensor[256, 128, mx8]) -> Tensor[M, 256, bf16]: ...
+
+    @tilefish.library("scaled_mxfp4", acc=f32, impl="cublaslt.scaled_gemm")
+    def scaled_mxfp4(a: Tensor[M, 128, mx4], b: Tensor[256, 128, mx4]) -> Tensor[M, 256, bf16]: ...
+
+    @tilefish.library("scaled_nvfp4", acc=f32, impl="cublaslt.scaled_gemm")
+    def scaled_nvfp4(a: Tensor[M, 144, nv4], b: Tensor[256, 144, nv4]) -> Tensor[M, 256, bf16]: ...
+
+    @tilefish.library("scaled_fp8", acc=f32, impl="cublaslt.scaled_gemm")
+    def scaled_fp8(
+        a: Tensor[M, 128, e4m3],
+        a__scale: Tensor[1, f32],
+        b: Tensor[256, 128, e4m3],
+        b__scale: Tensor[1, f32],
+    ) -> Tensor[M, 256, bf16]: ...
+
+    ops = [scaled_mxfp8, scaled_mxfp4, scaled_nvfp4, scaled_fp8]
+    lib = [p for op in ops for p in pins(op, arch="sm_103")]
+    manifest = build_manifest(tmp_path / "scaled", (), lib, arch="sm_103")
+    source = rust.render(manifest, ops=ops)
+    flat_docs = docs(source)
+
+    assert "pub struct ScaledMxfp8M64 {" in source
+    assert "a: TensorRef<'a, E4m3>," in source
+    assert "a__scale: TensorRef<'a, U8>," in source
+    assert "b: TensorRef<'a, E4m3>," in source
+    assert "b__scale: TensorRef<'a, U8>," in source
+    assert "out: TensorMut<'a, Bf16>," in source
+    assert "self.gemm.launch(stream, &mut [a.into_arg(), a__scale.into_arg(), b.into_arg(), b__scale.into_arg(), out.into_arg(), workspace.into_arg()])" in source
+    # Docs unpack a, a__scale, b, b__scale and scale_mode (never treating a__scale as b)
+    assert "It computes scaled `out[64, 256] = a[64, 128] @ b[256, 128]^T` on e4m3 operands with scales `a__scale` and `b__scale` (scale_mode `vec32_ue8m0`)" in flat_docs
+    assert "a[64, 128] @ a__scale" not in flat_docs
+    assert "(scale_mode `vec16_ue4m3`)" in flat_docs
+    assert "(scale_mode `scalar_32f`)" in flat_docs
+    assert "a__scale: TensorRef<'a, F32>," in source
+    assert "a__scale: TensorRef<'a, E4m3>," in source
+    assert "a: TensorRef<'a, U8>," in source
+
+    # Disagreeing scale_mode across architectures for the same stem is refused.
+    assert "scale_mode" in rust._LIBRARY_SHARED_FIELDS
+    two_arch = [*pins(scaled_mxfp8, arch="sm_100"), *pins(scaled_mxfp8, arch="sm_103")]
+    m2 = build_manifest(tmp_path / "scaled_two_arch", (), two_arch, arch="sm_103")
+    assert "pub struct ScaledMxfp8M64 {" in rust.render(m2)
+    other_fp8 = pins(scaled_fp8, arch="sm_103")[0].entry()
+    other_fp8["stem"] = m2.library_entries[0]["stem"]
+    other_fp8["op"] = m2.library_entries[0]["op"]
+    m2.library_entries[1].clear()
+    m2.library_entries[1].update(other_fp8)
+    with pytest.raises(TilefishManifestError, match="disagree about"):
+        rust.render(m2)
+
+
 # -- the launchers compile against the crate, once it reads schema 3 ---------------------------------------------------------------------------------
 
 
