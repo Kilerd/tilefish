@@ -1104,7 +1104,9 @@ def sm_count(index: int) -> int:
     return int(torch.cuda.get_device_properties(index).multi_processor_count)
 
 
-def built_from_manifest(manifest: Any, spec: LibrarySpec, arch: str, sm_count: int, device_index: "int | None" = None) -> BuiltLibrary:
+def built_from_manifest(
+    manifest: Any, spec: LibrarySpec, arch: str, sm_count: int, device_index: "int | None" = None, *, canary: bool = True
+) -> BuiltLibrary:
     """The pinned library operation of ``spec`` for a device of ``arch`` with ``sm_count`` multiprocessors, from a manifest: the entry must have
     been pinned on a device of that SM count, be what the declaration asks for, and cuBLASLt must be the version that chose its algorithm.
 
@@ -1174,7 +1176,7 @@ def built_from_manifest(manifest: Any, spec: LibrarySpec, arch: str, sm_count: i
             "told from another build of this cuBLASLt version, so it is refused (export it again, or declare canary=False)"
         )
     built = BuiltLibrary(spec, arch, entry["algo"], pinned_by, pinned_on, entry["contract"], entry["verification"], entry.get("canary"))
-    if built.canary is not None:
+    if canary and built.canary is not None:
         from . import _matmul
 
         _matmul.check_canary(built, _device_index(device_index))

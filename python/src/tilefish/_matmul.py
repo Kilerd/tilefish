@@ -312,7 +312,30 @@ def check_canary(built: Any, device_index: int) -> None:
     if canary is None:
         return
     spec = built.spec
-    key = (device_index, spec.pinned_digest(built.sm_count), built.stem, built.arch, built.algo, built.cublaslt_version, canary["seed"], canary["out_digest"])
+    key = (
+        device_index,
+        built.arch,
+        built.sm_count,
+        spec.sm_count_target,
+        spec.m,
+        spec.n,
+        spec.k,
+        spec.dtype,
+        spec.out_dtype,
+        spec.layout,
+        spec.scale_mode,
+        spec.epilogue,
+        spec.bias,
+        spec.beta,
+        spec.workspace_bytes,
+        spec.allow_bf16_reduction,
+        spec.allow_f16_reduction,
+        spec.allow_f32_reduction,
+        built.algo,
+        built.cublaslt_version,
+        canary["seed"],
+        canary["out_digest"],
+    )
     with _canary_lock:
         if key in _canaries_passed:
             return
