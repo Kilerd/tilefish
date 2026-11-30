@@ -201,7 +201,14 @@ def test_native_replay_skips_duplicate_python_gpu_canary_while_keeping_metadata_
 
     p = tilefish.plan(g_mm)
     spec = _library.library_specs(mm_bias)[0]
-    verification = {"kind": "sampled", "samples": 1, "max_ulp": 0, "differ": 0, "formula": "acc + bias"}
+    verification = {
+        "formula": "acc + bias",
+        "accumulator": "f32-form",
+        "operand_sets": 2,
+        "elements": 2 * spec.m * spec.n,
+        "differ": 0,
+        "max_ulp": 0,
+    }
     canary = {"seed": 1, "out_digest": "a" * 32}
     built_lib = _library.BuiltLibrary(spec, "sm_103", plan_fakes.FAKE_ALGO, plan_fakes.FAKE_CUBLASLT, plan_fakes.FAKE_SM_COUNT, "measured-exact", verification, canary)
     exported = _planrun.write_export(p, [], [built_lib], tmp_path / "mm", plan_fakes.ARCH, False)
