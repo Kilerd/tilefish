@@ -56,7 +56,8 @@ so a re-lock that changes nothing changes no byte, and a diff stays small and re
 | field | what |
 |---|---|
 | `schema` | `"tilefish.lock.v3"` (`"tilefish.lock.v1"` and `"tilefish.lock.v2"` are refused, with a re-lock) |
-| `tilefish` | the version that wrote the export (the manifest and the plans name it, so a locked export needs the same) |
+| `tilefish` | the version that wrote the GPU export (stamped back into the manifest and plans during a locked export so bytes stay identical; compatibility is governed by `compiler_recipe`, not exact package `__version__`) |
+| `compiler_recipe` | integer compiler/exporter recipe (`2` in this release; absent in older `tilefish.lock.v3` files and defaults to `1`). Bumped only when generated binaries, lowering, fusion, or exported JSON bytes change |
 | `device` | `{"arch": "sm_103", "sm_count": 30}`: the device the export ran on (`sm_count` is `null` when no library entry recorded it) |
 | `toolchain` | the versions the export recorded, each only when it has binaries or entries of it: `triton` and `ptxas` (the manifest's `toolchain` texts), `cublaslt` and `cudnn` (integers) |
 | `pins` | deduplicated device pins keyed by content-addressed short IDs (`c:<hex>` for cuDNN pins, `g:<hex>` for cuBLASLt `{"algo", "config"}` pairs), so adding a new pin never renumbers existing ones |
@@ -161,7 +162,7 @@ digest, and no host reads it: the manifest, the plans, every digest and every cu
 ## What a locked export checks, in order
 
 1. The lock reads strictly (no duplicate key, every field typed, every pin ID referenced and matching its library kind); `arch=` is the lock's; the
-   tilefish, Triton and ptxas versions are the lock's (the `ptxas` tilefish resolves for `arch=`: `TRITON_PTXAS_PATH` when set, else on `sm_100+`
+   `compiler_recipe`, Triton and ptxas versions are the lock's (the `ptxas` tilefish resolves for `arch=`: `TRITON_PTXAS_PATH` when set, else on `sm_100+`
    `TRITON_PTXAS_BLACKWELL_PATH` or auto-detected `triton/backends/nvidia/bin/ptxas-blackwell` / `torch/bin/ptxas` before Triton's default `ptxas`
    and `PATH`; or for an export of prebuilt PTX only, `TILEFISH_PTXAS_PATH` first).
 2. Each library step takes the lock's record of its stem (`library.<op>.entries.<stem>` + `pins.<id>`), whose `declaration_digest` must be the
@@ -201,10 +202,28 @@ So nothing an export checks goes unchecked when it runs without a GPU: every che
 the locked export is held to byte for byte. A lock is a trust anchor like a pin: a lock edited by hand, with the pins and the hashes changed together,
 writes what it says. Review a lock's diff as a change of the artefacts it describes, and commit it next to the code.
 
+## Compatibility matrix
+
+Compatibility is separated into two independent boundaries—rebuilding an export from a lock file, and loading already-exported artifacts at runtime:
+
+| boundary | governed by | independent of |
+|---|---|---|
+| `tilefish.lock.v3` ↔ Python exporter | `compiler_recipe` (absent defaults to `1`), exact `triton` and `ptxas` versions, and `device.arch` | exact `tilefish.__version__` (patch/minor exporter bumps with the same `compiler_recipe` rebuild byte-identically without re-locking; the locked export stamps the lock's `tilefish` version string into the output JSON) |
+| Exported artifacts ↔ Rust / C++ / Python runtime | `MANIFEST_SCHEMA` (`3`), `PLAN_SCHEMA` (`tilefish.plan.v1`), `PLAN_SET_SCHEMA` (`tilefish.plan-set.v1`), and runtime CUDA library & device checks (`cublaslt`, `cudnn`, `arch`, `sm_count`) | exporter `tilefish.__version__` and `compiler_recipe` (the top-level `"tilefish"` field is excluded from `manifest_digest`, `plan_digest`, and `set_digest`) |
+
+**What bumps `compiler_recipe` vs what does not:**
+
+* **Bumps `compiler_recipe` (re-lock required):** changes to Triton/ptxas build flags or default cubin bytes (for example, recipe `2` strips source line tables by default), kernel lowering or code generation, fusion partitioning, or exported manifest/plan/`selection.json` formatting.
+* **Does NOT bump `compiler_recipe` (existing locks keep working):** pure Rust/C++/Python runtime improvements, CLI commands, `tilefish-explain` / advisor / PerfDB updates, documentation, or package `__version__` releases that leave exported bytes unchanged.
+
+**Default line-info stripping (`line_info=False`):**
+
+Triton builds strip source line tables by default (`disable_line_info=True`), so reformatting a Python source file—adding comments, blank lines, or shifting a `@tilefish.kernel` / `@tilefish.extern` definition down by several lines—produces byte-identical cubins and does not invalidate locked exports or CI locked builds. To inspect SASS per source line with `tilefish-explain` or a profiler, opt in with `build(..., line_info=True)` or `TILEFISH_LINE_INFO=1` (note that enabling line info changes cubin bytes, so a locked export must use the same line-info setting the lock was recorded with).
+
 ## When to re-lock
 
 When an implementation changes (a kernel, a declaration, what a `by_arch=`, `by_bucket=` or `algos=` chooses, an option, a bucket, the operators of
-the export), when tilefish, Triton or ptxas is upgraded,
+the export), when tilefish's `compiler_recipe` changes, when Triton or ptxas is upgraded,
 when cuBLASLt or cuDNN is (a pin is of a library version: a host refuses another), and for each new target device. A locked export that fails says what
 differs; re-lock on a GPU of that device and review the diff.
 
@@ -212,8 +231,8 @@ differs; re-lock on a GPU of that device and review the diff.
 
 * **CuTe DSL kernels** are compiled by the DSL on a GPU, and their launch (grid, cluster, the parameters of the compiled host function) is captured on
   it (`docs/en/cute.md`): a locked export refuses them, and so does `write_lock`. Export a set with a CuTe DSL kernel on a GPU.
-* **The same toolchain on both machines**: the tilefish, Triton and ptxas versions are checked; anything else that changes a binary (a Triton setting,
-  `TILEFISH_DEBUG_PATHS`) changes its `sha256`, and the locked export refuses it. The Python version does not reach a binary (3.11 and 3.12 above).
+* **The same toolchain on both machines**: the `compiler_recipe`, Triton and ptxas versions are checked (tilefish upgrades that keep the same `compiler_recipe`
+  need no re-lock); anything else that changes a binary (a Triton setting, `TILEFISH_LINE_INFO`, `TILEFISH_DEBUG_PATHS`) changes its `sha256`, and the locked export refuses it. The Python version does not reach a binary (3.11 and 3.12 above).
 * **One lock per device.** The architecture is checked; two devices of one architecture with other SM counts (a MIG slice, the whole GPU) are not told
   apart without a GPU: a locked export of the wrong lock succeeds, and the host refuses its library entries at the load ("pinned on a device with 30
   SMs, but this device has 148").

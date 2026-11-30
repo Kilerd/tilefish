@@ -322,11 +322,22 @@ def test_a_lock_from_another_tilefish_version_with_same_recipe_rebuilds_byte_for
     got = runtime.export(GRAPHS, tmp_path / "cpu_with_recipe", lock=lock)
     assert files_of(tmp_path / "cpu_with_recipe") == files_of(gpu_dir)
     assert got.digest == doc["digests"]["set"]
-    # Legacy 0.0.17 / 0.0.18 tilefish.lock.v3 files that omit compiler_recipe default to recipe 1 and also rebuild byte for byte.
+    # Legacy 0.0.17 / 0.0.18 tilefish.lock.v3 files that omit compiler_recipe default to recipe 1:
+    # refused under recipe >= 2, and rebuilt byte for byte when COMPILER_RECIPE == 1.
     legacy = edited(lock, tmp_path, lambda d: d.pop("compiler_recipe"), name="legacy.lock.json")
-    got_legacy = runtime.export(GRAPHS, tmp_path / "cpu_legacy", lock=legacy)
-    assert files_of(tmp_path / "cpu_legacy") == files_of(gpu_dir)
-    assert got_legacy.digest == doc["digests"]["set"]
+    assert _lock.read_lock(legacy).compiler_recipe == 1
+    if _lock.COMPILER_RECIPE == 1:
+        got_legacy = runtime.export(GRAPHS, tmp_path / "cpu_legacy", lock=legacy)
+        assert files_of(tmp_path / "cpu_legacy") == files_of(gpu_dir)
+        assert got_legacy.digest == doc["digests"]["set"]
+    else:
+        with pytest.raises(TilefishLockError, match=rf"compiler recipe 1 \(tilefish 0\.0\.17\).*compiler recipe {_lock.COMPILER_RECIPE}"):
+            runtime.export(GRAPHS, tmp_path / "cpu_legacy_refused", lock=legacy)
+        with monkeypatch.context() as m:
+            m.setattr(_lock, "COMPILER_RECIPE", 1)
+            got_legacy = runtime.export(GRAPHS, tmp_path / "cpu_legacy", lock=legacy)
+            assert files_of(tmp_path / "cpu_legacy") == files_of(gpu_dir)
+            assert got_legacy.digest == doc["digests"]["set"]
     # Single-graph and kernel-only locked exports work across versions too.
     with monkeypatch.context() as m:
         m.setattr(tilefish, "__version__", "0.0.17")
@@ -336,8 +347,10 @@ def test_a_lock_from_another_tilefish_version_with_same_recipe_rebuilds_byte_for
     # Bumping COMPILER_RECIPE refuses both explicit and legacy locks.
     with monkeypatch.context() as m:
         m.setattr(_lock, "COMPILER_RECIPE", _lock.COMPILER_RECIPE + 1)
+        with pytest.raises(TilefishLockError, match=rf"compiler recipe {_lock.COMPILER_RECIPE - 1} \(tilefish 0\.0\.17\)"):
+            runtime.export(GRAPHS, tmp_path / "cpu_bumped", lock=lock)
         with pytest.raises(TilefishLockError, match=r"compiler recipe 1 \(tilefish 0\.0\.17\)"):
-            runtime.export(GRAPHS, tmp_path / "cpu_bumped", lock=legacy)
+            runtime.export(GRAPHS, tmp_path / "cpu_bumped_legacy", lock=legacy)
 
 
 def test_a_lock_of_another_device_is_refused(fake, monkeypatch, tmp_path):

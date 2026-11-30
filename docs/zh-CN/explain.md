@@ -88,7 +88,15 @@ tilefish_generated/fused_370fc65537cf.py:18  [a, b],    [node 2 mul (helper _tf_
 
 没有 trace 时，`tilefish-explain` 反汇编 manifest 中的 cubin（需要一个能解码它的 `nvdisasm`：没有 PTX 可供为架构族的基础架构汇编），并说明这一点；此时生成源码的行不会映射到算子。有 trace 时，它在任何地方都能运行，不需要任何 CUDA 工具。
 
-**行号信息能说明什么。** 一条指令的行是 `ptxas` 记录的行，而 `ptxas` 会调度指令：sm_90 上一条异步 `wgmma` 可能落在等待它的那条存储所在的行下，地址计算可能落在第一次需要它的行下。Triton 自己的函数（`tl.max`、`tl.sum`）落在它在 `triton/language/standard.py` 中的行下：Triton 3.5.1 的 PTX 没有 `inlined_at`，所以不知道调用点在哪里。下沉生成的 kernel 的辅助函数归到调用它们的算子上（见上文）。
+**按需开启源码行号信息。** 为了让可复现构建不受源码排版影响，Triton 编译的 cubin 默认剥离源码行号表（`line_info=False`，即设置 Triton 的 `disable_line_info=True`），因此在 Python 源文件中调整注释或空行不会改变 cubin 哈希。`trace=True` 与 `line_info` 正交：`export(..., trace=True)` 始终产出与 `trace=False` 逐字节一致的 cubin 和 manifest。当二进制文件不含行号表时，`tilefish-explain` 会提示开启方式：
+
+```bash
+TILEFISH_LINE_INFO=1 python your_export_script.py
+```
+
+或者在调用 `tilefish.aot.build(..., line_info=True)` 时显式传入 `line_info=True`。设置 `TILEFISH_DEBUG_PATHS=absolute`（用于 profiler 源码视图）也会保留行号表，除非显式设置了 `line_info=False` 或 `TILEFISH_LINE_INFO=0`。
+
+**行号信息能说明什么。** 开启行号信息后，一条指令的行是 `ptxas` 记录的行，而 `ptxas` 会调度指令：sm_90 上一条异步 `wgmma` 可能落在等待它的那条存储所在的行下，地址计算可能落在第一次需要它的行下。Triton 自己的函数（`tl.max`、`tl.sum`）落在它在 `triton/language/standard.py` 中的行下：Triton 3.5.1 的 PTX 没有 `inlined_at`，所以不知道调用点在哪里。下沉生成的 kernel 的辅助函数归到调用它们的算子上（见上文）。
 
 ## 3. 指令类别
 
@@ -160,7 +168,7 @@ by nvdisasm 13.5.37):
 
 与收缩检查使用同一个 `nvdisasm`（`tilefish._fpcontract.nvdisasm_candidates`）：`$TILEFISH_NVDISASM_PATH`、`nvidia-cuda-nvdisasm` wheel 中的（`pip install 'tilefish[sass]'` 在 Linux 和 Windows 上会安装 CUDA 13 的版本，它能读取 tilefish 构建的所有架构；在 macOS 上不安装任何东西，因为那里没有这个 wheel，而读取 trace 也不需要它；通过 wheel 的已安装文件定位，不管 pip 把它装在哪里）、Triton 的（`$TRITON_NVDISASM_PATH` 或其自带的副本）、它的 `ptxas` 旁边的那个，然后是 `PATH` 和 `$CUDA_HOME/bin`；取第一个能解码该架构的。反汇编列表用 `nvdisasm -c -g -gi`（代码，加上行号信息，以及 `ptxas` 记录了的指令内联位置的行），PTX 行用 `nvdisasm -c -gp`。解析器能读取 CUDA 12.8 和 13.x 的列表：12.8 会在 sm_120 指令内部打印调度注解（`&req={0}`、`?trans3`），13.x 在指令之后加注释（`(*"SpillRefill"*)`），sm_90 的列表在其头部标志中写明目标架构。
 
-Triton 3.5.1 自带 CUDA 12.8 的 `nvdisasm`，它无法解码 sm_103。在没有任何 `nvdisasm` 能解码该架构时，PTX 会用汇编该二进制文件时所用的 `ptxas` 和标志，为其架构族的基础架构重新汇编（`sm_103a` 用 `sm_100a`，`sm_121a` 用 `sm_120a`；指令集相同；只改写成员架构的 `.target`）：Triton 的（即 tilefish 为该架构解析出的 `ptxas`：设置了 `TRITON_PTXAS_PATH` 时优先使用它，否则在 `sm_100+` 上依次尝试 `TRITON_PTXAS_BLACKWELL_PATH` 与自动探测的 `ptxas-blackwell` / `torch/bin/ptxas`，再回退到 Triton 自带的 `ptxas` 与 `PATH`；`-lineinfo`，kernel 不做收缩时加 `--fmad=false`，`-v`，`disable_ptxas_opt` 时加 `--opt-level 0` 和 `-g`，`ptx_options`），或预构建 PTX 的（`find_ptxas()`，先检查 `TILEFISH_PTXAS_PATH` 再按相同顺序解析，`-lineinfo -v`）。然后把它的 ELF 文件与二进制文件的相比较：每个函数的寄存器、栈帧和代码大小。
+Triton 3.5.1 自带 CUDA 12.8 的 `nvdisasm`，它无法解码 sm_103。在没有任何 `nvdisasm` 能解码该架构时，PTX 会用汇编该二进制文件时所用的 `ptxas` 和标志，为其架构族的基础架构重新汇编（`sm_103a` 用 `sm_100a`，`sm_121a` 用 `sm_120a`；指令集相同；只改写成员架构的 `.target`）：Triton 的（即 tilefish 为该架构解析出的 `ptxas`：设置了 `TRITON_PTXAS_PATH` 时优先使用它，否则在 `sm_100+` 上依次尝试 `TRITON_PTXAS_BLACKWELL_PATH` 与自动探测的 `ptxas-blackwell` / `torch/bin/ptxas`，再回退到 Triton 自带的 `ptxas` 与 `PATH`；默认 `-lineinfo -suppress-debug-info`，开启 `line_info=True` / `TILEFISH_LINE_INFO=1` 时为 `-lineinfo`，kernel 不做收缩时加 `--fmad=false`，`-v`，`disable_ptxas_opt` 时加 `--opt-level 0` 和 `-g`，`ptx_options`），或预构建 PTX 的（`find_ptxas()`，先检查 `TILEFISH_PTXAS_PATH` 再按相同顺序解析，`-lineinfo -v`）。然后把它的 ELF 文件与二进制文件的相比较：每个函数的寄存器、栈帧和代码大小。
 
 * **一致时**：SASS 在重新汇编的结果上判定，每条消息、每个视图、trace 条目和 `BuiltKernel.sass_checked` 都会说明这一点（"the SASS of its PTX assembled again for sm_100a, the base of its family, with the ptxas and the flags of the binary, read by nvdisasm 12.8.55, which cannot decode sm_103a: judged on a re-assembly whose registers, stack frames and code sizes are the binary's"）。
 * **不一致时**（实测：`sass_kernels.py` 中单 warp 的 softmax 在 sm_100a 上有 4264 字节的栈帧和 211968 字节的代码，在 sm_103a 上是 4256 和 215936）：需要 SASS 的断言会拒绝构建，并给出修复方法：`pip install 'tilefish[sass]'`（或 `TILEFISH_NVDISASM_PATH`）。由 ELF 文件判定的违反（`no_spills`、`max_registers`）照样报告，只是不列出指令。trace 会记录这种不一致，并在解释重新汇编的结果时给出警告。

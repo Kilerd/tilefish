@@ -30,6 +30,7 @@ import dataclasses
 import functools
 import hashlib
 import json
+import os
 import re
 import struct
 import subprocess
@@ -1041,9 +1042,10 @@ def nvdisasm_version(path: str) -> str:
     return m.group(1) if m else ""
 
 
-def triton_ptxas_flags(options: "Mapping[str, Any]") -> "list[str]":
+def triton_ptxas_flags(options: "Mapping[str, Any]", *, line_info: "bool | None" = None) -> "list[str]":
     """The flags Triton 3.5.1's ``make_cubin`` gives ``ptxas`` for a kernel compiled with ``options`` (before ``--gpu-name``): the line information
-    (``-lineinfo``; ``-lineinfo -suppress-debug-info`` with ``knobs.compilation.disable_line_info``; ``-g`` with ``knobs.nvidia.disable_ptxas_opt``),
+    (``-lineinfo -suppress-debug-info`` by default when tilefish strips line info; ``-lineinfo`` with ``line_info=True`` / ``TILEFISH_LINE_INFO=1`` /
+    explicit ``TRITON_DISABLE_LINE_INFO=0``; ``-g`` with ``knobs.nvidia.disable_ptxas_opt`` when line info is enabled),
     ``--fmad=false`` where the kernel does not contract (``enable_fp_fusion``, else ``knobs.language.default_fp_fusion``), ``-v``, ``--opt-level 0``
     with ``disable_ptxas_opt``, and ``ptx_options``. Without Triton the knobs are their defaults."""
     knobs: Any = None
@@ -1060,7 +1062,19 @@ def triton_ptxas_flags(options: "Mapping[str, Any]") -> "list[str]":
         except Exception:  # noqa: BLE001
             return default
 
-    no_line_info = bool(knob("compilation", "disable_line_info", False))
+    from . import _source
+
+    if line_info is not None:
+        no_line_info = not _source.resolve_line_info(line_info)
+    elif _source.resolve_line_info(None):
+        no_line_info = False
+    else:
+        tf_env = os.environ.get(_source.LINE_INFO_ENV, "").strip().lower()
+        triton_env = os.environ.get("TRITON_DISABLE_LINE_INFO", "").strip().lower()
+        if not tf_env and triton_env in ("0", "false"):
+            no_line_info = bool(knob("compilation", "disable_line_info", False))
+        else:
+            no_line_info = True
     no_opt = bool(knob("nvidia", "disable_ptxas_opt", False))
     debug = ["-lineinfo", "-suppress-debug-info"] if no_line_info else ["-g"] if no_opt else ["-lineinfo"]
     fused = options.get("enable_fp_fusion")
@@ -1073,9 +1087,9 @@ def triton_ptxas_flags(options: "Mapping[str, Any]") -> "list[str]":
     return flags
 
 
-def proxy_flags(options: "Mapping[str, Any]") -> "list[str]":
+def proxy_flags(options: "Mapping[str, Any]", *, line_info: "bool | None" = None) -> "list[str]":
     """The ``ptxas`` flags a Triton kernel compiled with ``options`` was assembled with (:func:`triton_ptxas_flags`)."""
-    return triton_ptxas_flags(options)
+    return triton_ptxas_flags(options, line_info=line_info)
 
 
 def _assembler(prebuilt: bool, options: "Mapping[str, Any]", arch: "int | str | None" = None) -> "tuple[str, list[str]]":

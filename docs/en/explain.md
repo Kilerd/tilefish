@@ -124,7 +124,19 @@ whose instructions differ, largest change first. Two exports (`--diff`: another 
 Without a trace `tilefish-explain` disassembles the manifest's cubin (an `nvdisasm` that decodes it is needed: there is no PTX to assemble for a family
 base) and says so; the lines of a generated source are not mapped to ops then. With a trace it runs anywhere and needs no CUDA tool.
 
-**What the line information can say.** The line of an instruction is what `ptxas` records, and `ptxas` schedules: an asynchronous `wgmma` of sm_90 may sit
+**Opting into source line information.** For formatting-resilient reproducible builds, Triton-compiled cubins strip source line tables by default
+(`line_info=False`, setting Triton's `disable_line_info=True`), so reformatting comments or blank lines in a Python source file does not change cubin
+hashes. `trace=True` is orthogonal to `line_info`: `export(..., trace=True)` always produces cubins and manifests byte-identical to `trace=False`.
+When a binary was compiled without line tables, `tilefish-explain` prints a hint pointing you to opt in:
+
+```bash
+TILEFISH_LINE_INFO=1 python your_export_script.py
+```
+
+or pass `line_info=True` directly to `tilefish.aot.build(..., line_info=True)`. Setting `TILEFISH_DEBUG_PATHS=absolute` (for profiler source views)
+also keeps line tables unless `line_info=False` or `TILEFISH_LINE_INFO=0` is set explicitly.
+
+**What the line information can say.** When line info is enabled, the line of an instruction is what `ptxas` records, and `ptxas` schedules: an asynchronous `wgmma` of sm_90 may sit
 under the line of the store that waits for it, address arithmetic under the line that first needs it. A function of Triton's own (`tl.max`,
 `tl.sum`) is under its line of `triton/language/standard.py`: Triton 3.5.1's PTX has no `inlined_at`, so the call site is not known. A lowered kernel's helper
 functions are attributed to the op that calls them (above).
@@ -224,7 +236,7 @@ The listing is `nvdisasm -c -g -gi` (the code, with line information and the lin
 Triton 3.5.1 bundles CUDA 12.8's `nvdisasm`, which cannot decode sm_103. Where no `nvdisasm` decodes the architecture, the PTX is assembled again for the
 base of its family (`sm_100a` for `sm_103a`, `sm_120a` for `sm_121a`; the same instruction set; only the member's `.target` is rewritten) by the `ptxas`
 and with the flags the binary was assembled with: Triton's (the `ptxas` tilefish resolves for the architecture: `TRITON_PTXAS_PATH` when set, else on
-`sm_100+` `TRITON_PTXAS_BLACKWELL_PATH` or auto-detected `ptxas-blackwell` / `torch/bin/ptxas` before Triton's bundled `ptxas` and `PATH`; `-lineinfo`, `--fmad=false` where the kernel does not
+`sm_100+` `TRITON_PTXAS_BLACKWELL_PATH` or auto-detected `ptxas-blackwell` / `torch/bin/ptxas` before Triton's bundled `ptxas` and `PATH`; `-lineinfo -suppress-debug-info` by default or `-lineinfo` with `line_info=True` / `TILEFISH_LINE_INFO=1`, `--fmad=false` where the kernel does not
 contract, `-v`, `--opt-level 0` and `-g` with `disable_ptxas_opt`, `ptx_options`), or a prebuilt PTX's (`find_ptxas()`, which checks `TILEFISH_PTXAS_PATH` first and then the same resolution, `-lineinfo -v`). Its ELF file is then
 compared with the binary's: every function's registers, stack frame and code size.
 

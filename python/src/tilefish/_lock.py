@@ -42,7 +42,9 @@ LOCK_SCHEMA = "tilefish.lock.v3"
 OLD_LOCK_SCHEMAS = ("tilefish.lock.v1", "tilefish.lock.v2")
 # Compiler/exporter recipe for locked exports: bumped ONLY when tilefish changes generated binaries, lowering, fusion, or exported JSON bytes.
 # Pure runtime, CLI, PerfDB, docs, or package __version__ bumps do NOT change COMPILER_RECIPE, so existing GPU locks keep working on CPU.
-COMPILER_RECIPE = 1
+# 1: initial recipe (locks written before compiler_recipe existed omit it and default to 1).
+# 2: Triton builds strip source line info by default (line_info=False / disable_line_info=True), changing default cubin bytes.
+COMPILER_RECIPE = 2
 TOP_KEYS = ("schema", "tilefish", "device", "toolchain", "pins", "library", "fusion", "kernels", "digests", "files")
 OPTIONAL_TOP_KEYS = ("compiler_recipe",)
 TOOLCHAIN_KEYS = {"triton": str, "ptxas": str, "cublaslt": int, "cudnn": int}
@@ -755,7 +757,7 @@ def lock_arg(lock: Any) -> Lock:
 
 def target(lock: Lock, arch: "int | str | None") -> int:
     """The architecture of a locked export: the lock's; an ``arch=`` that is another is refused (the lock is of another device). Also checks the
-    tilefish version and the toolchain that compiles (:func:`check_versions`)."""
+    ``compiler_recipe`` and the toolchain that compiles (:func:`check_versions`)."""
     from ._build import parse_arch
 
     if arch is not None and parse_arch(arch) != lock.cap:
@@ -821,7 +823,10 @@ def check_built(built: "BuiltKernel", lock: Lock) -> None:
             )
     if built.sha256 != rec["sha256"]:
         if built.sha256_code == rec["sha256_code"]:
-            why = "its machine code (sha256_code) is the lock's, so its other sections differ (the debug information names the source files: is TILEFISH_DEBUG_PATHS set?)"
+            why = (
+                "its machine code (sha256_code) is the lock's, so its other sections differ "
+                "(the debug/line-info sections differ: is TILEFISH_LINE_INFO or TILEFISH_DEBUG_PATHS set?)"
+            )
         else:
             why = (
                 f"its machine code differs too (sha256_code {built.sha256_code} here, {rec['sha256_code']} in the lock): its source, its declaration "

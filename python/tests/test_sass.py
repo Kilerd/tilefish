@@ -621,7 +621,9 @@ def test_the_disassembler_choice_the_reassembly_and_the_cache(tmp_path, monkeypa
     ptx = ".version 8.8\n.target sm_103a\n.entry tf_k()\n{\n ret;\n}\n"
     d = _sass.disassemble(real, ptx=ptx, options={"enable_fp_fusion": False, "num_warps": 4})
     assert d.proxy and d.target == "sm_100a" and d.binary_target == "sm_103a" and d.matches is False  # (another file: other code shapes)
-    assert assembled == [("/triton/ptxas", ptx.replace("sm_103a", "sm_100a"), "sm_100a", ("-lineinfo", "--fmad=false", "-v"))]
+    assert assembled == [
+        ("/triton/ptxas", ptx.replace("sm_103a", "sm_100a"), "sm_100a", ("-lineinfo", "-suppress-debug-info", "--fmad=false", "-v"))
+    ]
     assert runs[-2:] == [("/old/nvdisasm", _sass.LISTING_FLAGS), ("/old/nvdisasm", _sass.PTX_LINE_FLAGS)]
     assert _sass.disassemble(real, ptx=ptx, options={"enable_fp_fusion": False, "num_warps": 4}) is d and len(assembled) == 1  # kept
     # a prebuilt PTX is assembled again by the ptxas and the flags of a prebuilt build
@@ -664,5 +666,18 @@ def test_the_disassembly_label_says_when_the_sass_is_a_reassembly():
         "the SASS of its PTX assembled again for sm_100a, the base of its family, with the ptxas and the flags of the binary, read by nvdisasm "
         "12.8.55, which cannot decode sm_103a: judged on a re-assembly whose registers, stack frames and code sizes are the binary's"
     )
-    assert _sass.triton_ptxas_flags({"enable_fp_fusion": False, "ptx_options": "-O3"}) == ["-lineinfo", "--fmad=false", "-v", "-O3"]
-    assert _sass.triton_ptxas_flags({}) == ["-lineinfo", "-v"]  # (no Triton here: its knobs' defaults, fp fusion on)
+    assert _sass.triton_ptxas_flags({"enable_fp_fusion": False, "ptx_options": "-O3"}) == [
+        "-lineinfo",
+        "-suppress-debug-info",
+        "--fmad=false",
+        "-v",
+        "-O3",
+    ]
+    assert _sass.triton_ptxas_flags({}) == ["-lineinfo", "-suppress-debug-info", "-v"]  # default strips line info
+    assert _sass.triton_ptxas_flags({"enable_fp_fusion": False, "ptx_options": "-O3"}, line_info=True) == [
+        "-lineinfo",
+        "--fmad=false",
+        "-v",
+        "-O3",
+    ]
+    assert _sass.triton_ptxas_flags({}, line_info=True) == ["-lineinfo", "-v"]

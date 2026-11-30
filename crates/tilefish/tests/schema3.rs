@@ -1031,3 +1031,38 @@ fn a_dense_pointer_may_promise_its_elements_alignment() {
     m.entry["preconditions"][2] = alignment(2, "n_tok", 4);
     assert!(refusal(&[m], &[]).contains("device scalar"));
 }
+
+#[test]
+fn manifest_load_accepts_different_exporter_versions_with_identical_digest() {
+    use tilefish::Pin;
+
+    let k = head_copy(2, false);
+    let cubin_name = k.entry["cubin"].as_str().unwrap().to_owned();
+    let doc_v17 = json!({"schema": 3, "tilefish": "0.0.17", "kernels": [k.entry.clone()], "library": []});
+    let doc_v20 = json!({"schema": 3, "tilefish": "0.0.20", "kernels": [k.entry.clone()], "library": []});
+    let digest_v17 = tilefish::manifest_digest(&doc_v17).unwrap();
+    let digest_v20 = tilefish::manifest_digest(&doc_v20).unwrap();
+    assert_eq!(digest_v17, digest_v20);
+
+    let dir = std::env::temp_dir().join(format!(
+        "tilefish-schema3-ver-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let result = (|| -> Result<(), Error> {
+        std::fs::write(dir.join(&cubin_name), &k.cubin).unwrap();
+        let manifest_path = dir.join("manifest.json");
+        std::fs::write(&manifest_path, serde_json::to_string_pretty(&doc_v17).unwrap()).unwrap();
+        let loaded_v17 = Manifest::load(&manifest_path, Pin::Digest(&digest_v20))?;
+        assert_eq!(loaded_v17.digest(), digest_v17);
+        assert!(loaded_v17.entry("head_copy", "sm_103").is_some());
+
+        std::fs::write(&manifest_path, serde_json::to_string_pretty(&doc_v20).unwrap()).unwrap();
+        let loaded_v20 = Manifest::load(&manifest_path, Pin::Digest(&digest_v17))?;
+        assert_eq!(loaded_v20.digest(), digest_v20);
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result.unwrap();
+}
