@@ -341,8 +341,8 @@ pub use library::{
 pub use manifest::{
     Access, BinarySource, CUTE_ADDRESS_LIMIT, Constexpr, CudaMath, DimInfo, Entry, EntryKind, FixedValue,
     IMPLEMENTATION_FALLBACK, LaunchAttributes, MANIFEST_NAME, MANIFEST_SCHEMA, MAX_PARAM_BYTES, Manifest, Param,
-    ParamKind, Persistent, Pin, Precondition, ScalarType, ShapeDim, StrideEntry, StrideOf, TensorMap, View,
-    manifest_digest,
+    ParamKind, Persistent, Pin, Precondition, PreloadedEntries, ScalarType, ShapeDim, StrideEntry, StrideOf,
+    TensorMap, View, manifest_digest,
 };
 pub use memory::{CudaRead, CudaWrite};
 pub use pinned::PinnedHostBuffer;

@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex, Weak};
 
-use cudarc::driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtrMut, LaunchConfig, PushKernelArg};
 
 use crate::error::{Error, Result};
 use crate::tensor::DType;
@@ -171,4 +171,165 @@ impl Kernels {
             .map_err(Error::driver("cuLaunchKernel(tilefish_canary_digest)"))?;
         Ok(())
     }
+}
+
+/// Buffer byte sizes required by one canary invocation (GEMM or convolution).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CanarySizes {
+    /// First operand (`a` for GEMM, `x` for convolution).
+    pub op0_bytes: u64,
+    /// Second operand (`b` for GEMM, `w` for convolution).
+    pub op1_bytes: u64,
+    /// Optional third operand (`bias` for GEMM, 0 for convolution).
+    pub op2_bytes: u64,
+    /// Optional fourth operand (`c` for GEMM with beta=1, 0 for convolution).
+    pub op3_bytes: u64,
+    /// Output buffer padded up to a multiple of 4 bytes (`out` for GEMM, `y` for convolution).
+    pub out_bytes: u64,
+    /// Workspace bytes passed to the library call (`required` for GEMM / convolution).
+    pub workspace_bytes: u64,
+}
+
+impl CanarySizes {
+    /// Grow each buffer requirement to cover `other` as well.
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.op0_bytes = self.op0_bytes.max(other.op0_bytes);
+        self.op1_bytes = self.op1_bytes.max(other.op1_bytes);
+        self.op2_bytes = self.op2_bytes.max(other.op2_bytes);
+        self.op3_bytes = self.op3_bytes.max(other.op3_bytes);
+        self.out_bytes = self.out_bytes.max(other.out_bytes);
+        self.workspace_bytes = self.workspace_bytes.max(other.workspace_bytes);
+    }
+}
+
+/// Device addresses of the batch-scoped scratch buffers owned by [`run_batch`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CanaryScratchPtrs {
+    pub op0: u64,
+    pub op1: u64,
+    pub op2: Option<u64>,
+    pub op3: Option<u64>,
+    pub out: u64,
+    pub workspace: Option<u64>,
+}
+
+/// Live batch execution context passed to each canary enqueue callback inside [`run_batch`].
+///
+/// The scratch buffers and `sums` array are owned by [`run_batch`], live on `stream`, and remain allocated until
+/// [`run_batch`] synchronizes `stream` via `clone_dtoh(&sums)` and drops them all immediately on return.
+pub(crate) struct CanaryBatchContext<'a> {
+    stream: &'a CudaStream,
+    kernels: &'a Kernels,
+    ptrs: CanaryScratchPtrs,
+    sizes: CanarySizes,
+    sums_ptr: u64,
+    count: usize,
+}
+
+impl<'a> CanaryBatchContext<'a> {
+    pub(crate) fn stream(&self) -> &'a CudaStream {
+        self.stream
+    }
+
+    pub(crate) fn kernels(&self) -> &'a Kernels {
+        self.kernels
+    }
+
+    pub(crate) fn ptrs(&self) -> CanaryScratchPtrs {
+        self.ptrs
+    }
+
+    /// Check that the batch's scratch buffers are large enough for `need` and return the device address of slot `slot`'s
+    /// 16-byte (`[u64; 2]`) digest accumulator.
+    pub(crate) fn slot_sums_ptr(&self, need: CanarySizes, slot: usize) -> Result<u64> {
+        if slot >= self.count {
+            return Err(Error::Launch("canary batch slot out of bounds".to_owned()));
+        }
+        if need.op0_bytes > self.sizes.op0_bytes
+            || need.op1_bytes > self.sizes.op1_bytes
+            || need.op2_bytes > self.sizes.op2_bytes
+            || need.op3_bytes > self.sizes.op3_bytes
+            || need.out_bytes > self.sizes.out_bytes
+            || need.workspace_bytes > self.sizes.workspace_bytes
+        {
+            return Err(Error::Launch("canary scratch buffer smaller than required".to_owned()));
+        }
+        Ok(self.sums_ptr + (slot as u64) * 16)
+    }
+}
+
+/// Zero `bytes` of device memory at `ptr` asynchronously on `stream`.
+///
+/// # Safety
+///
+/// `stream` must be a live stream of the context current on this thread, and `ptr` must address at least `bytes`
+/// bytes of device memory of that context that stay allocated until the memset completes on `stream`.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn memset_zero(stream: &CudaStream, ptr: u64, bytes: usize) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    // SAFETY: caller upholds the contract above.
+    unsafe { cudarc::driver::result::memset_d8_async(ptr, 0, bytes, stream.cu_stream()) }
+        .map_err(Error::driver("cuMemsetD8Async"))
+}
+
+/// Run `count` uncached canaries asynchronously on ONE non-blocking stream with ONE reusable set of max-sized scratch
+/// buffers, perform ONE `clone_dtoh` sync to retrieve every 16-byte digest, and drop all GPU scratch immediately.
+pub(crate) fn run_batch<F>(
+    ctx: &Arc<CudaContext>,
+    sizes: CanarySizes,
+    count: usize,
+    enqueue_all: F,
+) -> Result<Vec<String>>
+where
+    F: FnOnce(&CanaryBatchContext<'_>) -> Result<()>,
+{
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let kernels = kernels(ctx)?;
+    let stream = ctx.new_stream().map_err(Error::driver("cuStreamCreate"))?;
+    let alloc = |bytes: u64| -> Result<CudaSlice<u8>> {
+        let len = usize::try_from(bytes)
+            .map_err(|_| Error::Launch("a canary buffer does not fit the address space".to_owned()))?;
+        stream.alloc_zeros::<u8>(len).map_err(Error::driver("cuMemAllocAsync"))
+    };
+    let mut op0 = alloc(sizes.op0_bytes.max(1))?;
+    let mut op1 = alloc(sizes.op1_bytes.max(1))?;
+    let mut op2 = if sizes.op2_bytes > 0 { Some(alloc(sizes.op2_bytes)?) } else { None };
+    let mut op3 = if sizes.op3_bytes > 0 { Some(alloc(sizes.op3_bytes)?) } else { None };
+    let mut out = alloc(sizes.out_bytes.max(4))?;
+    let mut workspace = if sizes.workspace_bytes > 0 { Some(alloc(sizes.workspace_bytes)?) } else { None };
+    let mut sums = stream.alloc_zeros::<u64>(count * 2).map_err(Error::driver("cuMemAllocAsync"))?;
+    ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
+    {
+        let (op0_ptr, _g0) = op0.device_ptr_mut(&stream);
+        let (op1_ptr, _g1) = op1.device_ptr_mut(&stream);
+        let g2 = op2.as_mut().map(|s| s.device_ptr_mut(&stream));
+        let g3 = op3.as_mut().map(|s| s.device_ptr_mut(&stream));
+        let (out_ptr, _go) = out.device_ptr_mut(&stream);
+        let gws = workspace.as_mut().map(|s| s.device_ptr_mut(&stream));
+        let (sums_ptr, _gs) = sums.device_ptr_mut(&stream);
+        let batch_ctx = CanaryBatchContext {
+            stream: &stream,
+            kernels: &kernels,
+            ptrs: CanaryScratchPtrs {
+                op0: op0_ptr,
+                op1: op1_ptr,
+                op2: g2.as_ref().map(|(p, _)| *p),
+                op3: g3.as_ref().map(|(p, _)| *p),
+                out: out_ptr,
+                workspace: gws.as_ref().map(|(p, _)| *p),
+            },
+            sizes,
+            sums_ptr,
+            count,
+        };
+        enqueue_all(&batch_ctx)?;
+    }
+    let host = stream.clone_dtoh(&sums).map_err(Error::driver("cuMemcpyDtoHAsync"))?;
+    // Drop all scratch buffers and the temporary stream immediately so no VRAM lingers after verification.
+    drop((op0, op1, op2, op3, out, workspace, sums, stream));
+    Ok((0..count).map(|i| format!("{:016x}{:016x}", host[2 * i], host[2 * i + 1])).collect())
 }

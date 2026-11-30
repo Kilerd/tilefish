@@ -18,13 +18,14 @@
 //! the workspace as the last tensor, or `unsafe` [`Conv::launch_raw`], which is how it is captured in a CUDA graph (measured with both APIs: a
 //! capture works even when nothing of cuDNN has run in the process before). Every call sets the handle's stream to its own right before it runs.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::canary::{MAX_CANARY_SEED, canary_bytes, is_digest32};
+use crate::canary::{CanaryBatchContext, CanarySizes, MAX_CANARY_SEED, canary_bytes, is_digest32};
 use crate::error::{Error, PreconditionKind, Result};
 use crate::expr::Symbols;
 use crate::ffi::cudnn::{self, Desc, Graph, Handle, Legacy};
@@ -936,11 +937,89 @@ pub fn canary_operands(problem: &ConvProblem, seed: u64) -> (Vec<u8>, Vec<u8>) {
 
 // -- loading ------------------------------------------------------------------------------------------------------------------
 
+/// Semantic key for sharing finalized cuDNN execution plans (and legacy descriptors) across isomorphic stems, plans, and manifests.
+/// Intentionally omits `stem` and `workspace_bytes` (each entry independently checks `min_workspace <= entry.workspace_bytes`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ConvPlanKey {
+    pub cu_ctx: usize,
+    pub sm_count: u64,
+    pub cudnn_version: u64,
+    pub problem: ConvProblem,
+    pub pin: ConvPin,
+    pub sm_count_target: Option<u64>,
+}
+
+impl ConvPlanKey {
+    pub(crate) fn from_entry(cu_ctx: usize, entry: &ConvEntry) -> Self {
+        Self {
+            cu_ctx,
+            sm_count: entry.sm_count,
+            cudnn_version: entry.cudnn_version,
+            problem: entry.problem.clone(),
+            pin: entry.pin.clone(),
+            sm_count_target: entry.sm_count_target,
+        }
+    }
+}
+
+/// Semantic key for deduplicating verified cuDNN convolution canaries across isomorphic stems.
+/// Intentionally omits `stem`; includes `workspace_bytes` (passed to cuDNN by legacy calls) and the expected `digest`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ConvCanaryKey {
+    pub cu_ctx: usize,
+    pub sm_count: u64,
+    pub cudnn_version: u64,
+    pub problem: ConvProblem,
+    pub pin: ConvPin,
+    pub sm_count_target: Option<u64>,
+    pub workspace_bytes: u64,
+    pub seed: u64,
+    pub digest: String,
+}
+
+impl ConvCanaryKey {
+    #[cfg(test)]
+    pub(crate) fn from_entry(cu_ctx: usize, entry: &ConvEntry, canary: &ConvCanary) -> Self {
+        Self {
+            cu_ctx,
+            sm_count: entry.sm_count,
+            cudnn_version: entry.cudnn_version,
+            problem: entry.problem.clone(),
+            pin: entry.pin.clone(),
+            sm_count_target: entry.sm_count_target,
+            workspace_bytes: entry.workspace_bytes,
+            seed: canary.seed,
+            digest: canary.y_digest.clone(),
+        }
+    }
+}
+
+/// Process-global set of convolution canary keys that have already passed verification in this process.
+static PASSED_CONV_CANARIES: LazyLock<Mutex<HashSet<ConvCanaryKey>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+pub(crate) fn is_canary_passed(key: &ConvCanaryKey) -> bool {
+    PASSED_CONV_CANARIES.lock().unwrap_or_else(|p| p.into_inner()).contains(key)
+}
+
+pub(crate) fn mark_canaries_passed(keys: impl IntoIterator<Item = ConvCanaryKey>) {
+    PASSED_CONV_CANARIES.lock().unwrap_or_else(|p| p.into_inner()).extend(keys);
+}
+
 /// What a manifest remembers of a convolution it loaded: shared by the loads of the same context while any of them is alive.
 #[derive(Debug)]
 pub(crate) struct CachedConv {
     loaded: Weak<LoadedConv>,
     plan: Arc<Plan>,
+}
+
+impl CachedConv {
+    pub(crate) fn of(conv: &Conv) -> Self {
+        Self { loaded: Arc::downgrade(&conv.loaded), plan: Arc::clone(&conv.plan) }
+    }
+
+    pub(crate) fn upgrade(&self) -> Option<Conv> {
+        self.loaded.upgrade().map(|loaded| Conv { loaded, plan: Arc::clone(&self.plan) })
+    }
 }
 
 /// The engine a pin runs with: the legacy descriptors, or the graph and the execution plan of the backend.
@@ -950,6 +1029,39 @@ enum Engine {
     Backend { plan: Desc, _graph: Graph },
 }
 
+/// A finalized cuDNN engine (legacy descriptors or backend execution plan) tied to its context's shared cuDNN handle.
+///
+/// Shared weakly across stems, plans, and manifests in [`CONV_PLANS`], and destroyed under `handle.lock()` when the last
+/// [`LoadedConv`] referencing it is dropped.
+#[derive(Debug)]
+struct SharedEngine {
+    handle: Arc<SharedHandle>,
+    /// `None` only during `Drop`.
+    engine: Option<Engine>,
+    /// Minimum workspace size required by cuDNN (`cudnnGetConvolutionForwardWorkspaceSize` or `EXECUTION_PLAN_WORKSPACE_SIZE`).
+    min_workspace: u64,
+}
+
+impl SharedEngine {
+    fn engine(&self) -> &Engine {
+        self.engine.as_ref().expect("the engine of a live convolution")
+    }
+}
+
+impl Drop for SharedEngine {
+    fn drop(&mut self) {
+        // the plan was finalized with the shared handle: destroy it while no other convolution uses the handle
+        let _guard = self.handle.lock();
+        drop(self.engine.take());
+    }
+}
+
+/// Process-global weak cache of finalized cuDNN engines/plans across manifests and stems.
+/// Because each `SharedEngine` keeps its `SharedHandle` (and thus `CudaContext`) alive, no live entry's `CUcontext`
+/// address can be reused by another context while its `Weak` upgrades.
+static CONV_PLANS: LazyLock<Mutex<HashMap<ConvPlanKey, Weak<SharedEngine>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// The cuDNN handle of a CUDA context, shared by every convolution loaded in that context (from any manifest, alone or in a plan) and alive as long
 /// as the last of them: one `cudnnCreate` per context (which waits for the NULL stream, and allocates memory of its own), as Python has one per
 /// device. Every use of it is under its lock: the descriptors and plans of a load, a canary, and a call, which sets the handle's stream right before it
@@ -957,8 +1069,6 @@ enum Engine {
 #[derive(Debug)]
 struct SharedHandle {
     handle: Mutex<Handle>,
-    /// The canary's kernels in the context, loaded at its first canary (the driver compiles `canary.ptx`) and kept while the handle lives.
-    canary: std::sync::OnceLock<Arc<crate::canary::Kernels>>,
     /// The context the handle was made in, alive as long as the handle.
     _context: Arc<CudaContext>,
 }
@@ -977,7 +1087,6 @@ fn shared_handle(ctx: &Arc<CudaContext>) -> Result<Arc<SharedHandle>> {
     }
     let shared = Arc::new(SharedHandle {
         handle: Mutex::new(Handle::new(ctx)?),
-        canary: std::sync::OnceLock::new(),
         _context: Arc::clone(ctx),
     });
     handles.push((key, Arc::downgrade(&shared)));
@@ -988,23 +1097,12 @@ impl SharedHandle {
     fn lock(&self) -> std::sync::MutexGuard<'_, Handle> {
         self.handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-
-    /// The canary's kernels, loaded in the context at the first call (under the handle's lock, as every canary is).
-    fn canary_kernels(&self, ctx: &Arc<CudaContext>) -> Result<&crate::canary::Kernels> {
-        if let Some(kernels) = self.canary.get() {
-            return Ok(kernels.as_ref());
-        }
-        let kernels = crate::canary::kernels(ctx)?;
-        Ok(self.canary.get_or_init(|| kernels).as_ref())
-    }
 }
 
 #[derive(Debug)]
-struct LoadedConv {
-    /// The context's cuDNN handle, shared.
-    handle: Arc<SharedHandle>,
-    /// The descriptors or the plan of the pin, used under the handle's lock (and destroyed under it: `Drop`). `None` only while dropped.
-    engine: Option<Engine>,
+pub(crate) struct LoadedConv {
+    /// Finalized engine/plan + its shared cuDNN handle (dropped before `context`).
+    engine: Arc<SharedEngine>,
     context: Arc<CudaContext>,
     device: DeviceInfo,
     /// What the pin needs for the problem (a legacy call is given the entry's `workspace_bytes`, so that is what it requires).
@@ -1020,20 +1118,6 @@ struct LoadedConv {
     canary: Option<ConvCanary>,
 }
 
-impl LoadedConv {
-    fn engine(&self) -> &Engine {
-        self.engine.as_ref().expect("the engine of a live convolution")
-    }
-}
-
-impl Drop for LoadedConv {
-    fn drop(&mut self) {
-        // the plan was finalized with the shared handle: destroy it while no other convolution uses the handle
-        let _guard = self.handle.lock();
-        drop(self.engine.take());
-    }
-}
-
 /// A pinned convolution of a manifest, loaded in a context and ready to launch. Cheap to clone; it can be shared between threads (a call
 /// runs under the lock of the context's cuDNN handle, which every convolution of the context shares: the handle's stream is its state). It keeps its
 /// context and that handle alive.
@@ -1041,6 +1125,12 @@ impl Drop for LoadedConv {
 pub struct Conv {
     loaded: Arc<LoadedConv>,
     plan: Arc<Plan>,
+}
+
+impl Conv {
+    pub(crate) fn from_parts(loaded: Arc<LoadedConv>, plan: Arc<Plan>) -> Self {
+        Self { loaded, plan }
+    }
 }
 
 impl Manifest {
@@ -1051,7 +1141,7 @@ impl Manifest {
 
     /// The convolution of `stem` for `arch` (`"sm_103"`).
     pub fn conv_entry(&self, stem: &str, arch: &str) -> Option<&ConvEntry> {
-        self.convs.iter().find(|e| e.stem == stem && e.arch == arch)
+        self.conv_index_of(stem, arch).map(|i| &self.convs[i])
     }
 
     /// The pinned convolution for `name` (a stem such as `conv.T646`, or an operator) with exactly these bucket values, for `arch`, loaded in `ctx`.
@@ -1066,7 +1156,6 @@ impl Manifest {
         if let Some(partition) = self.sm_partition {
             partition_matches(entry, partition)?;
         }
-        let plan = Plan::for_conv(entry)?;
         let device_arch = Arch::of_context(ctx)?;
         if device_arch != arch {
             return Err(Error::Unsupported(format!(
@@ -1077,14 +1166,13 @@ impl Manifest {
         }
         let key = (index, ctx.cu_ctx() as usize);
         let mut cache = self.conv_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.get(&key)
-            && let Some(loaded) = cached.loaded.upgrade()
-        {
-            return Ok(Conv { loaded, plan: Arc::clone(&cached.plan) });
+        if let Some(conv) = cache.get(&key).and_then(CachedConv::upgrade) {
+            return Ok(conv);
         }
+        let plan = Plan::for_conv(entry)?;
         let loaded = load(entry, ctx)?;
         let conv = Conv { loaded: Arc::new(loaded), plan: Arc::new(plan) };
-        cache.insert(key, CachedConv { loaded: Arc::downgrade(&conv.loaded), plan: Arc::clone(&conv.plan) });
+        cache.insert(key, CachedConv::of(&conv));
         Ok(conv)
     }
 
@@ -1097,7 +1185,7 @@ impl Manifest {
 }
 
 /// Refuse an entry whose pin was chosen for another SM count than the partition the host runs it on.
-fn partition_matches(entry: &ConvEntry, partition: u64) -> Result<()> {
+pub(crate) fn partition_matches(entry: &ConvEntry, partition: u64) -> Result<()> {
     if entry.sm_count_chosen_for() != partition {
         let what = match entry.sm_count_target {
             Some(t) => format!("{t} SMs (its sm_count_target)"),
@@ -1124,7 +1212,7 @@ pub(crate) fn refuse_tf32_override(value: Option<std::ffi::OsString>) -> std::re
     }
 }
 
-fn load(entry: &ConvEntry, ctx: &Arc<CudaContext>) -> Result<LoadedConv> {
+pub(crate) fn load_without_canary(entry: &ConvEntry, ctx: &Arc<CudaContext>) -> Result<LoadedConv> {
     let who = format!("'{}' ({})", entry.stem, entry.arch);
     let sm_count = ctx
         .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
@@ -1154,81 +1242,105 @@ fn load(entry: &ConvEntry, ctx: &Arc<CudaContext>) -> Result<LoadedConv> {
             entry.stem, entry.arch, entry.cudnn_version
         )));
     }
-    let shared = shared_handle(ctx)?;
-    let handle = shared.lock();
+    let cu_ctx = ctx.cu_ctx() as usize;
     let problem = &entry.problem;
     let head = format!("{who}: the pinned cuDNN {} is not valid for {}", entry.pin.what(), problem.what());
     let refuse = |why: String| Error::Manifest(format!("{head}: {why}"));
-    let (engine, required) = match &entry.pin {
-        ConvPin::Legacy { algo } => {
-            let legacy = Legacy::new(problem)?;
-            let found = legacy.candidates(&handle)?.into_iter().find(|c| c.algo == *algo as i32);
-            match found {
-                Some(c) if c.status == cudnn::STATUS_SUCCESS && c.determinism == cudnn::DETERMINISTIC => {}
-                Some(c) if c.status == cudnn::STATUS_SUCCESS => {
-                    return Err(refuse(
-                        "cudnnGetConvolutionForwardAlgorithm_v7 says it is not deterministic".to_owned(),
-                    ));
+    let plan_key = ConvPlanKey::from_entry(cu_ctx, entry);
+    let cached_engine = {
+        let mut plans = CONV_PLANS.lock().unwrap_or_else(|p| p.into_inner());
+        plans.retain(|_, weak| weak.strong_count() > 0);
+        plans.get(&plan_key).and_then(Weak::upgrade)
+    };
+    let shared_engine = if let Some(found) = cached_engine {
+        found
+    } else {
+        let shared = shared_handle(ctx)?;
+        let (engine, min_workspace) = {
+            let handle = shared.lock();
+            match &entry.pin {
+                ConvPin::Legacy { algo } => {
+                    let legacy = Legacy::new(problem)?;
+                    let found = legacy.candidates(&handle)?.into_iter().find(|c| c.algo == *algo as i32);
+                    match found {
+                        Some(c) if c.status == cudnn::STATUS_SUCCESS && c.determinism == cudnn::DETERMINISTIC => {}
+                        Some(c) if c.status == cudnn::STATUS_SUCCESS => {
+                            return Err(refuse(
+                                "cudnnGetConvolutionForwardAlgorithm_v7 says it is not deterministic".to_owned(),
+                            ));
+                        }
+                        _ => {
+                            return Err(refuse(
+                                "cudnnGetConvolutionForwardAlgorithm_v7 does not answer it with CUDNN_STATUS_SUCCESS"
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                    let need = legacy
+                        .workspace(&handle, *algo)?
+                        .ok_or_else(|| refuse("cudnnGetConvolutionForwardWorkspaceSize refuses it".to_owned()))?;
+                    (Engine::Legacy { legacy, algo: *algo }, need as u64)
                 }
-                _ => {
-                    return Err(refuse(
-                        "cudnnGetConvolutionForwardAlgorithm_v7 does not answer it with CUDNN_STATUS_SUCCESS"
-                            .to_owned(),
-                    ));
+                ConvPin::Backend { engine, knobs } => {
+                    let graph = Graph::new(&handle, problem)?;
+                    let target = entry.run_target();
+                    let found = graph
+                        .engine(*engine, target)?
+                        .ok_or_else(|| refuse(format!("engine {engine} is not an engine of the problem")))?;
+                    let facts = Graph::facts(&found)?;
+                    let problems: Vec<String> =
+                        [notes_problem(&facts.notes, problem.math), knobs_problem(knobs, &facts.knobs)]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                    if !problems.is_empty() {
+                        return Err(refuse(problems.join("; ")));
+                    }
+                    let config = Graph::config(&found, knobs)?.ok_or_else(|| {
+                        refuse(format!("the knob choices {knobs:?} do not make a configuration of engine {engine}"))
+                    })?;
+                    let (plan, need) = Graph::plan(&handle, &config)?
+                        .ok_or_else(|| refuse("its execution plan does not finalize".to_owned()))?;
+                    (Engine::Backend { plan, _graph: graph }, need as u64)
                 }
             }
-            let need = legacy
-                .workspace(&handle, *algo)?
-                .ok_or_else(|| refuse("cudnnGetConvolutionForwardWorkspaceSize refuses it".to_owned()))?;
-            if need as u64 > entry.workspace_bytes {
-                return Err(refuse(format!(
-                    "it needs {need} bytes of workspace, more than the {} recorded",
-                    entry.workspace_bytes
-                )));
+        };
+        let made = Arc::new(SharedEngine { handle: shared, engine: Some(engine), min_workspace });
+        // Drop any duplicate outside CONV_PLANS lock so SharedEngine::drop never acquires SharedHandle under CONV_PLANS.
+        let existing = {
+            let mut plans = CONV_PLANS.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(prev) = plans.get(&plan_key).and_then(Weak::upgrade) {
+                Some(prev)
+            } else {
+                plans.insert(plan_key, Arc::downgrade(&made));
+                None
             }
-            // a legacy call is given the whole limit, at every launch
-            (Engine::Legacy { legacy, algo: *algo }, entry.workspace_bytes)
-        }
-        ConvPin::Backend { engine, knobs } => {
-            let graph = Graph::new(&handle, problem)?;
-            let target = entry.run_target();
-            let found = graph
-                .engine(*engine, target)?
-                .ok_or_else(|| refuse(format!("engine {engine} is not an engine of the problem")))?;
-            let facts = Graph::facts(&found)?;
-            let problems: Vec<String> = [notes_problem(&facts.notes, problem.math), knobs_problem(knobs, &facts.knobs)]
-                .into_iter()
-                .flatten()
-                .collect();
-            if !problems.is_empty() {
-                return Err(refuse(problems.join("; ")));
+        };
+        match existing {
+            Some(prev) => {
+                drop(made);
+                prev
             }
-            let config = Graph::config(&found, knobs)?.ok_or_else(|| {
-                refuse(format!("the knob choices {knobs:?} do not make a configuration of engine {engine}"))
-            })?;
-            let (plan, need) = Graph::plan(&handle, &config)?
-                .ok_or_else(|| refuse("its execution plan does not finalize".to_owned()))?;
-            if need as u64 > entry.workspace_bytes {
-                return Err(refuse(format!(
-                    "it needs {need} bytes of workspace, more than the {} recorded",
-                    entry.workspace_bytes
-                )));
-            }
-            (Engine::Backend { plan, _graph: graph }, need as u64)
+            None => made,
         }
     };
-    if let Some(canary) = &entry.canary {
-        let mine = CanaryOf { who: &who, pin: &entry.pin, cudnn_version: entry.cudnn_version, problem, required };
-        check_canary(ctx, &shared, &handle, &engine, &mine, canary)?;
+    if shared_engine.min_workspace > entry.workspace_bytes {
+        return Err(refuse(format!(
+            "it needs {} bytes of workspace, more than the {} recorded",
+            shared_engine.min_workspace, entry.workspace_bytes
+        )));
     }
-    drop(handle);
+    // a legacy call is given the whole limit, at every launch; a backend call uses its plan's workspace size
+    let required = match entry.pin {
+        ConvPin::Legacy { .. } => entry.workspace_bytes,
+        ConvPin::Backend { .. } => shared_engine.min_workspace,
+    };
     Ok(LoadedConv {
-        handle: shared,
-        engine: Some(engine),
+        engine: shared_engine,
         context: Arc::clone(ctx),
         device: DeviceInfo {
             ordinal: ctx.ordinal() as i32,
-            context: Some(ctx.cu_ctx() as usize),
+            context: Some(cu_ctx),
             max_grid: [i64::MAX; 3],
         },
         required,
@@ -1244,92 +1356,127 @@ fn load(entry: &ConvEntry, ctx: &Arc<CudaContext>) -> Result<LoadedConv> {
     })
 }
 
-/// What the check of a canary says of its convolution.
-struct CanaryOf<'a> {
-    who: &'a str,
-    pin: &'a ConvPin,
-    cudnn_version: u64,
-    problem: &'a ConvProblem,
-    required: u64,
-}
-
-/// Run a canary ([`run_canary`]) and refuse another digest.
-fn check_canary(
-    ctx: &Arc<CudaContext>,
-    shared: &SharedHandle,
-    handle: &Handle,
-    engine: &Engine,
-    of: &CanaryOf<'_>,
-    canary: &ConvCanary,
-) -> Result<()> {
-    let got = run_canary(ctx, shared, handle, engine, of.required, of.problem, canary.seed)?;
-    if got != canary.y_digest {
-        return Err(Error::Manifest(format!(
-            "the canary of the cuDNN convolution {} ({}) gives y with digest {got} here, and the manifest recorded {} (seed {}): this process's \
-             cuDNN (version {} too) or this device runs other kernels for the pin, so it is refused; export the manifest again with this cuDNN \
-             build, or run with the build that made it",
-            of.who,
-            of.pin.what(),
-            canary.y_digest,
-            canary.seed,
-            of.cudnn_version
-        )));
-    }
-    Ok(())
-}
-
-/// Run the canary of a loaded pin (under the handle's lock): its operands made of `seed` by the fill kernel, its `y`, and the digest of `y` by the
-/// digest kernel (`canary.ptx`), whose 16 bytes are all that crosses to the host.
-///
-/// Everything is on a stream made for it (`ctx.new_stream()`: non-blocking, ordered with no other stream, the NULL stream included, which a green
-/// context does not order against another stream): the zeroed buffers, the two fills, the convolution, the digest, the copy of the digest back (which
-/// waits for that stream alone) and the frees.
-#[allow(unsafe_code)]
-fn run_canary(
-    ctx: &Arc<CudaContext>,
-    shared: &SharedHandle,
-    handle: &Handle,
-    engine: &Engine,
-    required: u64,
-    problem: &ConvProblem,
-    seed: u64,
-) -> Result<String> {
-    use cudarc::driver::{DevicePtr, DevicePtrMut};
-    let kernels = shared.canary_kernels(ctx)?;
-    let stream = ctx.new_stream().map_err(Error::driver("cuStreamCreate"))?;
-    let size = problem.dtype.size() as u64;
-    let x_elements: u64 = problem.x_dims().iter().product();
-    let w_elements: u64 = problem.w_dims().iter().product();
-    let y_bytes = (problem.y_dims().iter().product::<u64>() * size).div_ceil(4) * 4;
-    let alloc = |bytes: u64| stream.alloc_zeros::<u8>(bytes as usize).map_err(Error::driver("cuMemAllocAsync"));
-    let x = alloc(x_elements * size)?;
-    let w = alloc(w_elements * size)?;
-    let mut y = alloc(y_bytes)?;
-    let mut workspace = if required > 0 { Some(alloc(required)?) } else { None };
-    let mut sums = stream.alloc_zeros::<u64>(2).map_err(Error::driver("cuMemAllocAsync"))?;
-    {
-        let (x_ptr, _x) = x.device_ptr(&stream);
-        let (w_ptr, _w) = w.device_ptr(&stream);
-        let (y_ptr, _y) = y.device_ptr_mut(&stream);
-        let (sums_ptr, _sums) = sums.device_ptr_mut(&stream);
-        let ws = workspace.as_mut().map(|s| s.device_ptr_mut(&stream));
-        for (ptr, elements, tag) in [(x_ptr, x_elements, 0u8), (w_ptr, w_elements, 1u8)] {
-            // SAFETY: the stream is of this context; the address is a slice of it of `elements` elements of the data type, alive until the copy
-            // back below has waited for the stream.
-            unsafe { kernels.fill(&stream, ptr, elements, problem.dtype, seed, tag) }?;
+fn load(entry: &ConvEntry, ctx: &Arc<CudaContext>) -> Result<LoadedConv> {
+    let loaded = load_without_canary(entry, ctx)?;
+    if let Some(canary) = &loaded.canary {
+        let key = loaded.canary_key(canary);
+        if !is_canary_passed(&key) {
+            loaded.check_canary()?;
+            mark_canaries_passed([key]);
         }
-        let call = ConvCall { x: x_ptr, w: w_ptr, out: y_ptr, workspace: ws.as_ref().map_or(0, |(p, _)| *p) };
-        ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
-        // SAFETY: the stream is a live stream of the handle's context, current on this thread; the addresses are slices of that context made above with
-        // the sizes of the problem (and the workspace with what the pin needs), alive until the copy back below has waited for the stream.
-        unsafe { run_engine(handle, engine, required, stream.cu_stream(), &call) }?;
-        // SAFETY: `y` holds `y_bytes / 4` words (zero-padded), `sums` two zeroed u64, both slices of this context alive until the copy back below has
-        // waited for the stream.
-        unsafe { kernels.digest(&stream, y_ptr, y_bytes / 4, sums_ptr) }?;
     }
-    let host = stream.clone_dtoh(&sums).map_err(Error::driver("cuMemcpyDtoHAsync"))?;
-    drop((x, w, y, workspace, sums));
-    Ok(format!("{:016x}{:016x}", host[0], host[1]))
+    Ok(loaded)
+}
+
+impl LoadedConv {
+    pub(crate) fn canary(&self) -> Option<&ConvCanary> {
+        self.canary.as_ref()
+    }
+
+    pub(crate) fn canary_key(&self, canary: &ConvCanary) -> ConvCanaryKey {
+        ConvCanaryKey {
+            cu_ctx: self.context.cu_ctx() as usize,
+            sm_count: self.sm_count,
+            cudnn_version: self.cudnn_version,
+            problem: self.problem.clone(),
+            pin: self.pin.clone(),
+            sm_count_target: self.sm_count_target,
+            workspace_bytes: self.workspace_bytes,
+            seed: canary.seed,
+            digest: canary.y_digest.clone(),
+        }
+    }
+
+    pub(crate) fn canary_sizes(&self) -> CanarySizes {
+        let size = self.problem.dtype.size() as u64;
+        let x_elements: u64 = self.problem.x_dims().iter().product();
+        let w_elements: u64 = self.problem.w_dims().iter().product();
+        let y_bytes = (self.problem.y_dims().iter().product::<u64>() * size).div_ceil(4) * 4;
+        CanarySizes {
+            op0_bytes: x_elements * size,
+            op1_bytes: w_elements * size,
+            op2_bytes: 0,
+            op3_bytes: 0,
+            out_bytes: y_bytes,
+            workspace_bytes: self.required,
+        }
+    }
+
+    pub(crate) fn verify_canary_digest(&self, got: &str) -> Result<()> {
+        let Some(canary) = &self.canary else {
+            return Ok(());
+        };
+        if got != canary.y_digest {
+            let who = format!("'{}' ({})", self.stem, self.arch);
+            return Err(Error::Manifest(format!(
+                "the canary of the cuDNN convolution {who} ({}) gives y with digest {got} here, and the manifest recorded {} (seed {}): this process's \
+                 cuDNN (version {} too) or this device runs other kernels for the pin, so it is refused; export the manifest again with this cuDNN \
+                 build, or run with the build that made it",
+                self.pin.what(),
+                canary.y_digest,
+                canary.seed,
+                self.cudnn_version
+            )));
+        }
+        Ok(())
+    }
+
+    /// Enqueue this convolution's canary into a batch stream context (`slot` in `0..batch.count`).
+    #[allow(unsafe_code)]
+    pub(crate) fn enqueue_canary_in_batch(
+        &self,
+        batch: &CanaryBatchContext<'_>,
+        slot: usize,
+        seed: u64,
+        need_zero: bool,
+    ) -> Result<()> {
+        let need = self.canary_sizes();
+        let sums_ptr = batch.slot_sums_ptr(need, slot)?;
+        let ptrs = batch.ptrs();
+        let stream = batch.stream();
+        let kernels = batch.kernels();
+        let x_elements: u64 = self.problem.x_dims().iter().product();
+        let w_elements: u64 = self.problem.w_dims().iter().product();
+        // SAFETY: `batch` guarantees `stream` is of this context (current on this thread) and every scratch buffer
+        // addresses at least `need` bytes alive until `run_batch` synchronizes `stream`.
+        unsafe {
+            kernels.fill(stream, ptrs.op0, x_elements, self.problem.dtype, seed, 0)?;
+            kernels.fill(stream, ptrs.op1, w_elements, self.problem.dtype, seed, 1)?;
+            if need_zero {
+                crate::canary::memset_zero(stream, ptrs.out, need.out_bytes as usize)?;
+                if self.required > 0 {
+                    crate::canary::memset_zero(stream, ptrs.workspace.expect("ws scratch"), self.required as usize)?;
+                }
+            }
+        }
+        let call = ConvCall {
+            x: ptrs.op0,
+            w: ptrs.op1,
+            out: ptrs.out,
+            workspace: if self.required == 0 { 0 } else { ptrs.workspace.expect("ws scratch") },
+        };
+        self.context.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
+        {
+            let handle = self.engine.handle.lock();
+            // SAFETY: as above; `handle` is locked across `cudnnSetStream` + enqueue on `stream`.
+            unsafe { run_engine(&handle, self.engine.engine(), self.required, stream.cu_stream(), &call) }?;
+        }
+        // SAFETY: `ptrs.out` holds `need.out_bytes / 4` zero-padded words and `sums_ptr` holds two zeroed `u64`s.
+        unsafe { kernels.digest(stream, ptrs.out, need.out_bytes / 4, sums_ptr) }?;
+        Ok(())
+    }
+
+    /// Run this convolution's canary on a dedicated non-blocking stream and refuse another digest.
+    fn check_canary(&self) -> Result<()> {
+        let Some(canary) = &self.canary else {
+            return Ok(());
+        };
+        let mut digests = crate::canary::run_batch(&self.context, self.canary_sizes(), 1, |batch| {
+            self.enqueue_canary_in_batch(batch, 0, canary.seed, false)
+        })?;
+        let got = digests.pop().expect("one digest");
+        self.verify_canary_digest(&got)
+    }
 }
 
 /// Run a pin on `stream`: set the handle's stream, then the legacy call (given `required` bytes of workspace, the entry's whole limit, when it has
@@ -1439,25 +1586,12 @@ impl Conv {
     /// Run the entry's canary again, as the load did: on a stream of its own (never the NULL stream), under the handle's lock, refused
     /// ([`Error::Manifest`]) when the bytes differ; nothing when the entry has none.
     pub fn check_canary(&self) -> Result<()> {
-        let Some(canary) = &self.loaded.canary else {
-            return Ok(());
-        };
-        let loaded = &self.loaded;
-        let who = format!("'{}' ({})", loaded.stem, loaded.arch);
-        let handle = loaded.handle.lock();
-        let of = CanaryOf {
-            who: &who,
-            pin: &loaded.pin,
-            cudnn_version: loaded.cudnn_version,
-            problem: &loaded.problem,
-            required: loaded.required,
-        };
-        check_canary(&loaded.context, &loaded.handle, &handle, loaded.engine(), &of, canary)
+        self.loaded.check_canary()
     }
 
     /// Whether this convolution and `other` run with one cuDNN handle: every convolution loaded in one CUDA context does, from any manifest.
     pub fn shares_cudnn_handle(&self, other: &Conv) -> bool {
-        Arc::ptr_eq(&self.loaded.handle, &other.loaded.handle)
+        Arc::ptr_eq(&self.loaded.engine.handle, &other.loaded.engine.handle)
     }
 
     /// The workspace limit of the entry, the size [`Conv::alloc_workspace`] allocates.
@@ -1518,10 +1652,10 @@ impl Conv {
     /// `Conv::check_call` checks of the tensors they came from.
     #[allow(unsafe_code)]
     pub(crate) unsafe fn run(&self, stream: cudarc::driver::sys::CUstream, call: &ConvCall) -> Result<()> {
-        let handle = self.loaded.handle.lock();
+        let handle = self.loaded.engine.handle.lock();
         // SAFETY: the contract of this function; the workspace has what the pin requires (checked by `check_call`: a legacy call's is the entry's whole
         // workspace_bytes, which it is given).
-        unsafe { run_engine(&handle, self.loaded.engine(), self.loaded.required, stream, call) }
+        unsafe { run_engine(&handle, self.loaded.engine.engine(), self.loaded.required, stream, call) }
     }
 }
 
@@ -1763,5 +1897,118 @@ mod tests {
             refuse_tf32_override(Some("0".into())).unwrap_err().starts_with("NVIDIA_TF32_OVERRIDE is set (to '0')")
         );
         assert!(refuse_tf32_override(None).is_ok());
+    }
+
+    #[test]
+    fn conv_plan_key_collides_across_stems_and_distinguishes_every_semantic_field() {
+        let manifest = manifest_of("k7_dil.T646");
+        let base_entry = manifest.conv_entry("k7_dil.T646", "sm_103").unwrap().clone();
+        let base = ConvPlanKey::from_entry(CONTEXT, &base_entry);
+
+        // Differing stem and workspace_bytes MUST collide (workspace_bytes is checked per entry).
+        let mut other_stem = base_entry.clone();
+        other_stem.stem = "block4_conv.T646".to_owned();
+        other_stem.workspace_bytes = base_entry.workspace_bytes / 2;
+        assert_eq!(ConvPlanKey::from_entry(CONTEXT, &other_stem), base);
+
+        let mut set = HashSet::new();
+        assert!(set.insert(base.clone()));
+        assert!(!set.insert(ConvPlanKey::from_entry(CONTEXT, &other_stem)));
+
+        let mut variants: Vec<(&str, ConvPlanKey)> = Vec::new();
+        variants.push(("cu_ctx", ConvPlanKey::from_entry(CONTEXT + 1, &base_entry)));
+        let mut e = base_entry.clone();
+        e.sm_count += 1;
+        variants.push(("sm_count", ConvPlanKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.cudnn_version += 1;
+        variants.push(("cudnn_version", ConvPlanKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.problem.dtype = DType::Bf16;
+        variants.push(("dtype", ConvPlanKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.problem.layout = ConvLayout::Nchw;
+        variants.push(("layout", ConvPlanKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.problem.input[0] += 8;
+        variants.push(("input_shape", ConvPlanKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.problem.k *= 2;
+        variants.push(("channels_k", ConvPlanKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.problem.dilation[0] = 1;
+        variants.push(("dilation", ConvPlanKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.problem.math = ConvMath::Fma;
+        variants.push(("math", ConvPlanKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.pin = ConvPin::Legacy { algo: 0 };
+        variants.push(("pin_legacy_algo", ConvPlanKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.pin = ConvPin::Backend { engine: 0, knobs: vec![(2, 4)] };
+        variants.push(("pin_backend", ConvPlanKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.pin = ConvPin::Backend { engine: 0, knobs: vec![(2, 8)] };
+        variants.push(("pin_backend_knobs", ConvPlanKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.sm_count_target = Some(16);
+        variants.push(("sm_count_target", ConvPlanKey::from_entry(CONTEXT, &e)));
+
+        for (label, key) in variants {
+            assert_ne!(key, base, "ConvPlanKey collided when {label} differed");
+            assert!(set.insert(key), "ConvPlanKey hash/eq collided in HashSet when {label} differed");
+        }
+    }
+
+    #[test]
+    fn conv_canary_key_collides_across_stems_and_distinguishes_every_semantic_field() {
+        let manifest = manifest_of("k7_dil.T646");
+        let base_entry = manifest.conv_entry("k7_dil.T646", "sm_103").unwrap().clone();
+        let base_canary = ConvCanary { seed: 1, y_digest: "0123456789abcdef".repeat(2) };
+        let base = ConvCanaryKey::from_entry(CONTEXT, &base_entry, &base_canary);
+
+        // Differing stem MUST collide.
+        let mut other_stem = base_entry.clone();
+        other_stem.stem = "block9_conv.T646".to_owned();
+        assert_eq!(ConvCanaryKey::from_entry(CONTEXT, &other_stem, &base_canary), base);
+
+        let mut set = HashSet::new();
+        assert!(set.insert(base.clone()));
+        assert!(!set.insert(ConvCanaryKey::from_entry(CONTEXT, &other_stem, &base_canary)));
+
+        let mut variants: Vec<(&str, ConvCanaryKey)> = Vec::new();
+        variants.push(("cu_ctx", ConvCanaryKey::from_entry(CONTEXT + 1, &base_entry, &base_canary)));
+        let mut e = base_entry.clone();
+        e.sm_count += 1;
+        variants.push(("sm_count", ConvCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.cudnn_version += 1;
+        variants.push(("cudnn_version", ConvCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.problem.input[0] += 16;
+        variants.push(("problem_shape", ConvCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.problem.dtype = DType::Bf16;
+        variants.push(("problem_dtype", ConvCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.pin = ConvPin::Backend { engine: 2, knobs: vec![] };
+        variants.push(("pin", ConvCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.sm_count_target = Some(16);
+        variants.push(("sm_count_target", ConvCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.workspace_bytes /= 2;
+        variants.push(("workspace_bytes", ConvCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut c = base_canary.clone();
+        c.seed += 1;
+        variants.push(("seed", ConvCanaryKey::from_entry(CONTEXT, &base_entry, &c)));
+        let mut c = base_canary.clone();
+        c.y_digest = "fedcba9876543210".repeat(2);
+        variants.push(("digest", ConvCanaryKey::from_entry(CONTEXT, &base_entry, &c)));
+
+        for (label, key) in variants {
+            assert_ne!(key, base, "ConvCanaryKey collided when {label} differed");
+            assert!(set.insert(key), "ConvCanaryKey hash/eq collided in HashSet when {label} differed");
+        }
     }
 }

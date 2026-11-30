@@ -19,17 +19,20 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use cudarc::driver::CudaContext;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::conv::{CONV_IMPL, CachedConv, ConvEntry, RawConv};
+use crate::canary::CanarySizes;
+use crate::conv::{CONV_IMPL, CachedConv, Conv, ConvCanaryKey, ConvEntry, LoadedConv, RawConv};
 use crate::elf::{Elf, sha256_hex};
 use crate::error::{Error, PreconditionKind, Result};
 use crate::expr::{Expr, Symbols, parse_expr, parse_grid};
-use crate::gemm::CachedGemm;
+use crate::gemm::{CachedGemm, Gemm, GemmCanaryKey, LoadedGemm};
 use crate::json::{Members, PathStep, canonical, parse_strict_keeping, type_name};
-use crate::kernel::Cached;
+use crate::kernel::{Arch, Cached};
 use crate::library::{LibraryEntry, RawLibrary};
+use crate::plan::Plan;
 use crate::probes::{
     Instrument, PROBE_FIRST_ID, PROBE_FORMAT, PROBE_MAX_CAPACITY, PROBE_MAX_ID, Probe, ProbeSite, is_probe_name,
 };
@@ -806,6 +809,48 @@ impl Entry {
 /// partition of [`Manifest::with_sm_partition`], or the device's; `None` for any other kernel).
 pub(crate) type KernelKey = (usize, usize, Option<u64>);
 
+/// O(1) stem -> `[(arch, index)]` lookup index built once when a manifest is loaded.
+pub(crate) type StemIndex = HashMap<String, Vec<(String, usize)>>;
+
+fn build_stem_index<'a>(items: impl Iterator<Item = (&'a str, &'a str)>) -> StemIndex {
+    let mut index: StemIndex = HashMap::new();
+    for (i, (stem, arch)) in items.enumerate() {
+        index.entry(stem.to_owned()).or_default().push((arch.to_owned(), i));
+    }
+    index
+}
+
+fn lookup_stem_index(index: &StemIndex, stem: &str, arch: &str) -> Option<usize> {
+    index.get(stem).and_then(|list| list.iter().find(|(a, _)| a == arch).map(|(_, i)| *i))
+}
+
+/// Guard holding preloaded library handles ([`Gemm`] and [`Conv`]) alive in a [`Manifest`]'s weak caches and the
+/// process-wide finalized cuDNN plan cache while a host finishes instantiating plans or loading handles.
+#[derive(Debug, Default)]
+pub struct PreloadedEntries {
+    gemms: Vec<Gemm>,
+    convs: Vec<Conv>,
+}
+
+impl PreloadedEntries {
+    /// Total number of preloaded library entries (GEMMs and convolutions) kept alive by this guard.
+    pub fn len(&self) -> usize {
+        self.gemms.len() + self.convs.len()
+    }
+
+    /// Whether no library entries are held by this guard.
+    pub fn is_empty(&self) -> bool {
+        self.gemms.is_empty() && self.convs.is_empty()
+    }
+}
+
+/// A resolved library entry target for [`Manifest::preload_library_entries`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreloadTarget {
+    Gemm(usize),
+    Conv(usize),
+}
+
 /// The binaries of a manifest directory, verified when it is loaded.
 ///
 /// Cheap to clone: the clones share the entries and what was loaded from them (a module per context, a GEMM per context), so the plans of one
@@ -818,6 +863,9 @@ pub struct Manifest {
     pub(crate) library: Arc<Vec<LibraryEntry>>,
     /// The cuDNN convolutions of the `library` section (`impl: "cudnn.conv_fwd"`).
     pub(crate) convs: Arc<Vec<ConvEntry>>,
+    pub(crate) entry_index: Arc<StemIndex>,
+    pub(crate) library_index: Arc<StemIndex>,
+    pub(crate) conv_index: Arc<StemIndex>,
     pub(crate) kernels: Arc<Mutex<HashMap<KernelKey, Cached>>>,
     pub(crate) gemms: Arc<Mutex<HashMap<(usize, usize), CachedGemm>>>,
     pub(crate) conv_cache: Arc<Mutex<HashMap<(usize, usize), CachedConv>>>,
@@ -3327,12 +3375,18 @@ impl Manifest {
                 return Err(Error::manifest(format!("the manifest lists '{stem}' for {arch} twice")));
             }
         }
+        let entry_index = Arc::new(build_stem_index(entries.iter().map(|e| (e.stem.as_str(), e.arch.as_str()))));
+        let library_index = Arc::new(build_stem_index(library.iter().map(|e| (e.stem.as_str(), e.arch.as_str()))));
+        let conv_index = Arc::new(build_stem_index(convs.iter().map(|e| (e.stem.as_str(), e.arch.as_str()))));
         Ok(Self {
             label: label.to_owned(),
             digest,
             entries: Arc::new(entries),
             library: Arc::new(library),
             convs: Arc::new(convs),
+            entry_index,
+            library_index,
+            conv_index,
             kernels: Arc::new(Mutex::new(HashMap::new())),
             gemms: Arc::new(Mutex::new(HashMap::new())),
             conv_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -3357,7 +3411,7 @@ impl Manifest {
 
     /// The binary of `stem` for `arch` (`"sm_103"`).
     pub fn entry(&self, stem: &str, arch: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.stem == stem && e.arch == arch)
+        lookup_stem_index(&self.entry_index, stem, arch).map(|i| &self.entries[i])
     }
 
     /// Every pinned cuBLASLt GEMM of the manifest's `library` section, in file order (its cuDNN convolutions are [`Manifest::convolutions`]).
@@ -3367,7 +3421,250 @@ impl Manifest {
 
     /// The library operation of `stem` for `arch` (`"sm_103"`).
     pub fn library_entry(&self, stem: &str, arch: &str) -> Option<&LibraryEntry> {
-        self.library.iter().find(|e| e.stem == stem && e.arch == arch)
+        lookup_stem_index(&self.library_index, stem, arch).map(|i| &self.library[i])
+    }
+
+    pub(crate) fn conv_index_of(&self, stem: &str, arch: &str) -> Option<usize> {
+        lookup_stem_index(&self.conv_index, stem, arch)
+    }
+
+    pub(crate) fn library_index_of(&self, stem: &str, arch: &str) -> Option<usize> {
+        lookup_stem_index(&self.library_index, stem, arch)
+    }
+
+    /// Resolve and deduplicate `stems` (preserving first-seen order) into GEMM/Conv indices for `arch`, checking
+    /// `self.sm_partition` on each resolved entry.
+    pub(crate) fn resolve_preload_stems(&self, stems: &[&str], arch: &str) -> Result<Vec<PreloadTarget>> {
+        let mut seen: HashSet<&str> = HashSet::with_capacity(stems.len());
+        let mut targets = Vec::with_capacity(stems.len());
+        for &stem in stems {
+            if !seen.insert(stem) {
+                continue;
+            }
+            if let Some(idx) = self.conv_index_of(stem, arch) {
+                if let Some(partition) = self.sm_partition {
+                    crate::conv::partition_matches(&self.convs[idx], partition)?;
+                }
+                targets.push(PreloadTarget::Conv(idx));
+            } else if let Some(idx) = self.library_index_of(stem, arch) {
+                if let Some(partition) = self.sm_partition {
+                    crate::gemm::partition_matches(&self.library[idx], partition)?;
+                }
+                targets.push(PreloadTarget::Gemm(idx));
+            } else if self.convs.iter().any(|c| c.stem == stem || c.op == stem) {
+                let idx = self.select_conv(stem, &[], arch)?;
+                if let Some(partition) = self.sm_partition {
+                    crate::conv::partition_matches(&self.convs[idx], partition)?;
+                }
+                targets.push(PreloadTarget::Conv(idx));
+            } else {
+                let idx = self.select_library(stem, &[], arch)?;
+                if let Some(partition) = self.sm_partition {
+                    crate::gemm::partition_matches(&self.library[idx], partition)?;
+                }
+                targets.push(PreloadTarget::Gemm(idx));
+            }
+        }
+        Ok(targets)
+    }
+
+    /// Batch-load and asynchronously verify (with deduplicated batched canary execution on a single stream and
+    /// reusable scratch pool) the library entries (cuBLASLt GEMMs and cuDNN convolutions) named by `stems` on `ctx`.
+    ///
+    /// Duplicate stems are ignored (preserving first-seen order), and an empty slice returns `Ok(())` without
+    /// touching the GPU. Verified algorithm vets and passed canary keys remain cached process-wide across isomorphic
+    /// entries so subsequent [`Manifest::gemm`] and [`Manifest::conv`] calls skip redundant work.
+    pub fn preload_library_entries(&self, ctx: &Arc<CudaContext>, stems: &[&str]) -> Result<()> {
+        self.preload_library_entries_retained(ctx, stems).map(drop)
+    }
+
+    /// Like [`Manifest::preload_library_entries`], returning a [`PreloadedEntries`] guard that keeps every loaded
+    /// handle (along with shared cuBLASLt/cuDNN handles and finalized cuDNN plans) alive in this manifest's weak
+    /// caches until dropped.
+    pub fn preload_library_entries_retained(
+        &self,
+        ctx: &Arc<CudaContext>,
+        stems: &[&str],
+    ) -> Result<PreloadedEntries> {
+        if stems.is_empty() {
+            return Ok(PreloadedEntries::default());
+        }
+        let arch = Arch::of_context(ctx)?;
+        let arch_str = arch.to_string();
+        let targets = self.resolve_preload_stems(stems, &arch_str)?;
+        let cu_ctx = ctx.cu_ctx() as usize;
+
+        let mut retained_gemms: Vec<Gemm> = Vec::new();
+        let mut retained_convs: Vec<Conv> = Vec::new();
+
+        enum Uncached {
+            Gemm { index: usize, loaded: LoadedGemm, plan: Plan },
+            Conv { index: usize, loaded: LoadedConv, plan: Plan },
+        }
+        let mut uncached: Vec<Uncached> = Vec::new();
+
+        for target in targets {
+            match target {
+                PreloadTarget::Gemm(index) => {
+                    let key = (index, cu_ctx);
+                    let hit = {
+                        let cache = self.gemms.lock().unwrap_or_else(|p| p.into_inner());
+                        cache.get(&key).and_then(CachedGemm::upgrade)
+                    };
+                    if let Some(gemm) = hit {
+                        retained_gemms.push(gemm);
+                    } else {
+                        let entry = &self.library[index];
+                        let plan = Plan::for_library(entry)?;
+                        let loaded = crate::gemm::load_without_canary(entry, ctx)?;
+                        uncached.push(Uncached::Gemm { index, loaded, plan });
+                    }
+                }
+                PreloadTarget::Conv(index) => {
+                    let key = (index, cu_ctx);
+                    let hit = {
+                        let cache = self.conv_cache.lock().unwrap_or_else(|p| p.into_inner());
+                        cache.get(&key).and_then(CachedConv::upgrade)
+                    };
+                    if let Some(conv) = hit {
+                        retained_convs.push(conv);
+                    } else {
+                        let entry = &self.convs[index];
+                        let plan = Plan::for_conv(entry)?;
+                        let loaded = crate::conv::load_without_canary(entry, ctx)?;
+                        uncached.push(Uncached::Conv { index, loaded, plan });
+                    }
+                }
+            }
+        }
+
+        enum Pending {
+            Gemm { uncached_idx: usize, key: GemmCanaryKey, seed: u64 },
+            Conv { uncached_idx: usize, key: ConvCanaryKey, seed: u64 },
+        }
+        let mut pending: Vec<Pending> = Vec::new();
+        let mut batch_gemm_keys: HashSet<GemmCanaryKey> = HashSet::new();
+        let mut batch_conv_keys: HashSet<ConvCanaryKey> = HashSet::new();
+        let mut sizes = CanarySizes::default();
+
+        for (ui, item) in uncached.iter().enumerate() {
+            match item {
+                Uncached::Gemm { loaded, .. } => {
+                    if let Some(canary) = loaded.canary() {
+                        let key = loaded.canary_key(canary);
+                        if !crate::gemm::is_canary_passed(&key) && batch_gemm_keys.insert(key.clone()) {
+                            sizes.merge(loaded.canary_sizes());
+                            pending.push(Pending::Gemm { uncached_idx: ui, key, seed: canary.seed });
+                        }
+                    }
+                }
+                Uncached::Conv { loaded, .. } => {
+                    if let Some(canary) = loaded.canary() {
+                        let key = loaded.canary_key(canary);
+                        if !crate::conv::is_canary_passed(&key) && batch_conv_keys.insert(key.clone()) {
+                            sizes.merge(loaded.canary_sizes());
+                            pending.push(Pending::Conv { uncached_idx: ui, key, seed: canary.seed });
+                        }
+                    }
+                }
+            }
+        }
+
+        if !pending.is_empty() {
+            let digests = crate::canary::run_batch(ctx, sizes, pending.len(), |batch| {
+                for (slot, item) in pending.iter().enumerate() {
+                    let need_zero = slot > 0;
+                    match item {
+                        Pending::Gemm { uncached_idx, seed, .. } => {
+                            let Uncached::Gemm { loaded, .. } = &uncached[*uncached_idx] else {
+                                unreachable!("gemm pending index")
+                            };
+                            loaded.enqueue_canary_in_batch(batch, slot, *seed, need_zero)?;
+                        }
+                        Pending::Conv { uncached_idx, seed, .. } => {
+                            let Uncached::Conv { loaded, .. } = &uncached[*uncached_idx] else {
+                                unreachable!("conv pending index")
+                            };
+                            loaded.enqueue_canary_in_batch(batch, slot, *seed, need_zero)?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            for (item, got) in pending.iter().zip(&digests) {
+                match item {
+                    Pending::Gemm { uncached_idx, .. } => {
+                        let Uncached::Gemm { loaded, .. } = &uncached[*uncached_idx] else {
+                            unreachable!("gemm pending index")
+                        };
+                        loaded.verify_canary_digest(got)?;
+                    }
+                    Pending::Conv { uncached_idx, .. } => {
+                        let Uncached::Conv { loaded, .. } = &uncached[*uncached_idx] else {
+                            unreachable!("conv pending index")
+                        };
+                        loaded.verify_canary_digest(got)?;
+                    }
+                }
+            }
+            let mut passed_gemms = Vec::new();
+            let mut passed_convs = Vec::new();
+            for item in pending {
+                match item {
+                    Pending::Gemm { key, .. } => passed_gemms.push(key),
+                    Pending::Conv { key, .. } => passed_convs.push(key),
+                }
+            }
+            if !passed_gemms.is_empty() {
+                crate::gemm::mark_canaries_passed(passed_gemms);
+            }
+            if !passed_convs.is_empty() {
+                crate::conv::mark_canaries_passed(passed_convs);
+            }
+        }
+
+        if !uncached.is_empty() {
+            let mut gemm_items = Vec::new();
+            let mut conv_items = Vec::new();
+            for item in uncached {
+                match item {
+                    Uncached::Gemm { index, loaded, plan } => gemm_items.push((index, loaded, plan)),
+                    Uncached::Conv { index, loaded, plan } => conv_items.push((index, loaded, plan)),
+                }
+            }
+            if !gemm_items.is_empty() {
+                let mut cache = self.gemms.lock().unwrap_or_else(|p| p.into_inner());
+                for (index, loaded, plan) in gemm_items {
+                    let key = (index, cu_ctx);
+                    let gemm = match cache.get(&key).and_then(CachedGemm::upgrade) {
+                        Some(existing) => existing,
+                        None => {
+                            let gemm = Gemm::from_parts(Arc::new(loaded), Arc::new(plan));
+                            cache.insert(key, CachedGemm::of(&gemm));
+                            gemm
+                        }
+                    };
+                    retained_gemms.push(gemm);
+                }
+            }
+            if !conv_items.is_empty() {
+                let mut cache = self.conv_cache.lock().unwrap_or_else(|p| p.into_inner());
+                for (index, loaded, plan) in conv_items {
+                    let key = (index, cu_ctx);
+                    let conv = match cache.get(&key).and_then(CachedConv::upgrade) {
+                        Some(existing) => existing,
+                        None => {
+                            let conv = Conv::from_parts(Arc::new(loaded), Arc::new(plan));
+                            cache.insert(key, CachedConv::of(&conv));
+                            conv
+                        }
+                    };
+                    retained_convs.push(conv);
+                }
+            }
+        }
+
+        Ok(PreloadedEntries { gemms: retained_gemms, convs: retained_convs })
     }
 
     /// Refuse a manifest whose generated kernels' CUDA math functions (section 4.7) were not measured on the CUDA release `cuda` (`"13.0"`): the
@@ -3416,6 +3713,11 @@ impl Manifest {
 
     /// The index of the entry for `name` (a stem, or an operator) with exactly these bucket values on `arch`.
     pub(crate) fn select(&self, name: &str, buckets: &[(&str, u64)], arch: &str) -> Result<usize> {
+        if buckets.is_empty()
+            && let Some(idx) = lookup_stem_index(&self.entry_index, name, arch)
+        {
+            return Ok(idx);
+        }
         let items: Vec<Named<'_>> = self
             .entries
             .iter()
@@ -3436,6 +3738,11 @@ impl Manifest {
 
     /// The index of the convolution entry for `name` (a stem, or an operator) with exactly these bucket values on `arch`.
     pub(crate) fn select_conv(&self, name: &str, buckets: &[(&str, u64)], arch: &str) -> Result<usize> {
+        if buckets.is_empty()
+            && let Some(idx) = lookup_stem_index(&self.conv_index, name, arch)
+        {
+            return Ok(idx);
+        }
         let items: Vec<Named<'_>> =
             self.convs.iter().map(|e| Named { stem: &e.stem, op: &e.op, arch: &e.arch, buckets: &e.buckets }).collect();
         select_among(&self.label, "cuDNN convolution", &items, name, buckets, arch).map_err(|e| match e {
@@ -3451,6 +3758,11 @@ impl Manifest {
 
     /// The index of the library entry for `name` (a stem, or an operator) with exactly these bucket values on `arch`.
     pub(crate) fn select_library(&self, name: &str, buckets: &[(&str, u64)], arch: &str) -> Result<usize> {
+        if buckets.is_empty()
+            && let Some(idx) = lookup_stem_index(&self.library_index, name, arch)
+        {
+            return Ok(idx);
+        }
         let items: Vec<Named<'_>> = self
             .library
             .iter()
@@ -3608,4 +3920,127 @@ fn verify_cubin(
         )));
     }
     Ok(cubin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mixed_library_manifest() -> Manifest {
+        let conv_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("python_conv.json");
+        let conv_cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(conv_path).unwrap()).unwrap();
+        let conv_entry = conv_cases
+            .iter()
+            .find(|c| c["accepted"] == true && c["entry"]["stem"] == "k7_dil.T646")
+            .map(|c| c["entry"].clone())
+            .unwrap();
+        let gemm_entry = serde_json::json!({
+            "stem": "proj.M32",
+            "op": "proj",
+            "arch": "sm_103",
+            "impl": "cublaslt.gemm",
+            "abi": {
+                "params": [
+                    {"index": 0, "name": "a", "kind": "pointer", "dtype": "bf16", "access": "in", "shape": ["M", 128]},
+                    {"index": 1, "name": "b", "kind": "pointer", "dtype": "bf16", "access": "in", "shape": [64, 128]},
+                    {"index": 2, "name": "out", "kind": "pointer", "dtype": "bf16", "access": "out", "shape": ["M", 64]}
+                ]
+            },
+            "buckets": {"M": 32},
+            "dims": {"M": {"buckets": [32], "bucket": 32}},
+            "preconditions": [
+                {"kind": "pointer_alignment", "arg": "a", "index": 0, "bytes": 16},
+                {"kind": "static_size", "arg": "a", "index": 0, "axis": 1, "value": 128},
+                {"kind": "pointer_alignment", "arg": "b", "index": 1, "bytes": 16},
+                {"kind": "static_size", "arg": "b", "index": 1, "axis": 0, "value": 64},
+                {"kind": "static_size", "arg": "b", "index": 1, "axis": 1, "value": 128},
+                {"kind": "pointer_alignment", "arg": "out", "index": 2, "bytes": 16},
+                {"kind": "static_size", "arg": "out", "index": 2, "axis": 1, "value": 64},
+                {"kind": "bucket", "dim": "M", "value": 32, "buckets": [32]}
+            ],
+            "dtypes": {"a": "bf16", "b": "bf16", "out": "bf16"},
+            "compute_type": "CUBLAS_COMPUTE_32F",
+            "scale_type": "CUDA_R_32F",
+            "transa": "T",
+            "transb": "N",
+            "m": 32,
+            "n": 64,
+            "k": 128,
+            "lda": 128,
+            "ldb": 128,
+            "ldc": 64,
+            "ldd": 64,
+            "epilogue": "none",
+            "workspace_bytes": 1048576,
+            "algo": "0123456789abcdef".repeat(8),
+            "cublaslt_version": 120804,
+            "sm_count": 30,
+            "declaration_digest": "ab".repeat(32)
+        });
+        let doc = serde_json::json!({
+            "schema": 3,
+            "tilefish": "0.0.20",
+            "kernels": [],
+            "library": [gemm_entry, conv_entry]
+        });
+        Manifest::from_embedded(doc.to_string().as_bytes(), &[], Pin::TrustDirectory).unwrap()
+    }
+
+    #[test]
+    fn resolve_preload_stems_handles_empty_duplicates_and_errors() {
+        let m = mixed_library_manifest();
+        assert_eq!(m.resolve_preload_stems(&[], "sm_103").unwrap(), Vec::new());
+
+        // Duplicates are deduplicated while preserving first-seen order across GEMMs and Convs.
+        assert_eq!(
+            m.resolve_preload_stems(&["k7_dil.T646", "proj.M32", "k7_dil.T646", "proj.M32"], "sm_103").unwrap(),
+            vec![PreloadTarget::Conv(0), PreloadTarget::Gemm(0)]
+        );
+        assert_eq!(
+            m.resolve_preload_stems(&["proj.M32", "proj.M32"], "sm_103").unwrap(),
+            vec![PreloadTarget::Gemm(0)]
+        );
+
+        // Unknown stems and mismatched arches fail cleanly with Error::NoBinary.
+        assert!(matches!(m.resolve_preload_stems(&["missing"], "sm_103"), Err(Error::NoBinary(_))));
+        assert!(matches!(m.resolve_preload_stems(&["k7_dil.T646"], "sm_120"), Err(Error::NoBinary(_))));
+        assert!(matches!(m.resolve_preload_stems(&["proj.M32"], "sm_120"), Err(Error::NoBinary(_))));
+
+        // SM partition mismatch is caught during stem resolution.
+        let partitioned = m.with_sm_partition(Some(16));
+        assert!(matches!(partitioned.resolve_preload_stems(&["proj.M32"], "sm_103"), Err(Error::Manifest(_))));
+        assert!(matches!(partitioned.resolve_preload_stems(&["k7_dil.T646"], "sm_103"), Err(Error::Manifest(_))));
+        assert!(m.with_sm_partition(Some(30)).resolve_preload_stems(&["proj.M32", "k7_dil.T646"], "sm_103").is_ok());
+
+        // PreloadedEntries default guard reports empty.
+        let empty = PreloadedEntries::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+    }
+
+    #[test]
+    fn canary_sizes_merge_takes_componentwise_max() {
+        let mut s = CanarySizes::default();
+        s.merge(CanarySizes {
+            op0_bytes: 100,
+            op1_bytes: 200,
+            op2_bytes: 32,
+            op3_bytes: 0,
+            out_bytes: 64,
+            workspace_bytes: 4096,
+        });
+        s.merge(CanarySizes {
+            op0_bytes: 50,
+            op1_bytes: 400,
+            op2_bytes: 0,
+            op3_bytes: 128,
+            out_bytes: 128,
+            workspace_bytes: 1024,
+        });
+        assert_eq!(
+            (s.op0_bytes, s.op1_bytes, s.op2_bytes, s.op3_bytes, s.out_bytes, s.workspace_bytes),
+            (100, 400, 32, 128, 128, 4096)
+        );
+    }
 }

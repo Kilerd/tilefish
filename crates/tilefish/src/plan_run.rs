@@ -53,7 +53,7 @@
 //! What is not this module's: the ordering of a use of an external that is not a launch of this crate (cudarc's tracking, or the host's), as
 //! everywhere in the crate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -69,6 +69,7 @@ use crate::kernel::{Arch, Kernel};
 use crate::launch_plan::{BufferRole, LaunchPlan, PlanBuffer, StepKind, describe_values};
 use crate::manifest::{Access, ParamKind, ShapeDim};
 use crate::memory::sealed;
+use crate::par;
 use crate::plan::Prepared;
 use crate::probes::{ProbeLaunch, ProbeMeta};
 use crate::tensor::{Backing, DType, ReadTensorArg, TensorArg};
@@ -973,6 +974,19 @@ impl PlanRun {
         }
         let by_name: HashMap<String, usize> = buffers.iter().enumerate().map(|(i, b)| (b.name.clone(), i)).collect();
 
+        // -- batch-preload all unique library entries (GEMMs and convolutions) across the chosen buckets in one pass
+        // (hits cache in O(1) when PlanSet::instantiate already preloaded them; pipelines async canaries when standalone)
+        let mut lib_stems: Vec<&str> = Vec::new();
+        let mut seen_lib: HashSet<&str> = HashSet::new();
+        for &index in buckets {
+            for st in &plan.buckets()[index].steps {
+                if st.kind == StepKind::Library && seen_lib.insert(st.entry.as_str()) {
+                    lib_stems.push(st.entry.as_str());
+                }
+            }
+        }
+        let _preloaded = plan.manifest().preload_library_entries_retained(&ctx, &lib_stems)?;
+
         // -- every entry of the chosen buckets, loaded once (and its function loaded now, not inside a capture)
         let mut ops: HashMap<(bool, String), Op> = HashMap::new();
         let mut runs = Vec::with_capacity(buckets.len());
@@ -989,8 +1003,7 @@ impl PlanRun {
                         let op = match st.kind {
                             StepKind::Kernel => {
                                 let kernel = plan.manifest().kernel(&ctx, &st.entry, &[], arch)?;
-                                ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
-                                ffi::plan::load_function(kernel.function())?;
+                                kernel.ensure_loaded()?;
                                 Op::Kernel(kernel)
                             }
                             StepKind::Library if plan.manifest().conv_entry(&st.entry, plan.arch()).is_some() => {
@@ -1088,37 +1101,56 @@ impl PlanRun {
                 carried_writes,
             }),
         };
-        let mut layouts: Vec<Vec<Option<ProbeSlot>>> = Vec::with_capacity(run.inner.buckets.len());
-        let mut probe_bytes = 0u64;
-        for (k, bucket) in run.inner.buckets.iter().enumerate() {
-            let bases = bases.clone();
+        // Validate every step's address-independent preconditions across all buckets without calling
+        // `cuTensorMapEncodeTiled` on synthetic virtual addresses (real addresses are encoded at launch/capture).
+        // Parallelize across buckets for standalone multi-bucket plans; `PlanSet::instantiate` already fans out across plans.
+        let bucket_indices: Vec<usize> = (0..run.inner.buckets.len()).collect();
+        let validate_one = |k: usize| -> Result<(Vec<Option<ProbeSlot>>, u64)> {
+            let bucket = &run.inner.buckets[k];
             let ready = run
-                .ready(&Bound { bucket: k, bases, slots: Vec::new() })
+                .ready_for_validation(k, &bases)
                 .map_err(|e| in_step(e, &format!("at {}", describe_values(&plan.buckets()[bucket.index].values))))?;
+            if !probed {
+                return Ok((Vec::new(), 0));
+            }
+            // where each instrumented step records at this bucket: its CUDA grid is the bucket's (the shapes of a bucket are exact)
+            let mut offset = 0u64;
+            let mut slots = Vec::with_capacity(ready.len());
+            for r in &ready {
+                let meta = match r {
+                    Ready::Kernel(kernel, prepared) => kernel.probe_meta(prepared),
+                    _ => None,
+                };
+                slots.push(match meta {
+                    Some(meta) => {
+                        let bytes = meta.bytes().ok_or_else(|| {
+                            Error::Unsupported(format!(
+                                "the records of a step of the plan of graph '{}' do not fit 64 bits",
+                                plan.graph()
+                            ))
+                        })?;
+                        let at = offset.div_ceil(256) * 256;
+                        offset = at + bytes;
+                        Some(ProbeSlot { offset: at, bytes, meta })
+                    }
+                    None => None,
+                });
+            }
+            Ok((slots, offset))
+        };
+        let parallel_buckets = match place {
+            Place::Own(_) => true,
+            Place::Shared(arena) => arena.graphs().count() < 4,
+        };
+        let validated: Vec<(Vec<Option<ProbeSlot>>, u64)> = if parallel_buckets {
+            par::map(&bucket_indices, |&k| validate_one(k))?
+        } else {
+            bucket_indices.iter().map(|&k| validate_one(k)).collect::<Result<_>>()?
+        };
+        let mut layouts: Vec<Vec<Option<ProbeSlot>>> = Vec::with_capacity(validated.len());
+        let mut probe_bytes = 0u64;
+        for (slots, offset) in validated {
             if probed {
-                // where each instrumented step records at this bucket: its CUDA grid is the bucket's (the shapes of a bucket are exact)
-                let mut offset = 0u64;
-                let mut slots = Vec::with_capacity(ready.len());
-                for r in &ready {
-                    let meta = match r {
-                        Ready::Kernel(kernel, prepared) => kernel.probe_meta(prepared),
-                        _ => None,
-                    };
-                    slots.push(match meta {
-                        Some(meta) => {
-                            let bytes = meta.bytes().ok_or_else(|| {
-                                Error::Unsupported(format!(
-                                    "the records of a step of the plan of graph '{}' do not fit 64 bits",
-                                    plan.graph()
-                                ))
-                            })?;
-                            let at = offset.div_ceil(256) * 256;
-                            offset = at + bytes;
-                            Some(ProbeSlot { offset: at, bytes, meta })
-                        }
-                        None => None,
-                    });
-                }
                 probe_bytes = probe_bytes.max(offset);
                 layouts.push(slots);
             }
@@ -1663,6 +1695,13 @@ impl PlanRun {
         }
     }
 
+    /// Validate every step of bucket `bucket` against synthetic addresses during instantiation without calling
+    /// `cuTensorMapEncodeTiled` (every precondition, grid limit, workspace requirement, and TMA parameter is still checked).
+    fn ready_for_validation(&self, bucket: usize, bases: &[u64]) -> Result<Vec<Ready<'_>>> {
+        let steps = self.inner.buckets[bucket].steps.len();
+        (0..steps).map(|si| self.ready_step_inner(bucket, si, bases, false)).collect()
+    }
+
     /// Every step of the bound bucket checked with the addresses of the call, as a single launch is checked: the grid and the parameters of
     /// each kernel, the addresses of each GEMM. A refusal is the step's, and nothing is launched.
     fn ready(&self, bound: &Bound) -> Result<Vec<Ready<'_>>> {
@@ -1683,6 +1722,10 @@ impl PlanRun {
 
     /// Step `si` of the instantiated bucket `bucket` checked with the addresses `bases` (one per buffer), as a single launch is checked.
     fn ready_step(&self, bucket: usize, si: usize, bases: &[u64]) -> Result<Ready<'_>> {
+        self.ready_step_inner(bucket, si, bases, true)
+    }
+
+    fn ready_step_inner(&self, bucket: usize, si: usize, bases: &[u64], encode_maps: bool) -> Result<Ready<'_>> {
         let inner = &*self.inner;
         let plan = &inner.plan;
         let bucket = &inner.buckets[bucket];
@@ -1696,7 +1739,7 @@ impl PlanRun {
                 Op::Memset => "memset",
                 _ => step.stem.as_str(),
             };
-            let what = format!("step #{si} ({stem}) at {}", describe_values(&combo.values));
+            let what = || format!("step #{si} ({stem}) at {}", describe_values(&combo.values));
             let mut args: Vec<TensorArg<'_>> = Vec::with_capacity(step.args.len() + 1);
             for a in &step.args {
                 let region = ffi::plan::check_region(bases[a.buffer], region_bytes(a.buffer), inner.arena.device);
@@ -1706,7 +1749,7 @@ impl PlanRun {
                     }
                     None => TensorArg::new(region, &a.shape, a.dtype, a.access),
                 };
-                args.push(arg.map_err(|e| in_step(e, &what))?);
+                args.push(arg.map_err(|e| in_step(e, &what()))?);
             }
             Ok(match &step.op {
                 Op::Kernel(kernel) => {
@@ -1715,22 +1758,31 @@ impl PlanRun {
                         // a kernel with a global scratch: the plan's workspace is its scratch (the steps run one after the other)
                         let region = ffi::plan::check_region(bases[*w], region_bytes(*w), inner.arena.device);
                         args.push(
-                            TensorArg::new(region, shape, DType::U8, Access::InOut).map_err(|e| in_step(e, &what))?,
+                            TensorArg::new(region, shape, DType::U8, Access::InOut).map_err(|e| in_step(e, &what()))?,
                         );
                     }
-                    Ready::Kernel(kernel, Box::new(kernel.check_with(&args, &given).map_err(|e| in_step(e, &what))?))
+                    let prepared = if encode_maps {
+                        kernel.check_with(&args, &given)
+                    } else {
+                        kernel.check_without_maps(&args, &given)
+                    };
+                    Ready::Kernel(kernel, Box::new(prepared.map_err(|e| in_step(e, &what()))?))
                 }
                 Op::Gemm(gemm) => {
                     let (w, shape) = step.workspace.as_ref().expect("a library step has a workspace");
                     let region = ffi::plan::check_region(bases[*w], region_bytes(*w), inner.arena.device);
-                    args.push(TensorArg::new(region, shape, DType::U8, Access::InOut).map_err(|e| in_step(e, &what))?);
-                    Ready::Gemm(gemm, gemm.check_call(&args).map_err(|e| in_step(e, &what))?)
+                    args.push(
+                        TensorArg::new(region, shape, DType::U8, Access::InOut).map_err(|e| in_step(e, &what()))?,
+                    );
+                    Ready::Gemm(gemm, gemm.check_call(&args).map_err(|e| in_step(e, &what()))?)
                 }
                 Op::Conv(conv) => {
                     let (w, shape) = step.workspace.as_ref().expect("a library step has a workspace");
                     let region = ffi::plan::check_region(bases[*w], region_bytes(*w), inner.arena.device);
-                    args.push(TensorArg::new(region, shape, DType::U8, Access::InOut).map_err(|e| in_step(e, &what))?);
-                    Ready::Conv(conv, conv.check_call(&args).map_err(|e| in_step(e, &what))?)
+                    args.push(
+                        TensorArg::new(region, shape, DType::U8, Access::InOut).map_err(|e| in_step(e, &what()))?,
+                    );
+                    Ready::Conv(conv, conv.check_call(&args).map_err(|e| in_step(e, &what()))?)
                 }
                 Op::Copy => {
                     // the dense bytes of src into dst: each was made a tensor of its region above (so it lies inside its buffer), and the
@@ -1741,7 +1793,7 @@ impl PlanRun {
                         return Err(Error::precondition(
                             PreconditionKind::Alias,
                             Some("dst"),
-                            format!("{what}: the source and the destination of the copy overlap"),
+                            format!("{}: the source and the destination of the copy overlap", what()),
                         ));
                     }
                     Ready::Copy { src, dst, bytes }
