@@ -2392,6 +2392,9 @@ def verify(
     f = fused(gop)
     if device is None:
         device = torch.device("cuda", torch.cuda.current_device())
+    else:
+        dev_index = runtime._resolve_cuda_device_index(device, torch)
+        device = torch.device("cuda", dev_index)
     seen: "set[Any]" = set() if _verified is None else _verified
     seed_key = tuple(seeds)
     dev_key = _device_key(device, torch)
@@ -2504,6 +2507,7 @@ def verify_for_export(
     cap: int,
     verify_flag: "bool | None",
     *,
+    device: Any = None,
     _verified: "set[Any] | None" = None,
 ) -> "dict[int, Any] | None":
     """What ``export`` does: verify the fused regions of ``gop`` when the graph or the call asks for it and a CUDA device of architecture ``cap`` is
@@ -2516,13 +2520,20 @@ def verify_for_export(
         return None
     from . import runtime
 
+    dev_index: "int | None" = None
+    if device is not None:
+        dev_index = runtime._resolve_export_device(device)
+
     why = None
     try:
         torch = runtime._torch()
         if not torch.cuda.is_available():
             why = "no CUDA device"
         else:
-            have = runtime._capability(torch, torch.cuda.current_device())
+            if device is not None:
+                dev_index = runtime._resolve_cuda_device_index(device, torch)
+            idx = torch.cuda.current_device() if dev_index is None else dev_index
+            have = runtime._capability(torch, idx)
             if have != cap:
                 why = f"the device is sm_{have}, the export is for sm_{cap}"
     except TilefishRuntimeError as e:
@@ -2535,7 +2546,8 @@ def verify_for_export(
             stacklevel=3,
         )
         return {r.index: {"skipped": why} for r in [*f.fused_regions, *(h.region for h in f.hooked)]}
-    return verify(gop, combos, _verified=_verified)
+    verify_device = None if dev_index is None else torch.device("cuda", dev_index)
+    return verify(gop, combos, device=verify_device, _verified=_verified)
 
 
 __all__ = ["Fusion", "TilefishFusionError", "TilefishFusionWarning", "fusion", "fused", "planned_graph", "report", "verify"]

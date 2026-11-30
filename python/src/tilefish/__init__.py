@@ -131,15 +131,26 @@ def fusion_report(graph: GraphOp) -> dict:
     return report(graph)
 
 
-def verify_fusion(graph: GraphOp, buckets: object = None) -> dict:
-    """Run every fused region of ``graph`` of more than one op against its ops one by one, ``jit`` on torch's current CUDA device, on seeded
-    inputs with special values, at every bucket combination of its plan (``buckets=`` as for :func:`tilefish.plan`), and compare the bytes; raises
-    :class:`TilefishFusionError` at a difference. Returns the fusion report with what was checked (what ``export`` does by default)."""
+def verify_fusion(graph: GraphOp, buckets: object = None, device: object = None) -> dict:
+    """Run every fused region of ``graph`` of more than one op against its ops one by one, ``jit`` on ``device`` (default: torch's current CUDA
+    device), on seeded inputs with special values, at every bucket combination of its plan (``buckets=`` as for :func:`tilefish.plan`), and compare
+    the bytes; raises :class:`TilefishFusionError` at a difference. Returns the fusion report with what was checked (what ``export`` does by default)."""
     from ._fusion import report, verify
     from ._plan import plan as make_plan
 
     combos = make_plan(graph, buckets).buckets()
-    return report(graph, verify(graph, combos))
+    return report(graph, verify(graph, combos, device=device))
+
+
+def runtime_info(device: object = None, arch: "int | str | None" = None) -> dict:
+    """Return a JSON-serializable summary of tilefish runtime versions, toolchain resolution, and CUDA device info.
+
+    Preloads PyTorch's CUDA libraries (if present) before querying cuBLASLt and cuDNN versions so calling this
+    never causes dual-loading. Works on CPU-only machines without raising.
+    """
+    from ._native_runtime import runtime_info as _runtime_info
+
+    return _runtime_info(device=device, arch=arch)
 
 
 def advise(directory: "str | object", graph: "str | None" = None, **kwargs: object) -> object:
@@ -305,6 +316,7 @@ __all__ = [
     "rcp",
     "rsqrt",
     "run",
+    "runtime_info",
     "sass",
     "scatter_rows",
     "silu",

@@ -600,3 +600,79 @@ def instantiate_plan_set(
     with torch.cuda.device(device_index):
         stream = int(torch.cuda.current_stream(device_index).cuda_stream)
         return native_set.instantiate(ctx, stream, list(names))
+
+
+# -- public runtime diagnostics ----------------------------------------------------------------------------
+
+
+def runtime_info(device: Any = None, arch: "int | str | None" = None) -> "dict[str, Any]":
+    """Return a JSON-serializable summary of tilefish runtime versions, toolchain resolution, and CUDA device info.
+
+    Always calls :func:`preload_torch_cuda_libs` before querying cuBLASLt/cuDNN versions so inspecting runtime info
+    never dual-loads a second copy of ``libcublasLt`` or ``libcudnn``. Works cleanly on CPU-only machines (no CUDA
+    driver, no torch, no triton), reporting ``cuda_driver_available=False`` and ``device=None``.
+    """
+    from . import __version__, _build, _lock, _plan, _ptxas, runtime
+    from .errors import TilefishBuildError
+
+    torch_mod = sys.modules.get("torch")
+    torch_cuda = None
+    if torch_mod is not None:
+        try:
+            if torch_mod.cuda.is_available():
+                torch_cuda = torch_mod
+        except Exception:  # noqa: BLE001
+            torch_cuda = None
+
+    if device is None:
+        dev_idx = int(torch_cuda.cuda.current_device()) if torch_cuda is not None else 0
+    else:
+        resolved = runtime._resolve_cuda_device_index(device, torch_cuda)
+        assert resolved is not None
+        dev_idx = resolved
+
+    driver_avail = bool(_native.driver_available())
+    dev_info: "dict[str, Any] | None" = None
+    if driver_avail:
+        raw_info = _native.device_info(dev_idx)
+        if raw_info is not None:
+            dev_arch, sm_count, dev_name = raw_info
+            dev_info = {
+                "index": int(dev_idx),
+                "arch": str(dev_arch),
+                "sm_count": int(sm_count) if sm_count is not None else None,
+                "name": str(dev_name) if dev_name is not None else None,
+            }
+
+    try:
+        preload_torch_cuda_libs(cublaslt=True, cudnn=True)
+    except TilefishRuntimeError:
+        pass
+    cublaslt_ver = _native.cublaslt_version()
+    cudnn_ver = _native.cudnn_version()
+
+    resolved_arch: "int | str | None" = arch
+    if resolved_arch is None and dev_info is not None:
+        resolved_arch = dev_info["arch"]
+    ptxas_path = _ptxas.resolve_ptxas(resolved_arch)
+    ptxas_ver: "str | None" = None
+    if ptxas_path:
+        try:
+            ptxas_ver = _build._ptxas_version(str(ptxas_path))
+        except TilefishBuildError:
+            ptxas_ver = None
+
+    return {
+        "tilefish_version": str(__version__),
+        "cuda_driver_available": driver_avail,
+        "cublaslt_version": int(cublaslt_ver) if cublaslt_ver is not None else None,
+        "cudnn_version": int(cudnn_ver) if cudnn_ver is not None else None,
+        "ptxas_path": str(ptxas_path) if ptxas_path else None,
+        "ptxas_version": ptxas_ver,
+        "device": dev_info,
+        "manifest_schema": int(_build.MANIFEST_SCHEMA),
+        "plan_schema": str(_plan.PLAN_SCHEMA),
+        "plan_set_schema": str(_plan.PLAN_SET_SCHEMA),
+        "lock_schema": str(_lock.LOCK_SCHEMA),
+        "compiler_recipe": int(_lock.COMPILER_RECIPE),
+    }

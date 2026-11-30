@@ -190,9 +190,18 @@ def test_a_string_literal_cannot_be_ended_or_escaped_from_inside():
 def test_names_that_clash_with_cpp_or_the_generated_code_are_renamed(fake_manifest, tmp_path):
     from test_rust_host import edited, param
 
-    for name, renamed in [("class", "class_"), ("stream", "stream_"), ("tilefish", "tilefish_"), ("kernel_", "kernel_arg"), ("errno", "errno_"), ("x", "x")]:
+    for name, renamed in [
+        ("class", "class_"),
+        ("stream", "stream_"),
+        ("tilefish", "tilefish_"),
+        ("kernel_", "kernel_arg"),
+        ("errno", "errno_"),
+        ("x", "x"),
+        ("a__scale", "a_scale"),
+        ("w__global_scale", "w_global_scale"),
+    ]:
         assert cpp._cpp_ident(name, "t") == renamed
-    for reserved in ("_X", "a__b", "__x", "_"):
+    for reserved in ("_X", "a__b", "__x", "_", "__scale", "__global_scale", "a___scale", "a___global_scale", "_X__scale", "__x__scale", "a__b__scale"):
         with pytest.raises(TilefishManifestError, match="C\\+\\+ reserves"):
             cpp._cpp_ident(reserved, "t")
     assert cpp._class_name("M") == "MOp" and cpp._class_name("STEM") == "STEMOp" and cpp._class_name("Scale") == "Scale"
@@ -484,6 +493,47 @@ def test_the_headers_compile_against_tilefish_hpp(tmp_path, fake_manifest):
     main = out / "all.cpp"
     main.write_text("".join(f'#include "{name}"\n' for name in headers) + "int main() { return 0; }\n")
     compile_syntax([main, out / "fakes_embedded.cpp", out / "library_embedded.cpp"], [out])
+
+
+def test_paired_scale_suffixes_in_cpp_launchers_and_plan_runners(tmp_path):
+    """Tilefish's paired buffer suffixes (``__scale``, ``__global_scale``) become ``_scale`` / ``_global_scale`` in C++ identifiers while
+    ``render_plan`` still passes the exact original buffer name to ``tilefish::Named``."""
+    from test_rust_host_schema3 import pins
+    from tilefish import MXFP8, NVFP4
+
+    M = Dim("M", buckets=[64])
+    mx8 = MXFP8.with_layout("cublaslt_128x4")
+
+    @tilefish.library("cpp_scaled_mm", acc=f32, impl="cublaslt.scaled_gemm")
+    def cpp_scaled_mm(a: Tensor[M, 128, mx8], b: Tensor[256, 128, mx8]) -> Tensor[M, 256, bf16]: ...
+
+    manifest = schema3(tmp_path / "scaled_m", (), pins(cpp_scaled_mm, arch="sm_103"))
+    source = cpp.render(manifest, ops=[cpp_scaled_mm])
+    body = class_body(source, "CppScaledMmM64")
+    params = launch_params(body)
+    assert "const tilefish::TensorRef<tilefish::E4m3>& a" in params
+    assert "const tilefish::TensorRef<tilefish::U8>& a_scale" in params
+    assert "const tilefish::TensorRef<tilefish::E4m3>& b" in params
+    assert "const tilefish::TensorRef<tilefish::U8>& b_scale" in params
+    assert "A_SCALE_SHAPE" in body and "B_SCALE_SHAPE" in body
+    assert "gemm_.launch(stream, {a, a_scale, b, b_scale, out, workspace});" in body
+
+    # Plan runner with both __scale and __global_scale paired buffers: C++ struct uses _scale / _global_scale, Named keeps original __scale / __global_scale.
+    @tilefish.extern(triton="q:nvfp4_use", grid=lambda M: (M,))
+    def nvfp4_use(x: Tensor[M, 128, bf16], w: Tensor[256, 128, NVFP4], y: Out[Tensor[M, 256, bf16]]): ...
+
+    @tilefish.graph(inputs=("x",), weights=("w",), outputs=("y",))
+    def nvfp4_graph(x: Tensor[M, 128, bf16], w: Tensor[256, 128, NVFP4]) -> Tensor[M, 256, bf16]:
+        return nvfp4_use(x, w)
+
+    import plan_fakes
+
+    exported = plan_fakes.export(tilefish.plan(nvfp4_graph), tmp_path / "nvfp4_plan")
+    plan_hpp = cpp.render_plan(exported)
+    assert "tilefish::TensorRef<tilefish::E4m3> w_scale;" in plan_hpp
+    assert "tilefish::TensorRef<tilefish::F32> w_global_scale;" in plan_hpp
+    assert 'tilefish::Named{"w__scale", e.w_scale}' in plan_hpp
+    assert 'tilefish::Named{"w__global_scale", e.w_global_scale}' in plan_hpp
 
 
 @needs_cxx

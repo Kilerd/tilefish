@@ -79,10 +79,24 @@ def _cpp_str(text: Any) -> str:
     return '"' + text + '"'
 
 
+_PAIRED_SUFFIXES = (("__global_scale", "_global_scale"), ("__scale", "_scale"))
+
+
+def _is_cpp_reserved_ident(name: str) -> bool:
+    return (name.startswith("_") and (len(name) == 1 or name[1].isupper() or name[1] == "_")) or "__" in name
+
+
 def _cpp_ident(name: str, who: str) -> str:
     """The C++ name of a parameter or member: a keyword or a reserved name gets ``_`` after it (``arg`` after one that ends with ``_``); a name that
-    C++ reserves for the implementation (``_X``, ``__``) is refused."""
-    if name.startswith("_") and (len(name) == 1 or name[1].isupper() or name[1] == "_") or "__" in name:
+    C++ reserves for the implementation (``_X``, ``__``) is refused, except tilefish's paired buffer suffixes (``__scale``, ``__global_scale``) on a
+    valid stem, which map to ``_scale`` and ``_global_scale``."""
+    for suffix, replacement in _PAIRED_SUFFIXES:
+        if name.endswith(suffix):
+            stem = name[: -len(suffix)]
+            if stem and not stem.endswith("_") and not _is_cpp_reserved_ident(stem):
+                name = stem + replacement
+                break
+    if _is_cpp_reserved_ident(name):
         raise TilefishManifestError(f"cannot write C++ launchers for {who}: '{name}' is an identifier C++ reserves for the implementation")
     if name in _CPP_KEYWORDS or name in _CPP_RESERVED:
         return name + ("arg" if name.endswith("_") else "_")
