@@ -1,0 +1,53 @@
+# Run Rust lint/tests (`tilefish`, `tilefish-capi`, `tilefish-py`) and the Python CPU test suite
+# on pull requests targeting `main` and pushes to `main`.
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy tilefish and tilefish-capi (default features)
+        run: cargo clippy -p tilefish -p tilefish-capi --all-targets -- -D warnings
+      - name: Clippy tilefish (cuda-12040)
+        run: cargo clippy -p tilefish --no-default-features --features cuda-12040 -- -D warnings
+      - name: Clippy tilefish (cuda-13020)
+        run: cargo clippy -p tilefish --no-default-features --features cuda-13020 -- -D warnings
+      - name: Clippy tilefish-py (extension-module)
+        run: cargo clippy -p tilefish-py --features extension-module --lib -- -D warnings
+      - name: Test tilefish and tilefish-capi
+        run: cargo test -p tilefish -p tilefish-capi --quiet
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install build and test tools
+        run: python -m pip install "maturin>=1.8,<2.0" "pytest>=8"
+      - name: Build native extension and install tilefish
+        run: python -m pip install --no-build-isolation --no-deps -e python
+      - name: Run Python CPU test suite
+        working-directory: python
+        run: pytest -m "not gpu" -q
