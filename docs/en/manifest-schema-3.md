@@ -1635,8 +1635,10 @@ a capture holds them in the kernel node.
   9.3) into `LibraryEntry::sm_count_target`, set on the descriptor of the check and of every launch, and checked against the partition a host gives
   (`Manifest::with_sm_partition`). The check runs once at
   load, not at every launch (the problem of an entry is fixed); the descriptors of a call are made and destroyed in the call.
-* The process must map the same cuBLASLt build that chose the pin (cudarc tries `libcublasLt.so` and then `.so.<major>`, `.so.12`, ...; on a machine whose torch
-  ships its own cuBLASLt, put that directory on `LD_LIBRARY_PATH`): a different build is refused by the version check, and by nothing else.
+* The process must map the same cuBLASLt build that chose the pin (on Unix, `tilefish` resolves `libcublasLt` via explicit `preload_cuda_lib` handles,
+  `RTLD_DEFAULT`, already-mapped versioned SONAMEs via `RTLD_NOLOAD`, and then versioned-first `dlopen`, so a process that already mapped PyTorch's
+  `libcublasLt.so.13` / `.so.12` reuses it without dual-loading; in a standalone Rust/C++ process whose cuBLASLt lives in a torch wheel, put that
+  directory on `LD_LIBRARY_PATH` or call `preload_cuda_lib`): a different build is refused by the version check, and by nothing else.
 * **The workspace is the caller's**, the last tensor of a launch: a `TensorMut<U8>` (cudarc slice or region) of at least `Gemm::workspace_required()` bytes (the
   algorithm's need, at most `workspace_bytes`; `workspace_bytes` is what Python provides and what `Gemm::alloc_workspace` allocates), 256-byte aligned,
   overlapping no operand. Nothing is allocated in a launch, so a launch can be captured. Two launches that share a workspace are ordered by cudarc's write tracking

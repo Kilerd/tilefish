@@ -70,6 +70,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import math
 import json
 import os
@@ -2687,13 +2688,20 @@ def _build_callees(
     return built, pinned, traces
 
 
-def _verify_fusion(graph: GraphOp, p: Plan, cap: int, verify: "bool | None") -> "dict[int, Any] | None":
+def _verify_fusion(
+    graph: GraphOp,
+    p: Plan,
+    cap: int,
+    verify: "bool | None",
+    *,
+    _verified: "set[Any] | None" = None,
+) -> "dict[int, Any] | None":
     """The export-time check of a graph's fused regions against their unfused composition, at every bucket of its plan (:mod:`tilefish._fusion`)."""
     from . import _fusion
 
     if verify is not None and not isinstance(verify, bool):
         raise TilefishRuntimeError(f"verify= is True, False or None (the graph's tilefish.fusion(verify=...)), got {verify!r}")
-    return _fusion.verify_for_export(graph, p.buckets(), cap, verify)
+    return _fusion.verify_for_export(graph, p.buckets(), cap, verify, _verified=_verified)
 
 
 def _write_fusion_report(graph: GraphOp, directory: Any, checked: "dict[int, Any] | None") -> None:
@@ -2813,7 +2821,14 @@ def export_graphs(
     else:
         cap = parse_arch(arch)
     if lock is None:
-        checked = {p.name: _verify_fusion(p.graph, p, cap, verify) for p in plans}
+        seen: "set[Any]" = set()
+        params = inspect.signature(_verify_fusion).parameters
+        accepts_verified = "_verified" in params or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+        with _ir.frontend_scope():
+            if accepts_verified:
+                checked = {p.name: _verify_fusion(p.graph, p, cap, verify, _verified=seen) for p in plans}
+            else:
+                checked = {p.name: _verify_fusion(p.graph, p, cap, verify) for p in plans}
     else:
         checked = {p.name: _lock.locked_fusion(p.graph, verify, lock) for p in plans}
     callees: "dict[str, Any]" = {}

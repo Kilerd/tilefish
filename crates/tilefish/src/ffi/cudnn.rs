@@ -1,17 +1,19 @@
-//! cuDNN through cudarc's `cudnn::sys`: what one pinned convolution needs, as safe items over the `unsafe` calls.
+//! cuDNN through `cudarc::cudnn::sys` types and `crate::ffi::dl`'s dynamic loader: what one pinned convolution needs, as safe items
+//! over the `unsafe` calls.
 //!
 //! cudarc's safe `cudnn` layer chooses its own algorithm and has no backend engine configurations, so this crate calls the library the way
 //! Python's `_cudnn.py` does: the legacy descriptors of a problem (`cudnnSetTensorNdDescriptorEx`, `cudnnSetFilterNdDescriptor`,
 //! `cudnnSetConvolutionNdDescriptor`, ...), `cudnnGetConvolutionForwardAlgorithm_v7`, `cudnnGetConvolutionForwardWorkspaceSize` and
 //! `cudnnConvolutionForward`; and the backend descriptors (tensors, the convolution, its operation and operation graph, an engine of a global
-//! index, knob choices, an engine configuration, an execution plan, a variant pack) and `cudnnBackendExecute`. Every `unsafe` call is in this file,
-//! with the reason it is sound beside it; what is decided with the answers (the vetting, the order of the calls) is `crate::conv`, which has no
-//! `unsafe`.
+//! index, knob choices, an engine configuration, an execution plan, a variant pack) and `cudnnBackendExecute`. Every `unsafe` call is in this file
+//! (and `crate::ffi::dl`), with the reason it is sound beside it; what is decided with the answers (the vetting, the order of the calls) is
+//! `crate::conv`, which has no `unsafe`.
 //!
-//! The library is cudarc's dynamically loaded `libcudnn`: it is opened when the first function of it is called, and cudarc **panics** when it is
-//! missing, so every entry point here is behind [`available`], which the callers check first. An enum that cuDNN writes (a status of a heuristic
-//! answer, a numerical note, a knob type) is read as an integer, never as a Rust enum, so a value this crate does not know is a number, not
-//! undefined behavior.
+//! On Unix, symbols are resolved through `crate::ffi::dl` (preferring an explicitly preloaded handle, `RTLD_DEFAULT`, or `RTLD_NOLOAD`
+//! before touching disk) so a process that already mapped a wheel's `libcudnn.so.9` never dual-loads a system `libcudnn.so`.
+//! On non-Unix targets, calls delegate to `cudarc::cudnn::sys`. Every entry point here is behind [`available`], which callers check first.
+//! An enum that cuDNN writes (a status of a heuristic answer, a numerical note, a knob type) is read as an integer, never as a Rust enum,
+//! so a value this crate does not know is a number, not undefined behavior.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -22,6 +24,615 @@ use cudarc::driver::CudaContext;
 use crate::conv::{ConvLayout, ConvMath, ConvProblem};
 use crate::error::{Error, Result};
 use crate::tensor::DType;
+
+#[allow(unsafe_code)]
+mod raw {
+    use std::ffi::{c_int, c_void};
+    #[cfg(unix)]
+    use std::sync::{Mutex, OnceLock};
+
+    use cudarc::cudnn::sys;
+
+    #[cfg(unix)]
+    use crate::ffi::dl::{load_sym, resolve_cudnn_handle};
+
+    #[cfg(unix)]
+    struct Syms {
+        get_version: unsafe extern "C" fn() -> usize,
+        create: unsafe extern "C" fn(*mut sys::cudnnHandle_t) -> sys::cudnnStatus_t,
+        destroy: unsafe extern "C" fn(sys::cudnnHandle_t) -> sys::cudnnStatus_t,
+        set_stream: unsafe extern "C" fn(sys::cudnnHandle_t, sys::cudaStream_t) -> sys::cudnnStatus_t,
+        create_tensor_descriptor: unsafe extern "C" fn(*mut sys::cudnnTensorDescriptor_t) -> sys::cudnnStatus_t,
+        set_tensor_nd_descriptor_ex: unsafe extern "C" fn(
+            sys::cudnnTensorDescriptor_t,
+            sys::cudnnTensorFormat_t,
+            sys::cudnnDataType_t,
+            c_int,
+            *const c_int,
+        ) -> sys::cudnnStatus_t,
+        destroy_tensor_descriptor: unsafe extern "C" fn(sys::cudnnTensorDescriptor_t) -> sys::cudnnStatus_t,
+        create_filter_descriptor: unsafe extern "C" fn(*mut sys::cudnnFilterDescriptor_t) -> sys::cudnnStatus_t,
+        set_filter_nd_descriptor: unsafe extern "C" fn(
+            sys::cudnnFilterDescriptor_t,
+            sys::cudnnDataType_t,
+            sys::cudnnTensorFormat_t,
+            c_int,
+            *const c_int,
+        ) -> sys::cudnnStatus_t,
+        destroy_filter_descriptor: unsafe extern "C" fn(sys::cudnnFilterDescriptor_t) -> sys::cudnnStatus_t,
+        create_convolution_descriptor:
+            unsafe extern "C" fn(*mut sys::cudnnConvolutionDescriptor_t) -> sys::cudnnStatus_t,
+        set_convolution_nd_descriptor: unsafe extern "C" fn(
+            sys::cudnnConvolutionDescriptor_t,
+            c_int,
+            *const c_int,
+            *const c_int,
+            *const c_int,
+            sys::cudnnConvolutionMode_t,
+            sys::cudnnDataType_t,
+        ) -> sys::cudnnStatus_t,
+        set_convolution_group_count:
+            unsafe extern "C" fn(sys::cudnnConvolutionDescriptor_t, c_int) -> sys::cudnnStatus_t,
+        set_convolution_math_type:
+            unsafe extern "C" fn(sys::cudnnConvolutionDescriptor_t, sys::cudnnMathType_t) -> sys::cudnnStatus_t,
+        destroy_convolution_descriptor: unsafe extern "C" fn(sys::cudnnConvolutionDescriptor_t) -> sys::cudnnStatus_t,
+        get_convolution_forward_algorithm_max_count:
+            unsafe extern "C" fn(sys::cudnnHandle_t, *mut c_int) -> sys::cudnnStatus_t,
+        get_convolution_forward_algorithm_v7: unsafe extern "C" fn(
+            sys::cudnnHandle_t,
+            sys::cudnnTensorDescriptor_t,
+            sys::cudnnFilterDescriptor_t,
+            sys::cudnnConvolutionDescriptor_t,
+            sys::cudnnTensorDescriptor_t,
+            c_int,
+            *mut c_int,
+            *mut sys::cudnnConvolutionFwdAlgoPerf_t,
+        ) -> sys::cudnnStatus_t,
+        get_convolution_forward_workspace_size: unsafe extern "C" fn(
+            sys::cudnnHandle_t,
+            sys::cudnnTensorDescriptor_t,
+            sys::cudnnFilterDescriptor_t,
+            sys::cudnnConvolutionDescriptor_t,
+            sys::cudnnTensorDescriptor_t,
+            sys::cudnnConvolutionFwdAlgo_t,
+            *mut usize,
+        ) -> sys::cudnnStatus_t,
+        convolution_forward: unsafe extern "C" fn(
+            sys::cudnnHandle_t,
+            *const c_void,
+            sys::cudnnTensorDescriptor_t,
+            *const c_void,
+            sys::cudnnFilterDescriptor_t,
+            *const c_void,
+            sys::cudnnConvolutionDescriptor_t,
+            sys::cudnnConvolutionFwdAlgo_t,
+            *mut c_void,
+            usize,
+            *const c_void,
+            sys::cudnnTensorDescriptor_t,
+            *mut c_void,
+        ) -> sys::cudnnStatus_t,
+        backend_create_descriptor: unsafe extern "C" fn(
+            sys::cudnnBackendDescriptorType_t,
+            *mut sys::cudnnBackendDescriptor_t,
+        ) -> sys::cudnnStatus_t,
+        backend_destroy_descriptor: unsafe extern "C" fn(sys::cudnnBackendDescriptor_t) -> sys::cudnnStatus_t,
+        backend_set_attribute: unsafe extern "C" fn(
+            sys::cudnnBackendDescriptor_t,
+            sys::cudnnBackendAttributeName_t,
+            sys::cudnnBackendAttributeType_t,
+            i64,
+            *const c_void,
+        ) -> sys::cudnnStatus_t,
+        backend_get_attribute: unsafe extern "C" fn(
+            sys::cudnnBackendDescriptor_t,
+            sys::cudnnBackendAttributeName_t,
+            sys::cudnnBackendAttributeType_t,
+            i64,
+            *mut i64,
+            *mut c_void,
+        ) -> sys::cudnnStatus_t,
+        backend_finalize: unsafe extern "C" fn(sys::cudnnBackendDescriptor_t) -> sys::cudnnStatus_t,
+        backend_execute: unsafe extern "C" fn(
+            sys::cudnnHandle_t,
+            sys::cudnnBackendDescriptor_t,
+            sys::cudnnBackendDescriptor_t,
+        ) -> sys::cudnnStatus_t,
+    }
+
+    #[cfg(unix)]
+    static SYMS: OnceLock<Syms> = OnceLock::new();
+    #[cfg(unix)]
+    static SYMS_INIT: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    fn resolve() -> Option<Syms> {
+        let h = resolve_cudnn_handle()?;
+        Some(Syms {
+            get_version: load_sym!(h, c"cudnnGetVersion", unsafe extern "C" fn() -> usize),
+            create: load_sym!(h, c"cudnnCreate", unsafe extern "C" fn(*mut sys::cudnnHandle_t) -> sys::cudnnStatus_t),
+            destroy: load_sym!(h, c"cudnnDestroy", unsafe extern "C" fn(sys::cudnnHandle_t) -> sys::cudnnStatus_t),
+            set_stream: load_sym!(
+                h,
+                c"cudnnSetStream",
+                unsafe extern "C" fn(sys::cudnnHandle_t, sys::cudaStream_t) -> sys::cudnnStatus_t
+            ),
+            create_tensor_descriptor: load_sym!(
+                h,
+                c"cudnnCreateTensorDescriptor",
+                unsafe extern "C" fn(*mut sys::cudnnTensorDescriptor_t) -> sys::cudnnStatus_t
+            ),
+            set_tensor_nd_descriptor_ex: load_sym!(
+                h,
+                c"cudnnSetTensorNdDescriptorEx",
+                unsafe extern "C" fn(
+                    sys::cudnnTensorDescriptor_t,
+                    sys::cudnnTensorFormat_t,
+                    sys::cudnnDataType_t,
+                    c_int,
+                    *const c_int,
+                ) -> sys::cudnnStatus_t
+            ),
+            destroy_tensor_descriptor: load_sym!(
+                h,
+                c"cudnnDestroyTensorDescriptor",
+                unsafe extern "C" fn(sys::cudnnTensorDescriptor_t) -> sys::cudnnStatus_t
+            ),
+            create_filter_descriptor: load_sym!(
+                h,
+                c"cudnnCreateFilterDescriptor",
+                unsafe extern "C" fn(*mut sys::cudnnFilterDescriptor_t) -> sys::cudnnStatus_t
+            ),
+            set_filter_nd_descriptor: load_sym!(
+                h,
+                c"cudnnSetFilterNdDescriptor",
+                unsafe extern "C" fn(
+                    sys::cudnnFilterDescriptor_t,
+                    sys::cudnnDataType_t,
+                    sys::cudnnTensorFormat_t,
+                    c_int,
+                    *const c_int,
+                ) -> sys::cudnnStatus_t
+            ),
+            destroy_filter_descriptor: load_sym!(
+                h,
+                c"cudnnDestroyFilterDescriptor",
+                unsafe extern "C" fn(sys::cudnnFilterDescriptor_t) -> sys::cudnnStatus_t
+            ),
+            create_convolution_descriptor: load_sym!(
+                h,
+                c"cudnnCreateConvolutionDescriptor",
+                unsafe extern "C" fn(*mut sys::cudnnConvolutionDescriptor_t) -> sys::cudnnStatus_t
+            ),
+            set_convolution_nd_descriptor: load_sym!(
+                h,
+                c"cudnnSetConvolutionNdDescriptor",
+                unsafe extern "C" fn(
+                    sys::cudnnConvolutionDescriptor_t,
+                    c_int,
+                    *const c_int,
+                    *const c_int,
+                    *const c_int,
+                    sys::cudnnConvolutionMode_t,
+                    sys::cudnnDataType_t,
+                ) -> sys::cudnnStatus_t
+            ),
+            set_convolution_group_count: load_sym!(
+                h,
+                c"cudnnSetConvolutionGroupCount",
+                unsafe extern "C" fn(sys::cudnnConvolutionDescriptor_t, c_int) -> sys::cudnnStatus_t
+            ),
+            set_convolution_math_type: load_sym!(
+                h,
+                c"cudnnSetConvolutionMathType",
+                unsafe extern "C" fn(sys::cudnnConvolutionDescriptor_t, sys::cudnnMathType_t) -> sys::cudnnStatus_t
+            ),
+            destroy_convolution_descriptor: load_sym!(
+                h,
+                c"cudnnDestroyConvolutionDescriptor",
+                unsafe extern "C" fn(sys::cudnnConvolutionDescriptor_t) -> sys::cudnnStatus_t
+            ),
+            get_convolution_forward_algorithm_max_count: load_sym!(
+                h,
+                c"cudnnGetConvolutionForwardAlgorithmMaxCount",
+                unsafe extern "C" fn(sys::cudnnHandle_t, *mut c_int) -> sys::cudnnStatus_t
+            ),
+            get_convolution_forward_algorithm_v7: load_sym!(
+                h,
+                c"cudnnGetConvolutionForwardAlgorithm_v7",
+                unsafe extern "C" fn(
+                    sys::cudnnHandle_t,
+                    sys::cudnnTensorDescriptor_t,
+                    sys::cudnnFilterDescriptor_t,
+                    sys::cudnnConvolutionDescriptor_t,
+                    sys::cudnnTensorDescriptor_t,
+                    c_int,
+                    *mut c_int,
+                    *mut sys::cudnnConvolutionFwdAlgoPerf_t,
+                ) -> sys::cudnnStatus_t
+            ),
+            get_convolution_forward_workspace_size: load_sym!(
+                h,
+                c"cudnnGetConvolutionForwardWorkspaceSize",
+                unsafe extern "C" fn(
+                    sys::cudnnHandle_t,
+                    sys::cudnnTensorDescriptor_t,
+                    sys::cudnnFilterDescriptor_t,
+                    sys::cudnnConvolutionDescriptor_t,
+                    sys::cudnnTensorDescriptor_t,
+                    sys::cudnnConvolutionFwdAlgo_t,
+                    *mut usize,
+                ) -> sys::cudnnStatus_t
+            ),
+            convolution_forward: load_sym!(
+                h,
+                c"cudnnConvolutionForward",
+                unsafe extern "C" fn(
+                    sys::cudnnHandle_t,
+                    *const c_void,
+                    sys::cudnnTensorDescriptor_t,
+                    *const c_void,
+                    sys::cudnnFilterDescriptor_t,
+                    *const c_void,
+                    sys::cudnnConvolutionDescriptor_t,
+                    sys::cudnnConvolutionFwdAlgo_t,
+                    *mut c_void,
+                    usize,
+                    *const c_void,
+                    sys::cudnnTensorDescriptor_t,
+                    *mut c_void,
+                ) -> sys::cudnnStatus_t
+            ),
+            backend_create_descriptor: load_sym!(
+                h,
+                c"cudnnBackendCreateDescriptor",
+                unsafe extern "C" fn(
+                    sys::cudnnBackendDescriptorType_t,
+                    *mut sys::cudnnBackendDescriptor_t,
+                ) -> sys::cudnnStatus_t
+            ),
+            backend_destroy_descriptor: load_sym!(
+                h,
+                c"cudnnBackendDestroyDescriptor",
+                unsafe extern "C" fn(sys::cudnnBackendDescriptor_t) -> sys::cudnnStatus_t
+            ),
+            backend_set_attribute: load_sym!(
+                h,
+                c"cudnnBackendSetAttribute",
+                unsafe extern "C" fn(
+                    sys::cudnnBackendDescriptor_t,
+                    sys::cudnnBackendAttributeName_t,
+                    sys::cudnnBackendAttributeType_t,
+                    i64,
+                    *const c_void,
+                ) -> sys::cudnnStatus_t
+            ),
+            backend_get_attribute: load_sym!(
+                h,
+                c"cudnnBackendGetAttribute",
+                unsafe extern "C" fn(
+                    sys::cudnnBackendDescriptor_t,
+                    sys::cudnnBackendAttributeName_t,
+                    sys::cudnnBackendAttributeType_t,
+                    i64,
+                    *mut i64,
+                    *mut c_void,
+                ) -> sys::cudnnStatus_t
+            ),
+            backend_finalize: load_sym!(
+                h,
+                c"cudnnBackendFinalize",
+                unsafe extern "C" fn(sys::cudnnBackendDescriptor_t) -> sys::cudnnStatus_t
+            ),
+            backend_execute: load_sym!(
+                h,
+                c"cudnnBackendExecute",
+                unsafe extern "C" fn(
+                    sys::cudnnHandle_t,
+                    sys::cudnnBackendDescriptor_t,
+                    sys::cudnnBackendDescriptor_t,
+                ) -> sys::cudnnStatus_t
+            ),
+        })
+    }
+
+    #[cfg(unix)]
+    fn syms() -> Option<&'static Syms> {
+        if let Some(s) = SYMS.get() {
+            return Some(s);
+        }
+        let _guard = SYMS_INIT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = SYMS.get() {
+            return Some(s);
+        }
+        let resolved = resolve()?;
+        Some(SYMS.get_or_init(|| resolved))
+    }
+
+    pub(super) fn available() -> bool {
+        #[cfg(unix)]
+        {
+            syms().is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: `is_culib_present` only tries to open the library by its usual names and calls no function in it.
+            unsafe { sys::is_culib_present() }
+        }
+    }
+
+    pub(super) unsafe fn get_version() -> usize {
+        #[cfg(unix)]
+        {
+            // SAFETY: caller checked `available()`; `cudnnGetVersion` takes no arguments.
+            syms().map_or(0, |s| unsafe { (s.get_version)() })
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller checked `available()`; `cudnnGetVersion` takes no arguments.
+            unsafe { sys::cudnnGetVersion() }
+        }
+    }
+
+    macro_rules! cudnn_call {
+        ($field:ident, $sys_fn:ident, ($($arg:expr),* $(,)?)) => {{
+            #[cfg(unix)]
+            {
+                let Some(s) = syms() else {
+                    return sys::cudnnStatus_t::CUDNN_STATUS_NOT_INITIALIZED;
+                };
+                // SAFETY: caller upholds the cuDNN C API preconditions for this call.
+                unsafe { (s.$field)($($arg),*) }
+            }
+            #[cfg(not(unix))]
+            {
+                // SAFETY: caller upholds the cuDNN C API preconditions for this call.
+                unsafe { sys::$sys_fn($($arg),*) }
+            }
+        }};
+    }
+
+    pub(super) unsafe fn create(handle: *mut sys::cudnnHandle_t) -> sys::cudnnStatus_t {
+        cudnn_call!(create, cudnnCreate, (handle))
+    }
+
+    pub(super) unsafe fn destroy(handle: sys::cudnnHandle_t) -> sys::cudnnStatus_t {
+        cudnn_call!(destroy, cudnnDestroy, (handle))
+    }
+
+    pub(super) unsafe fn set_stream(handle: sys::cudnnHandle_t, stream: sys::cudaStream_t) -> sys::cudnnStatus_t {
+        cudnn_call!(set_stream, cudnnSetStream, (handle, stream))
+    }
+
+    pub(super) unsafe fn create_tensor_descriptor(desc: *mut sys::cudnnTensorDescriptor_t) -> sys::cudnnStatus_t {
+        cudnn_call!(create_tensor_descriptor, cudnnCreateTensorDescriptor, (desc))
+    }
+
+    pub(super) unsafe fn set_tensor_nd_descriptor_ex(
+        desc: sys::cudnnTensorDescriptor_t,
+        format: sys::cudnnTensorFormat_t,
+        data_type: sys::cudnnDataType_t,
+        nb_dims: c_int,
+        dim_a: *const c_int,
+    ) -> sys::cudnnStatus_t {
+        cudnn_call!(
+            set_tensor_nd_descriptor_ex,
+            cudnnSetTensorNdDescriptorEx,
+            (desc, format, data_type, nb_dims, dim_a)
+        )
+    }
+
+    pub(super) unsafe fn destroy_tensor_descriptor(desc: sys::cudnnTensorDescriptor_t) -> sys::cudnnStatus_t {
+        cudnn_call!(destroy_tensor_descriptor, cudnnDestroyTensorDescriptor, (desc))
+    }
+
+    pub(super) unsafe fn create_filter_descriptor(desc: *mut sys::cudnnFilterDescriptor_t) -> sys::cudnnStatus_t {
+        cudnn_call!(create_filter_descriptor, cudnnCreateFilterDescriptor, (desc))
+    }
+
+    pub(super) unsafe fn set_filter_nd_descriptor(
+        desc: sys::cudnnFilterDescriptor_t,
+        data_type: sys::cudnnDataType_t,
+        format: sys::cudnnTensorFormat_t,
+        nb_dims: c_int,
+        filter_dim_a: *const c_int,
+    ) -> sys::cudnnStatus_t {
+        cudnn_call!(
+            set_filter_nd_descriptor,
+            cudnnSetFilterNdDescriptor,
+            (desc, data_type, format, nb_dims, filter_dim_a)
+        )
+    }
+
+    pub(super) unsafe fn destroy_filter_descriptor(desc: sys::cudnnFilterDescriptor_t) -> sys::cudnnStatus_t {
+        cudnn_call!(destroy_filter_descriptor, cudnnDestroyFilterDescriptor, (desc))
+    }
+
+    pub(super) unsafe fn create_convolution_descriptor(
+        desc: *mut sys::cudnnConvolutionDescriptor_t,
+    ) -> sys::cudnnStatus_t {
+        cudnn_call!(create_convolution_descriptor, cudnnCreateConvolutionDescriptor, (desc))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn set_convolution_nd_descriptor(
+        desc: sys::cudnnConvolutionDescriptor_t,
+        array_length: c_int,
+        pad_a: *const c_int,
+        filter_stride_a: *const c_int,
+        dilation_a: *const c_int,
+        mode: sys::cudnnConvolutionMode_t,
+        compute_type: sys::cudnnDataType_t,
+    ) -> sys::cudnnStatus_t {
+        cudnn_call!(
+            set_convolution_nd_descriptor,
+            cudnnSetConvolutionNdDescriptor,
+            (desc, array_length, pad_a, filter_stride_a, dilation_a, mode, compute_type)
+        )
+    }
+
+    pub(super) unsafe fn set_convolution_group_count(
+        desc: sys::cudnnConvolutionDescriptor_t,
+        group_count: c_int,
+    ) -> sys::cudnnStatus_t {
+        cudnn_call!(set_convolution_group_count, cudnnSetConvolutionGroupCount, (desc, group_count))
+    }
+
+    pub(super) unsafe fn set_convolution_math_type(
+        desc: sys::cudnnConvolutionDescriptor_t,
+        math_type: sys::cudnnMathType_t,
+    ) -> sys::cudnnStatus_t {
+        cudnn_call!(set_convolution_math_type, cudnnSetConvolutionMathType, (desc, math_type))
+    }
+
+    pub(super) unsafe fn destroy_convolution_descriptor(desc: sys::cudnnConvolutionDescriptor_t) -> sys::cudnnStatus_t {
+        cudnn_call!(destroy_convolution_descriptor, cudnnDestroyConvolutionDescriptor, (desc))
+    }
+
+    pub(super) unsafe fn get_convolution_forward_algorithm_max_count(
+        handle: sys::cudnnHandle_t,
+        count: *mut c_int,
+    ) -> sys::cudnnStatus_t {
+        cudnn_call!(
+            get_convolution_forward_algorithm_max_count,
+            cudnnGetConvolutionForwardAlgorithmMaxCount,
+            (handle, count)
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn get_convolution_forward_algorithm_v7(
+        handle: sys::cudnnHandle_t,
+        src_desc: sys::cudnnTensorDescriptor_t,
+        filter_desc: sys::cudnnFilterDescriptor_t,
+        conv_desc: sys::cudnnConvolutionDescriptor_t,
+        dest_desc: sys::cudnnTensorDescriptor_t,
+        requested_algo_count: c_int,
+        returned_algo_count: *mut c_int,
+        perf_results: *mut sys::cudnnConvolutionFwdAlgoPerf_t,
+    ) -> sys::cudnnStatus_t {
+        cudnn_call!(
+            get_convolution_forward_algorithm_v7,
+            cudnnGetConvolutionForwardAlgorithm_v7,
+            (
+                handle,
+                src_desc,
+                filter_desc,
+                conv_desc,
+                dest_desc,
+                requested_algo_count,
+                returned_algo_count,
+                perf_results
+            )
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn get_convolution_forward_workspace_size(
+        handle: sys::cudnnHandle_t,
+        x_desc: sys::cudnnTensorDescriptor_t,
+        w_desc: sys::cudnnFilterDescriptor_t,
+        conv_desc: sys::cudnnConvolutionDescriptor_t,
+        y_desc: sys::cudnnTensorDescriptor_t,
+        algo: sys::cudnnConvolutionFwdAlgo_t,
+        size_in_bytes: *mut usize,
+    ) -> sys::cudnnStatus_t {
+        cudnn_call!(
+            get_convolution_forward_workspace_size,
+            cudnnGetConvolutionForwardWorkspaceSize,
+            (handle, x_desc, w_desc, conv_desc, y_desc, algo, size_in_bytes)
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn convolution_forward(
+        handle: sys::cudnnHandle_t,
+        alpha: *const c_void,
+        x_desc: sys::cudnnTensorDescriptor_t,
+        x: *const c_void,
+        w_desc: sys::cudnnFilterDescriptor_t,
+        w: *const c_void,
+        conv_desc: sys::cudnnConvolutionDescriptor_t,
+        algo: sys::cudnnConvolutionFwdAlgo_t,
+        work_space: *mut c_void,
+        work_space_size_in_bytes: usize,
+        beta: *const c_void,
+        y_desc: sys::cudnnTensorDescriptor_t,
+        y: *mut c_void,
+    ) -> sys::cudnnStatus_t {
+        cudnn_call!(
+            convolution_forward,
+            cudnnConvolutionForward,
+            (
+                handle,
+                alpha,
+                x_desc,
+                x,
+                w_desc,
+                w,
+                conv_desc,
+                algo,
+                work_space,
+                work_space_size_in_bytes,
+                beta,
+                y_desc,
+                y
+            )
+        )
+    }
+
+    pub(super) unsafe fn backend_create_descriptor(
+        descriptor_type: sys::cudnnBackendDescriptorType_t,
+        descriptor: *mut sys::cudnnBackendDescriptor_t,
+    ) -> sys::cudnnStatus_t {
+        cudnn_call!(backend_create_descriptor, cudnnBackendCreateDescriptor, (descriptor_type, descriptor))
+    }
+
+    pub(super) unsafe fn backend_destroy_descriptor(descriptor: sys::cudnnBackendDescriptor_t) -> sys::cudnnStatus_t {
+        cudnn_call!(backend_destroy_descriptor, cudnnBackendDestroyDescriptor, (descriptor))
+    }
+
+    pub(super) unsafe fn backend_set_attribute(
+        descriptor: sys::cudnnBackendDescriptor_t,
+        attribute_name: sys::cudnnBackendAttributeName_t,
+        attribute_type: sys::cudnnBackendAttributeType_t,
+        element_count: i64,
+        array_of_elements: *const c_void,
+    ) -> sys::cudnnStatus_t {
+        cudnn_call!(
+            backend_set_attribute,
+            cudnnBackendSetAttribute,
+            (descriptor, attribute_name, attribute_type, element_count, array_of_elements)
+        )
+    }
+
+    pub(super) unsafe fn backend_get_attribute(
+        descriptor: sys::cudnnBackendDescriptor_t,
+        attribute_name: sys::cudnnBackendAttributeName_t,
+        attribute_type: sys::cudnnBackendAttributeType_t,
+        requested_element_count: i64,
+        element_count: *mut i64,
+        array_of_elements: *mut c_void,
+    ) -> sys::cudnnStatus_t {
+        cudnn_call!(
+            backend_get_attribute,
+            cudnnBackendGetAttribute,
+            (descriptor, attribute_name, attribute_type, requested_element_count, element_count, array_of_elements)
+        )
+    }
+
+    pub(super) unsafe fn backend_finalize(descriptor: sys::cudnnBackendDescriptor_t) -> sys::cudnnStatus_t {
+        cudnn_call!(backend_finalize, cudnnBackendFinalize, (descriptor))
+    }
+
+    pub(super) unsafe fn backend_execute(
+        handle: sys::cudnnHandle_t,
+        execution_plan: sys::cudnnBackendDescriptor_t,
+        variant_pack: sys::cudnnBackendDescriptor_t,
+    ) -> sys::cudnnStatus_t {
+        cudnn_call!(backend_execute, cudnnBackendExecute, (handle, execution_plan, variant_pack))
+    }
+}
 
 type Attr = sys::cudnnBackendAttributeName_t;
 type AttrType = sys::cudnnBackendAttributeType_t;
@@ -103,18 +714,15 @@ fn longs(values: &[u64]) -> Result<Vec<i64>> {
 }
 
 /// Whether libcudnn can be loaded on this machine (it is opened and kept open when it is there; nothing in it is called).
-#[allow(unsafe_code)]
 pub(crate) fn available() -> bool {
-    // SAFETY: `is_culib_present` only tries to open the library by its usual names, running its initializers as any use of it does, and
-    // calls no function in it.
-    unsafe { sys::is_culib_present() }
+    raw::available()
 }
 
 /// `cudnnGetVersion()`: the version of the library this process has (`91002` for 9.10.2). The caller has checked [`available`].
 #[allow(unsafe_code)]
 pub(crate) fn version() -> u64 {
     // SAFETY: the function takes no arguments, and the library is there (the caller checked).
-    unsafe { sys::cudnnGetVersion() as u64 }
+    unsafe { raw::get_version() as u64 }
 }
 
 /// A cuDNN handle, destroyed when it is dropped. Its stream is state of the handle, so a call sets it and runs under the lock of the `Conv` that
@@ -138,7 +746,7 @@ impl Handle {
         ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
         let mut raw: sys::cudnnHandle_t = std::ptr::null_mut();
         // SAFETY: `raw` is a live local the library writes the handle into.
-        status("cudnnCreate", unsafe { sys::cudnnCreate(&mut raw) })?;
+        status("cudnnCreate", unsafe { raw::create(&mut raw) })?;
         Ok(Self { raw })
     }
 
@@ -150,7 +758,7 @@ impl Handle {
     #[allow(unsafe_code)]
     pub(crate) unsafe fn set_stream(&self, stream: cudarc::driver::sys::CUstream) -> Result<()> {
         // SAFETY: the handle is live; the stream is the caller's, as the contract says.
-        status("cudnnSetStream", unsafe { sys::cudnnSetStream(self.raw, stream.cast()) })
+        status("cudnnSetStream", unsafe { raw::set_stream(self.raw, stream.cast()) })
     }
 }
 
@@ -158,7 +766,7 @@ impl Drop for Handle {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         // SAFETY: `raw` was made by `cudnnCreate` and is destroyed once, here; a failure is ignored in a destructor.
-        let _ = unsafe { sys::cudnnDestroy(self.raw) };
+        let _ = unsafe { raw::destroy(self.raw) };
     }
 }
 
@@ -221,20 +829,20 @@ impl Legacy {
         // SAFETY: every out-pointer is a field of `out`, which owns what is made (its `Drop` destroys what is not null); every array is a live
         // local of the length the call is told.
         unsafe {
-            status("cudnnCreateTensorDescriptor", sys::cudnnCreateTensorDescriptor(&mut out.x))?;
+            status("cudnnCreateTensorDescriptor", raw::create_tensor_descriptor(&mut out.x))?;
             status(
                 "cudnnSetTensorNdDescriptorEx",
-                sys::cudnnSetTensorNdDescriptorEx(out.x, fmt, dt, x_dims.len() as i32, x_dims.as_ptr()),
+                raw::set_tensor_nd_descriptor_ex(out.x, fmt, dt, x_dims.len() as i32, x_dims.as_ptr()),
             )?;
-            status("cudnnCreateFilterDescriptor", sys::cudnnCreateFilterDescriptor(&mut out.w))?;
+            status("cudnnCreateFilterDescriptor", raw::create_filter_descriptor(&mut out.w))?;
             status(
                 "cudnnSetFilterNdDescriptor",
-                sys::cudnnSetFilterNdDescriptor(out.w, dt, fmt, w_dims.len() as i32, w_dims.as_ptr()),
+                raw::set_filter_nd_descriptor(out.w, dt, fmt, w_dims.len() as i32, w_dims.as_ptr()),
             )?;
-            status("cudnnCreateConvolutionDescriptor", sys::cudnnCreateConvolutionDescriptor(&mut out.conv))?;
+            status("cudnnCreateConvolutionDescriptor", raw::create_convolution_descriptor(&mut out.conv))?;
             status(
                 "cudnnSetConvolutionNdDescriptor",
-                sys::cudnnSetConvolutionNdDescriptor(
+                raw::set_convolution_nd_descriptor(
                     out.conv,
                     pad.len() as i32,
                     pad.as_ptr(),
@@ -244,12 +852,12 @@ impl Legacy {
                     sys::cudnnDataType_t::CUDNN_DATA_FLOAT,
                 ),
             )?;
-            status("cudnnSetConvolutionGroupCount", sys::cudnnSetConvolutionGroupCount(out.conv, groups))?;
-            status("cudnnSetConvolutionMathType", sys::cudnnSetConvolutionMathType(out.conv, math_type(problem.math)))?;
-            status("cudnnCreateTensorDescriptor", sys::cudnnCreateTensorDescriptor(&mut out.y))?;
+            status("cudnnSetConvolutionGroupCount", raw::set_convolution_group_count(out.conv, groups))?;
+            status("cudnnSetConvolutionMathType", raw::set_convolution_math_type(out.conv, math_type(problem.math)))?;
+            status("cudnnCreateTensorDescriptor", raw::create_tensor_descriptor(&mut out.y))?;
             status(
                 "cudnnSetTensorNdDescriptorEx",
-                sys::cudnnSetTensorNdDescriptorEx(out.y, fmt, dt, y_dims.len() as i32, y_dims.as_ptr()),
+                raw::set_tensor_nd_descriptor_ex(out.y, fmt, dt, y_dims.len() as i32, y_dims.as_ptr()),
             )?;
         }
         Ok(out)
@@ -261,14 +869,14 @@ impl Legacy {
         let mut count = 0i32;
         // SAFETY: the handle is live; `count` is a live local.
         status("cudnnGetConvolutionForwardAlgorithmMaxCount", unsafe {
-            sys::cudnnGetConvolutionForwardAlgorithmMaxCount(handle.raw, &mut count)
+            raw::get_convolution_forward_algorithm_max_count(handle.raw, &mut count)
         })?;
         let mut perf = vec![RawPerf::default(); usize::try_from(count.max(1)).unwrap_or(1)];
         let mut returned = 0i32;
         // SAFETY: the handle and the descriptors are live; `perf` holds `count` structs of the layout of `cudnnConvolutionFwdAlgoPerf_t` (asserted
         // above), written as integers; `returned` is a live local.
         status("cudnnGetConvolutionForwardAlgorithm_v7", unsafe {
-            sys::cudnnGetConvolutionForwardAlgorithm_v7(
+            raw::get_convolution_forward_algorithm_v7(
                 handle.raw,
                 self.x,
                 self.w,
@@ -293,7 +901,7 @@ impl Legacy {
         let mut size = 0usize;
         // SAFETY: the handle and the descriptors are live; `size` is a live local.
         let s = unsafe {
-            sys::cudnnGetConvolutionForwardWorkspaceSize(handle.raw, self.x, self.w, self.conv, self.y, algo, &mut size)
+            raw::get_convolution_forward_workspace_size(handle.raw, self.x, self.w, self.conv, self.y, algo, &mut size)
         };
         Ok((s == sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS).then_some(size))
     }
@@ -322,7 +930,7 @@ impl Legacy {
         // SAFETY: the handle and the descriptors are live; alpha and beta are live locals (float, for the f32 compute type); the rest is the
         // caller's contract.
         status("cudnnConvolutionForward", unsafe {
-            sys::cudnnConvolutionForward(
+            raw::convolution_forward(
                 handle.raw,
                 std::ptr::from_ref(&alpha).cast::<c_void>(),
                 self.x,
@@ -347,16 +955,16 @@ impl Drop for Legacy {
         // SAFETY: each descriptor was made by its create call (or is null and skipped) and is destroyed once, here; failures are ignored.
         unsafe {
             if !self.y.is_null() {
-                let _ = sys::cudnnDestroyTensorDescriptor(self.y);
+                let _ = raw::destroy_tensor_descriptor(self.y);
             }
             if !self.conv.is_null() {
-                let _ = sys::cudnnDestroyConvolutionDescriptor(self.conv);
+                let _ = raw::destroy_convolution_descriptor(self.conv);
             }
             if !self.w.is_null() {
-                let _ = sys::cudnnDestroyFilterDescriptor(self.w);
+                let _ = raw::destroy_filter_descriptor(self.w);
             }
             if !self.x.is_null() {
-                let _ = sys::cudnnDestroyTensorDescriptor(self.x);
+                let _ = raw::destroy_tensor_descriptor(self.x);
             }
         }
     }
@@ -379,7 +987,7 @@ impl Drop for Desc {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: made by `cudnnBackendCreateDescriptor`, destroyed once, here; a failure is ignored in a destructor.
-            let _ = unsafe { sys::cudnnBackendDestroyDescriptor(self.0) };
+            let _ = unsafe { raw::backend_destroy_descriptor(self.0) };
         }
     }
 }
@@ -389,7 +997,7 @@ impl Desc {
     fn new(kind: DescType) -> Result<Self> {
         let mut raw: sys::cudnnBackendDescriptor_t = std::ptr::null_mut();
         // SAFETY: `raw` is a live local the library writes the descriptor into.
-        status("cudnnBackendCreateDescriptor", unsafe { sys::cudnnBackendCreateDescriptor(kind, &mut raw) })?;
+        status("cudnnBackendCreateDescriptor", unsafe { raw::backend_create_descriptor(kind, &mut raw) })?;
         Ok(Self(raw))
     }
 
@@ -399,7 +1007,7 @@ impl Desc {
         // SAFETY: the descriptor is live; `values` points at `count` live values of the type the attribute type names (the callers below pass
         // arrays of exactly that type and length).
         status("cudnnBackendSetAttribute", unsafe {
-            sys::cudnnBackendSetAttribute(self.0, attr, kind, count as i64, values)
+            raw::backend_set_attribute(self.0, attr, kind, count as i64, values)
         })
     }
 
@@ -436,14 +1044,14 @@ impl Desc {
     #[allow(unsafe_code)]
     fn finalize(&self) -> Result<()> {
         // SAFETY: the descriptor is live.
-        status("cudnnBackendFinalize", unsafe { sys::cudnnBackendFinalize(self.0) })
+        status("cudnnBackendFinalize", unsafe { raw::backend_finalize(self.0) })
     }
 
     /// Finalize, as an answer: whether the library accepts the descriptor.
     #[allow(unsafe_code)]
     fn try_finalize(&self) -> bool {
         // SAFETY: the descriptor is live.
-        unsafe { sys::cudnnBackendFinalize(self.0) == sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS }
+        unsafe { raw::backend_finalize(self.0) == sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS }
     }
 
     /// Up to `most` values of an attribute, into `out` (of the attribute type's C type); the count the library wrote.
@@ -453,7 +1061,7 @@ impl Desc {
         // SAFETY: the descriptor is live; `out` has room for `most` values of the type the attribute type names (the callers pass arrays of
         // exactly that type and length); `count` is a live local.
         status("cudnnBackendGetAttribute", unsafe {
-            sys::cudnnBackendGetAttribute(self.0, attr, kind, most as i64, &mut count, out)
+            raw::backend_get_attribute(self.0, attr, kind, most as i64, &mut count, out)
         })?;
         Ok(usize::try_from(count).unwrap_or(0).min(most))
     }
@@ -644,5 +1252,5 @@ pub(crate) unsafe fn execute(handle: &Handle, plan: &Desc, x: u64, w: u64, y: u6
     )?;
     pack.finalize()?;
     // SAFETY: the handle, the plan and the pack are live; the rest is the caller's contract.
-    status("cudnnBackendExecute", unsafe { sys::cudnnBackendExecute(handle.raw, plan.0, pack.0) })
+    status("cudnnBackendExecute", unsafe { raw::backend_execute(handle.raw, plan.0, pack.0) })
 }

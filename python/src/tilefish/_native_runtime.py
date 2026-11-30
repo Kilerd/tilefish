@@ -17,6 +17,7 @@ import importlib.util
 import math
 import os
 import re
+import sys
 import threading
 from typing import Any, Mapping, Sequence
 
@@ -96,6 +97,11 @@ def _mapped_paths(pattern: "re.Pattern[str]") -> "list[str]":
     return sorted(found)
 
 
+def _version_sort_key(path: str) -> "tuple[tuple[int, ...], str]":
+    base = os.path.basename(path)
+    return (tuple(int(n) for n in re.findall(r"\d+", base)), base)
+
+
 def _wheel_lib_path(pkg: str, glob_pat: str, name_re: "re.Pattern[str]") -> "str | None":
     try:
         spec = importlib.util.find_spec(pkg)
@@ -105,7 +111,8 @@ def _wheel_lib_path(pkg: str, glob_pat: str, name_re: "re.Pattern[str]") -> "str
         return None
     for directory in spec.submodule_search_locations:
         candidates = sorted(
-            p for p in glob.glob(os.path.join(directory, glob_pat)) if name_re.match(os.path.basename(p))
+            (p for p in glob.glob(os.path.join(directory, glob_pat)) if name_re.match(os.path.basename(p))),
+            key=_version_sort_key,
         )
         if candidates:
             return os.path.realpath(candidates[-1])
@@ -125,6 +132,15 @@ def _trigger_torch_cublaslt() -> None:
         return
 
 
+def _torch_is_cuda13() -> bool:
+    """Return ``True`` when ``torch`` is already imported and reports a CUDA 13 runtime."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return False
+    cuda_ver = getattr(getattr(torch_mod, "version", None), "cuda", None)
+    return isinstance(cuda_ver, str) and cuda_ver.startswith("13")
+
+
 def _find_cuda_lib(kind: str) -> "str | None":
     if kind == "cublaslt":
         mapped = _mapped_paths(_CUBLASLT_RE)
@@ -138,7 +154,12 @@ def _find_cuda_lib(kind: str) -> "str | None":
             )
         if mapped:
             return mapped[0]
-        return _wheel_lib_path("nvidia.cublas.lib", "libcublasLt.so*", _CUBLASLT_RE)
+        pkgs = ("nvidia.cu13.lib", "nvidia.cublas.lib") if _torch_is_cuda13() else ("nvidia.cublas.lib", "nvidia.cu13.lib")
+        for pkg in pkgs:
+            found = _wheel_lib_path(pkg, "libcublasLt.so*", _CUBLASLT_RE)
+            if found is not None:
+                return found
+        return None
     if kind == "cudnn":
         mapped = _mapped_paths(_CUDNN_RE)
         if not mapped:
@@ -154,7 +175,11 @@ def _find_cuda_lib(kind: str) -> "str | None":
             )
         if mapped:
             return mapped[0]
-        return _wheel_lib_path("nvidia.cudnn.lib", "libcudnn.so*", _CUDNN_RE)
+        for pkg in ("nvidia.cudnn.lib", "nvidia.cu13.lib"):
+            found = _wheel_lib_path(pkg, "libcudnn.so*", _CUDNN_RE)
+            if found is not None:
+                return found
+        return None
     raise ValueError(f"unknown CUDA library kind {kind!r}")
 
 

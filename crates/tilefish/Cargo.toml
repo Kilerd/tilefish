@@ -32,6 +32,9 @@ serde_json = "1.0.154"
 sha2 = "0.11.1"
 thiserror = "2.0.21"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 # Pick exactly one: the CUDA driver API version the bindings are generated for. The driver found at run time must be
 # at least as new as the bindings' version. 12.8 matches torch / cuda-python (>=12.8) and runs on CUDA 12.8+ and 13.x

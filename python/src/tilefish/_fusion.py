@@ -37,14 +37,17 @@ region's source (so its digest, so the plan's pin) carries the mode.
 
 from __future__ import annotations
 
+import enum
 import hashlib
 import inspect
 import json
+import struct
 import threading
 import warnings
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
+from . import _ir
 from .dims import Dim, DimExpr, as_dim
 from .dtypes import DType, bool_, f32, u8
 from .errors import TilefishError, TilefishLoweringError, TilefishPlanError, TilefishRuntimeError
@@ -1983,6 +1986,134 @@ def boundaries(gop: Any) -> "list[dict[str, Any]]":
 # -- verification: each region against its ops one by one ------------------------------------------------------------------------------------
 
 
+def _canon_verify(obj: Any, vid: "Mapping[Value, int]") -> Any:
+    """Recursively convert an IR input or attribute value into a deterministic JSON-serializable structure."""
+    if isinstance(obj, Value):
+        return ["val", vid[obj]]
+    if isinstance(obj, Scalar):
+        return ["scalar", str(obj.dtype), _canon_verify(obj.value, vid)]
+    if obj is None:
+        return ["none"]
+    if isinstance(obj, bool):
+        return ["bool", obj]
+    if isinstance(obj, int):
+        return ["int", obj]
+    if isinstance(obj, float):
+        return ["float", struct.pack("!d", obj).hex()]
+    if isinstance(obj, str):
+        return ["str", obj]
+    if isinstance(obj, bytes):
+        return ["bytes", obj.hex()]
+    if isinstance(obj, DType):
+        return ["dtype", obj.name]
+    if isinstance(obj, DimExpr):
+        return ["dim", _dim_key(obj)]
+    if isinstance(obj, TensorType):
+        return ["tensor_type", _type_key(obj)]
+    if isinstance(obj, enum.Enum):
+        return ["enum", type(obj).__module__, type(obj).__qualname__, _canon_verify(obj.value, vid)]
+    if isinstance(obj, tuple):
+        return ["tuple", [_canon_verify(x, vid) for x in obj]]
+    if isinstance(obj, list):
+        return ["list", [_canon_verify(x, vid) for x in obj]]
+    if isinstance(obj, Mapping):
+        items = [[_canon_verify(k, vid), _canon_verify(v, vid)] for k, v in obj.items()]
+        items.sort(key=lambda kv: json.dumps(kv[0], sort_keys=True, separators=(",", ":")))
+        return ["dict", items]
+    if isinstance(obj, (set, frozenset)):
+        items = [_canon_verify(x, vid) for x in obj]
+        items.sort(key=lambda x: json.dumps(x, sort_keys=True, separators=(",", ":")))
+        return ["set", items]
+    canonical = getattr(obj, "canonical", None)
+    if callable(canonical):
+        return ["canonical", type(obj).__module__, type(obj).__qualname__, _canon_verify(canonical(), vid)]
+    if hasattr(obj, "lanes") and hasattr(obj, "vector") and hasattr(obj, "offsets"):
+        return ["order", obj.lanes, obj.vector, list(obj.offsets)]
+    return ["obj", type(obj).__module__, type(obj).__qualname__, repr(obj)]
+
+
+def _region_verify_ir_digest(f: Fused, r: Region) -> bytes:
+    """Canonical SHA-256 digest of a region's fused kernel identity, fusion settings, and alpha-renamed unfused IR.
+
+    Two regions share a digest only when both their fused kernel and their unfused single-op decomposition are identical.
+    """
+    vid: "dict[Value, int]" = {v: i for i, v in enumerate(r.inputs)}
+    next_id = len(r.inputs)
+    free_set = set(r.free)
+    body_indices = sorted(r.free) + list(r.nodes)
+    inputs_desc = [
+        [
+            str(v.type.dtype),
+            bool(v.type.devscalar),
+            bool(v.type.contiguous),
+            v.type.strides is not None,
+            v.type.offset is not None,
+            r.reads.get(v),
+            [_dim_key(d) for d in v.type.shape],
+        ]
+        for v in r.inputs
+    ]
+    nodes_desc = []
+    for k in body_indices:
+        n = f.program[k]
+        ins = [_canon_verify(i, vid) for i in n.inputs]
+        attrs = _canon_verify(_clean(n.attrs), vid)
+        outs = []
+        for o in n.outputs:
+            oid = next_id
+            next_id += 1
+            vid[o] = oid
+            outs.append([oid, str(o.type.dtype), bool(o.type.devscalar), [_dim_key(d) for d in o.type.shape]])
+        nodes_desc.append([k in free_set, n.op, ins, attrs, outs])
+    outputs_desc = [
+        [vid[o], str(o.type.dtype), bool(o.type.devscalar), [_dim_key(d) for d in o.type.shape]]
+        for o in r.outputs
+    ]
+    payload = {
+        "kernel": r.kernel.name,
+        "settings": _canon_verify(f.settings.canonical(), vid),
+        "n_inputs": len(r.inputs),
+        "inputs": inputs_desc,
+        "nodes": nodes_desc,
+        "outputs": outputs_desc,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).digest()
+
+
+def _device_key(device: Any, torch: Any = None) -> Any:
+    dev_type = device if isinstance(device, str) else getattr(device, "type", None)
+    dev_index = None if isinstance(device, str) else getattr(device, "index", None)
+    if dev_type == "cuda" and dev_index is None and torch is not None:
+        cuda = getattr(torch, "cuda", None)
+        if cuda is not None:
+            try:
+                if cuda.is_available():
+                    dev_index = int(cuda.current_device())
+            except Exception:  # noqa: BLE001
+                pass
+    if dev_type is not None:
+        return (dev_type, dev_index)
+    return ("str", str(device))
+
+
+def _make_generator(torch: Any, device: Any, seed: int) -> "tuple[Any, Any]":
+    """A seeded ``torch.Generator`` on ``device``, falling back to CPU when ``device`` does not support a device generator."""
+    try:
+        gen = torch.Generator(device=device)
+        gen.manual_seed(seed)
+        return gen, device
+    except (RuntimeError, TypeError, ValueError):
+        gen = torch.Generator(device="cpu")
+        gen.manual_seed(seed)
+        return gen, "cpu"
+
+
+def _sample_bool(torch: Any, sizes: "tuple[int, ...]", seed: int, device: Any) -> Any:
+    gen, gen_dev = _make_generator(torch, device, seed)
+    x = torch.randint(0, 2, sizes, generator=gen, dtype=torch.int64, device=gen_dev).to(torch.uint8)
+    return x if gen_dev == device else x.to(device)
+
+
 def _unfused_region(f: Fused, r: Region) -> "list[tuple[Any, list[Value], list[Value], dict[Value, str]]]":
     """The ops of a region as kernels of their own (as ``grouping="none"`` makes them): ``(kernel, inputs, outputs, how each input is read)`` in
     order (a view one of them copies first, ``"materialised"``, is copied by ``tilefish.contiguous`` in the unfused plan)."""
@@ -2004,17 +2135,26 @@ def _sample_operand(torch: Any, t: TensorType, sizes: "tuple[int, ...]", seed: i
         n *= s
     if t.dtype.name not in ("f32", "bf16", "f16"):
         return torch.zeros(sizes, dtype=dt, device=device)
-    gen = torch.Generator(device="cpu")
-    gen.manual_seed(seed)
-    x = (torch.randn(n, generator=gen) * 0.5).to(dt)
+    gen, gen_dev = _make_generator(torch, device, seed)
+    x = (torch.randn((n,), generator=gen, device=gen_dev) * 0.5).to(dt)
     finfo = torch.finfo(dt)
     special = [0.0, -0.0, float("inf"), float("-inf"), float("nan"), finfo.max, -finfo.max, finfo.tiny / 4]
     m = min(n, len(special))
-    x[:m] = torch.tensor(special[:m], dtype=torch.float32).to(dt)
-    return x.reshape(sizes).to(device)
+    if m:
+        x[:m] = torch.tensor(special[:m], dtype=torch.float32, device=gen_dev).to(dt)
+    out = x.reshape(sizes)
+    return out if gen_dev == device else out.to(device)
 
 
-def _verify_hooked(f: Fused, h: Hooked, combos: "Sequence[Mapping[str, int]]", seeds: "Sequence[int]", device: Any) -> "dict[str, Any]":
+def _verify_hooked(
+    f: Fused,
+    h: Hooked,
+    combos: "Sequence[Mapping[str, int]]",
+    seeds: "Sequence[int]",
+    device: Any,
+    *,
+    _verified: "set[Any] | None" = None,
+) -> "dict[str, Any]":
     """An epilogue hook against its reference, byte for byte, at every bucket of ``combos`` and every seed: the fused op (the extern with the region in
     its hook) against the extern (contract (i), ``U(P)``) or its accumulator form (contract (ii), ``U(R_acc(P))``) followed by the region's ops one by
     one, every intermediate stored. Raises :class:`TilefishFusionError` at the first difference."""
@@ -2025,36 +2165,135 @@ def _verify_hooked(f: Fused, h: Hooked, combos: "Sequence[Mapping[str, int]]", s
     call = f.program[h.call]
     r = h.region
     held = set(h.tiles)
-    steps = _unfused_region(f, r)
     reference = _epilogue.acc_form(h.extern, h.hook) if h.contract == "accumulator" else h.extern
     sig = h.extern.signature
     n_ret, outs = len(sig.returns), [p.name for p in sig.tensor_outputs]
     k_out = outs.index(h.hook.out)
     region_in = [v for v in r.inputs if v not in held]
+    extra = tuple(p.name for p in h.op.signature.tensor_inputs[len(call.inputs) :])  # (keyword-only parameters of the fused op)
+    main_idx = r.outputs.index(h.main) if h.main is not None else None
+    ir_digest = _region_verify_ir_digest(f, r)
+    sources_key = tuple(sorted(h.sources.items()))
+    seen: "set[Any]" = set() if _verified is None else _verified
+    seed_key = tuple(seeds)
+    dev_key = _device_key(device, torch)
+    results_of_call = set(call.outputs)
+    call_out_idx = {o: i for i, o in enumerate(call.outputs[n_ret:])}
+    r_in_idx = {v: i for i, v in enumerate(r.inputs)}
+    tiles_idx = {v: i for i, v in enumerate(h.tiles)}
+    region_in_idx = {v: i for i, v in enumerate(region_in)}
+    split_nodes = [
+        s
+        for s in f.program
+        if s.op == "split" and s.attrs.get("kind") is None and s.inputs and s.inputs[0] in results_of_call
+    ]
+    steps = None
     checked = 0
     for combo in combos:
         values = [*call.inputs, *call.outputs, *r.inputs, *r.outputs]
-        dims = {d: combo[d.name] for v in values for s in v.type.shape for d in s.free_dims() if d.name in combo}
+        dims = {
+            d: combo[d.name]
+            for s in (
+                *(s for v in values for s in v.type.shape),
+                *(
+                    x
+                    for v in region_in
+                    if r.reads.get(v) == "strided"
+                    for x in (*(y for y in v.type.layout_strides() if y is not None), *((v.type.offset,) if v.type.offset is not None else ()))
+                ),
+                *(z for sp in split_nodes for z in sp.attrs["sizes"] if isinstance(z, DimExpr)),
+            )
+            for d in s.free_dims()
+            if d.name in combo
+        }
+        call_in_specs = tuple(
+            (str(v.type.dtype), tuple(int(eval_dim(s, dims)) for s in v.type.shape))  # type: ignore[arg-type]
+            for v in call.inputs
+        )
+        call_out_specs = tuple(
+            (str(v.type.dtype), tuple(int(eval_dim(s, dims)) for s in v.type.shape))  # type: ignore[arg-type]
+            for v in call.outputs[n_ret:]
+        )
+        region_in_specs = []
+        for v in region_in:
+            t = v.type
+            sizes = tuple(int(eval_dim(s, dims)) for s in t.shape)  # type: ignore[arg-type]
+            read_mode = r.reads.get(v)
+            if read_mode == "strided":
+                strides = tuple(int(eval_dim(s, dims)) for s in t.layout_strides())  # type: ignore[arg-type]
+                offset = int(eval_dim(t.offset, dims))  # type: ignore[arg-type]
+                region_in_specs.append((str(t.dtype), bool(t.devscalar), read_mode, sizes, strides, offset))
+            else:
+                region_in_specs.append((str(t.dtype), bool(t.devscalar), read_mode, sizes))
+        split_specs = []
+        split_origin: "dict[Value, tuple[Any, ...]]" = {}
+        eval_splits: "list[tuple[Node, list[int]]]" = []
+        for sp in split_nodes:
+            src_idx = call_out_idx.get(sp.inputs[0])
+            sp_sizes = [int(eval_dim(z, dims)) if isinstance(z, DimExpr) else int(z) for z in sp.attrs["sizes"]]  # type: ignore[arg-type]
+            sp_sizes_t = tuple(sp_sizes)
+            axis = sp.attrs["axis"]
+            eval_splits.append((sp, sp_sizes))
+            split_specs.append((src_idx, axis, sp_sizes_t, tuple(r_in_idx.get(o) for o in sp.outputs), tuple(tiles_idx.get(o) for o in sp.outputs)))
+            for chunk_idx, o in enumerate(sp.outputs):
+                split_origin[o] = (src_idx, axis, sp_sizes_t, chunk_idx)
+        tile_wiring = []
+        for v in r.inputs:
+            if v in region_in_idx:
+                tile_wiring.append(("region_in", region_in_idx[v]))
+            elif v in call_out_idx:
+                tile_wiring.append(("call_out", call_out_idx[v]))
+            elif v in split_origin:
+                tile_wiring.append(("split", *split_origin[v]))
+            else:
+                tile_wiring.append(("unknown", id(v)))
+        out_specs = tuple(
+            (str(o.type.dtype), tuple(int(eval_dim(s, dims)) for s in o.type.shape))  # type: ignore[arg-type]
+            for o in r.outputs
+        )
+        key = (
+            "hooked",
+            h.op.name,
+            h.extern.name,
+            reference.name,
+            h.contract,
+            h.hook.out,
+            k_out,
+            main_idx,
+            extra,
+            ir_digest,
+            sources_key,
+            call_in_specs,
+            call_out_specs,
+            tuple(region_in_specs),
+            tuple(split_specs),
+            tuple(tile_wiring),
+            out_specs,
+            seed_key,
+            dev_key,
+        )
+        if key in seen:
+            checked += len(seeds)
+            continue
+        if steps is None:
+            steps = _unfused_region(f, r)
         for seed in seeds:
             env: "dict[Value, Any]" = {}
-            for k, v in enumerate(call.inputs):
-                sizes = tuple(int(eval_dim(s, dims)) for s in v.type.shape)  # type: ignore[arg-type]
+            for k, (v, (_, sizes)) in enumerate(zip(call.inputs, call_in_specs)):
                 env[v] = _sample_operand(torch, v.type, sizes, seed * 7919 + k * 31 + sum(sizes), device)
-            for k, v in enumerate(region_in):
+            for k, (v, spec) in enumerate(zip(region_in, region_in_specs)):
                 t = v.type
-                sizes = tuple(int(eval_dim(s, dims)) for s in t.shape)  # type: ignore[arg-type]
+                sizes = spec[3]
                 if isinstance(t.dtype, DType) and t.dtype.is_bool:
-                    env[v] = torch.randint(0, 2, sizes, generator=torch.Generator(device="cpu").manual_seed(seed * 31 + k), dtype=torch.int64).to(torch.uint8).to(device)
+                    env[v] = _sample_bool(torch, sizes, seed * 31 + k, device)
                 elif t.devscalar:
                     env[v] = _sample(torch, TensorType((), t.dtype), (1,), seed * 31 + k, device).reshape(())
                 elif r.reads.get(v) == "strided":
-                    strides = tuple(int(eval_dim(s, dims)) for s in t.layout_strides())  # type: ignore[arg-type]
-                    offset = int(eval_dim(t.offset, dims))  # type: ignore[arg-type]
+                    strides, offset = spec[4], spec[5]
                     extent = offset + 1 + sum((n - 1) * s for n, s in zip(sizes, strides))
                     env[v] = _sample(torch, TensorType((), t.dtype), (extent,), seed * 1009 + k * 31 + extent, device).as_strided(sizes, strides, offset)
                 else:
                     env[v] = _sample(torch, t, sizes, seed * 1009 + k * 31 + sum(sizes), device)
-            extra = [p.name for p in h.op.signature.tensor_inputs][len(call.inputs) :]  # (keyword-only parameters of the fused op)
             # (each run on copies of the extern's operands: an InOut one is updated in place)
             got = runtime.run(h.op, *[env[v].clone() for v in call.inputs], **{nm: env[v] for nm, v in zip(extra, region_in)})
             got = list(got) if isinstance(got, (tuple, list)) else [got]
@@ -2064,10 +2303,8 @@ def _verify_hooked(f: Fused, h: Hooked, combos: "Sequence[Mapping[str, int]]", s
             denv = dict(env)
             for o, val in zip(call.outputs[n_ret:], res):
                 denv[o] = val
-            results_of_call = set(call.outputs)
-            for m in [m for m, s in enumerate(f.program) if s.op == "split" and s.attrs.get("kind") is None and s.inputs and s.inputs[0] in results_of_call]:
-                s = f.program[m]  # the chunks of a split hook's tiles: views of the stored result
-                parts = torch.split(denv[s.inputs[0]], [int(eval_dim(z, dims)) for z in s.attrs["sizes"]], dim=s.attrs["axis"])
+            for s, sp_sizes in eval_splits:  # the chunks of a split hook's tiles: views of the stored result
+                parts = torch.split(denv[s.inputs[0]], sp_sizes, dim=s.attrs["axis"])
                 for o, val in zip(s.outputs, parts):
                     denv[o] = val
             pending = list(steps)
@@ -2094,6 +2331,7 @@ def _verify_hooked(f: Fused, h: Hooked, combos: "Sequence[Mapping[str, int]]", s
                         "tile it stores); export with verify=False to write the plan anyway"
                     )
             checked += 1
+        seen.add(key)
     return {"runs": checked, "buckets": len(combos), "seeds": len(seeds), "against": "U(R_acc(P))" if h.contract == "accumulator" else "U(P)"}
 
 
@@ -2102,40 +2340,48 @@ def _sample(torch: Any, t: TensorType, sizes: "tuple[int, ...]", seed: int, devi
     the special values themselves at the start."""
     from ._reference import torch_dtype
 
-    gen = torch.Generator(device="cpu")
-    gen.manual_seed(seed)
+    gen, gen_dev = _make_generator(torch, device, seed)
     n = 1
     for s in sizes:
         n *= s
     name = t.dtype.name
     dt = torch_dtype(torch, t.dtype)
     if name in ("f32", "bf16", "f16"):
-        x = torch.randn(n, generator=gen) * torch.pow(2.0, torch.randint(-24, 25, (n,), generator=gen).float())
+        x = torch.randn((n,), generator=gen, device=gen_dev) * torch.pow(2.0, torch.randint(-24, 25, (n,), generator=gen, device=gen_dev).float())
         x = x.to(dt)
         bits = {"f32": torch.int32, "bf16": torch.int16, "f16": torch.int16}[name]
         width = 32 if name == "f32" else 16
-        rnd = torch.randint(-(2 ** (width - 1)), 2 ** (width - 1), (n,), generator=gen, dtype=torch.int64).to(bits).view(dt)
-        pick = torch.rand(n, generator=gen) < 0.125
+        rnd = torch.randint(-(2 ** (width - 1)), 2 ** (width - 1), (n,), generator=gen, dtype=torch.int64, device=gen_dev).to(bits).view(dt)
+        pick = torch.rand((n,), generator=gen, device=gen_dev) < 0.125
         x = torch.where(pick, rnd, x)
         if name == "f32":
             special = [0, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00000, 0x7F800001, 0xFFC12345, 0x00000001, 0x007FFFFF, 0x7F7FFFFF, 0x00800000]
-            sp = torch.tensor([s - (1 << 32) if s >= 1 << 31 else s for s in special], dtype=torch.int32).view(torch.float32)
+            sp = torch.tensor([s - (1 << 32) if s >= 1 << 31 else s for s in special], dtype=torch.int32, device=gen_dev).view(torch.float32)
         else:
             special = [0, 0x8000, 0x7F80 if name == "bf16" else 0x7C00, 0xFF80 if name == "bf16" else 0xFC00, 0x7FC0 if name == "bf16" else 0x7E00,
                        0x7F81 if name == "bf16" else 0x7C01, 0xFFC1 if name == "bf16" else 0xFE01, 0x0001, 0x007F if name == "bf16" else 0x03FF]
-            sp = torch.tensor([s - (1 << 16) if s >= 1 << 15 else s for s in special], dtype=torch.int16).view(dt)
+            sp = torch.tensor([s - (1 << 16) if s >= 1 << 15 else s for s in special], dtype=torch.int16, device=gen_dev).view(dt)
         m = min(n, sp.numel())
-        x[:m] = sp[:m]
+        if m:
+            x[:m] = sp[:m]
     elif name in ("e4m3", "e5m2"):
-        x = torch.randint(0, 256, (n,), generator=gen, dtype=torch.int64).to(torch.uint8).view(dt)
+        x = torch.randint(0, 256, (n,), generator=gen, dtype=torch.int64, device=gen_dev).to(torch.uint8).view(dt)
     elif name == "u8":
-        x = torch.randint(0, 256, (n,), generator=gen, dtype=torch.int64).to(torch.uint8)
+        x = torch.randint(0, 256, (n,), generator=gen, dtype=torch.int64, device=gen_dev).to(torch.uint8)
     else:
-        x = torch.randint(-(1 << 20), 1 << 20, (n,), generator=gen, dtype=torch.int64).to(dt)
-    return x.reshape(sizes).to(device)
+        x = torch.randint(-(1 << 20), 1 << 20, (n,), generator=gen, dtype=torch.int64, device=gen_dev).to(dt)
+    out = x.reshape(sizes)
+    return out if gen_dev == device else out.to(device)
 
 
-def verify(gop: Any, combos: "Sequence[Mapping[str, int]]", *, seeds: "Sequence[int]" = (0, 1), device: Any = None) -> "dict[int, Any]":
+def verify(
+    gop: Any,
+    combos: "Sequence[Mapping[str, int]]",
+    *,
+    seeds: "Sequence[int]" = (0, 1),
+    device: Any = None,
+    _verified: "set[Any] | None" = None,
+) -> "dict[int, Any]":
     """Run every region of more than one op of ``gop`` against its ops one by one (``jit``, on ``device``: torch's current one by default), on
     seeded inputs, at every bucket combination of ``combos``, and compare the bytes; raises :class:`TilefishFusionError` at the first difference.
     Returns, per region index, what was checked."""
@@ -2146,55 +2392,97 @@ def verify(gop: Any, combos: "Sequence[Mapping[str, int]]", *, seeds: "Sequence[
     f = fused(gop)
     if device is None:
         device = torch.device("cuda", torch.cuda.current_device())
+    seen: "set[Any]" = set() if _verified is None else _verified
+    seed_key = tuple(seeds)
+    dev_key = _device_key(device, torch)
     results: "dict[int, Any]" = {}
-    for r in f.fused_regions:
-        steps = _unfused_region(f, r)
-        checked = 0
-        for combo in combos:
-            dims = {d: combo[d.name] for v in r.inputs for s in v.type.shape for d in s.free_dims() if d.name in combo}
-            for seed in seeds:
-                env: "dict[Value, Any]" = {}
-                for k, v in enumerate(r.inputs):
-                    sizes = tuple(int(eval_dim(s, dims)) for s in v.type.shape)  # type: ignore[arg-type]
+    with _ir.frontend_scope():
+        for r in f.fused_regions:
+            ir_digest = _region_verify_ir_digest(f, r)
+            steps = None
+            checked = 0
+            for combo in combos:
+                dims = {
+                    d: combo[d.name]
+                    for v in (*r.inputs, *r.outputs)
+                    for s in (
+                        *v.type.shape,
+                        *(
+                            (
+                                *(x for x in v.type.layout_strides() if x is not None),
+                                *((v.type.offset,) if v.type.offset is not None else ()),
+                            )
+                            if r.reads.get(v) == "strided"
+                            else ()
+                        ),
+                    )
+                    for d in s.free_dims()
+                    if d.name in combo
+                }
+                input_specs = []
+                for v in r.inputs:
                     t = v.type
-                    if isinstance(t.dtype, DType) and t.dtype.is_bool:
-                        env[v] = torch.randint(0, 2, sizes, generator=torch.Generator(device="cpu").manual_seed(seed * 31 + k), dtype=torch.int64).to(torch.uint8).to(device)
-                    elif t.devscalar:
-                        env[v] = _sample(torch, TensorType((), t.dtype), (1,), seed * 31 + k, device).reshape(())
-                    elif r.reads.get(v) == "strided":  # a view of the graph's layout at this bucket, over a storage of its extent
+                    sizes = tuple(int(eval_dim(s, dims)) for s in t.shape)  # type: ignore[arg-type]
+                    read_mode = r.reads.get(v)
+                    if read_mode == "strided":
                         strides = tuple(int(eval_dim(s, dims)) for s in t.layout_strides())  # type: ignore[arg-type]
                         offset = int(eval_dim(t.offset, dims))  # type: ignore[arg-type]
-                        extent = offset + 1 + sum((n - 1) * s for n, s in zip(sizes, strides))
-                        base = _sample(torch, TensorType((), t.dtype), (extent,), seed * 1009 + k * 31 + extent, device)
-                        env[v] = base.as_strided(sizes, strides, offset)
+                        input_specs.append((str(t.dtype), bool(t.devscalar), read_mode, sizes, strides, offset))
                     else:
-                        env[v] = _sample(torch, t, sizes, seed * 1009 + k * 31 + sum(sizes), device)
-                got = runtime.run(r.kernel, *[env[v] for v in r.inputs])
-                got = list(got) if isinstance(got, tuple) else [got]
-                # the same ops one kernel each, every intermediate stored (a mask as u8)
-                denv = dict(env)
-                pending = list(steps)
-                while pending:  # in an order their values allow (a region joined to its consumer comes where its inputs are)
-                    step = next((s for s in pending if all(v in denv for v in s[1])), pending[0])
-                    pending.remove(step)
-                    kern, ins, outs, how = step
-                    res = runtime.run(kern, *[denv[v].contiguous() if how.get(v) == "materialised" else denv[v] for v in ins])
-                    res = list(res) if isinstance(res, tuple) else [res]
-                    for o, val in zip(outs, res):
-                        denv[o] = val
-                for o, a in zip(r.outputs, got):
-                    b = denv[o]
-                    if a.dtype != b.dtype or tuple(a.shape) != tuple(b.shape) or not _same_bytes(torch, a, b):
-                        where = f"region {r.kernel.name} (graph '{f.source.name}', nodes {sorted({f.origin[k] for k in r.nodes})}), output {o.ref}"
-                        raise TilefishFusionError(
-                            f"{where} at {dict(combo) or 'its only size'}, seed {seed}: the fused kernel's bytes are not those of its ops one by one "
-                            f"({_count_diff(torch, a, b)} of {a.numel()} elements differ). This is a bug of tilefish or of the toolchain; export with "
-                            "verify=False to write the plan anyway"
-                        )
-                checked += 1
-        results[r.index] = {"runs": checked, "buckets": len(combos), "seeds": len(seeds)}
-    for h in f.hooked:  # a region in an extern's epilogue hook: the pair against the extern and the region's ops (docs/en/rfcs/0003-epilogue-fusion.md)
-        results[h.region.index] = _verify_hooked(f, h, combos, seeds, device)
+                        input_specs.append((str(t.dtype), bool(t.devscalar), read_mode, sizes))
+                output_specs = tuple(
+                    (str(o.type.dtype), tuple(int(eval_dim(s, dims)) for s in o.type.shape))  # type: ignore[arg-type]
+                    for o in r.outputs
+                )
+                key = ("plain", r.kernel.name, ir_digest, tuple(input_specs), output_specs, seed_key, dev_key)
+                if key in seen:
+                    checked += len(seeds)
+                    continue
+                if steps is None:
+                    steps = _unfused_region(f, r)
+                for seed in seeds:
+                    env: "dict[Value, Any]" = {}
+                    for k, (v, spec) in enumerate(zip(r.inputs, input_specs)):
+                        sizes = spec[3]
+                        t = v.type
+                        if isinstance(t.dtype, DType) and t.dtype.is_bool:
+                            env[v] = _sample_bool(torch, sizes, seed * 31 + k, device)
+                        elif t.devscalar:
+                            env[v] = _sample(torch, TensorType((), t.dtype), (1,), seed * 31 + k, device).reshape(())
+                        elif r.reads.get(v) == "strided":  # a view of the graph's layout at this bucket, over a storage of its extent
+                            strides, offset = spec[4], spec[5]
+                            extent = offset + 1 + sum((n - 1) * s for n, s in zip(sizes, strides))
+                            base = _sample(torch, TensorType((), t.dtype), (extent,), seed * 1009 + k * 31 + extent, device)
+                            env[v] = base.as_strided(sizes, strides, offset)
+                        else:
+                            env[v] = _sample(torch, t, sizes, seed * 1009 + k * 31 + sum(sizes), device)
+                    got = runtime.run(r.kernel, *[env[v] for v in r.inputs])
+                    got = list(got) if isinstance(got, tuple) else [got]
+                    # the same ops one kernel each, every intermediate stored (a mask as u8)
+                    denv = dict(env)
+                    pending = list(steps)
+                    while pending:  # in an order their values allow (a region joined to its consumer comes where its inputs are)
+                        step = next((s for s in pending if all(v in denv for v in s[1])), pending[0])
+                        pending.remove(step)
+                        kern, ins, outs, how = step
+                        res = runtime.run(kern, *[denv[v].contiguous() if how.get(v) == "materialised" else denv[v] for v in ins])
+                        res = list(res) if isinstance(res, tuple) else [res]
+                        for o, val in zip(outs, res):
+                            denv[o] = val
+                    for o, a in zip(r.outputs, got):
+                        b = denv[o]
+                        if a.dtype != b.dtype or tuple(a.shape) != tuple(b.shape) or not _same_bytes(torch, a, b):
+                            where = f"region {r.kernel.name} (graph '{f.source.name}', nodes {sorted({f.origin[k] for k in r.nodes})}), output {o.ref}"
+                            raise TilefishFusionError(
+                                f"{where} at {dict(combo) or 'its only size'}, seed {seed}: the fused kernel's bytes are not those of its ops one by one "
+                                f"({_count_diff(torch, a, b)} of {a.numel()} elements differ). This is a bug of tilefish or of the toolchain; export with "
+                                "verify=False to write the plan anyway"
+                            )
+                    checked += 1
+                seen.add(key)
+            results[r.index] = {"runs": checked, "buckets": len(combos), "seeds": len(seeds)}
+        for h in f.hooked:  # a region in an extern's epilogue hook: the pair against the extern and the region's ops (docs/en/rfcs/0003-epilogue-fusion.md)
+            results[h.region.index] = _verify_hooked(f, h, combos, seeds, device, _verified=seen)
     return results
 
 
@@ -2210,7 +2498,14 @@ def _count_diff(torch: Any, a: Any, b: Any) -> int:
     return int((a.contiguous().view(view) != b.contiguous().view(view)).sum().item())
 
 
-def verify_for_export(gop: Any, combos: "Sequence[Mapping[str, int]]", cap: int, verify_flag: "bool | None") -> "dict[int, Any] | None":
+def verify_for_export(
+    gop: Any,
+    combos: "Sequence[Mapping[str, int]]",
+    cap: int,
+    verify_flag: "bool | None",
+    *,
+    _verified: "set[Any] | None" = None,
+) -> "dict[int, Any] | None":
     """What ``export`` does: verify the fused regions of ``gop`` when the graph or the call asks for it and a CUDA device of architecture ``cap`` is
     here; returns the results (``None``: nothing to verify, or not asked), or a ``{"skipped": why}`` per region with a warning when no such device is."""
     if not has_arithmetic(gop):
@@ -2240,7 +2535,7 @@ def verify_for_export(gop: Any, combos: "Sequence[Mapping[str, int]]", cap: int,
             stacklevel=3,
         )
         return {r.index: {"skipped": why} for r in [*f.fused_regions, *(h.region for h in f.hooked)]}
-    return verify(gop, combos)
+    return verify(gop, combos, _verified=_verified)
 
 
 __all__ = ["Fusion", "TilefishFusionError", "TilefishFusionWarning", "fusion", "fused", "planned_graph", "report", "verify"]

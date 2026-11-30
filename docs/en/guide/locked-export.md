@@ -161,8 +161,9 @@ digest, and no host reads it: the manifest, the plans, every digest and every cu
 ## What a locked export checks, in order
 
 1. The lock reads strictly (no duplicate key, every field typed, every pin ID referenced and matching its library kind); `arch=` is the lock's; the
-   tilefish, Triton and ptxas versions are the lock's (the ptxas Triton compiles with, `TRITON_PTXAS_PATH`, or for an export of prebuilt PTX only,
-   `TILEFISH_PTXAS_PATH`).
+   tilefish, Triton and ptxas versions are the lock's (the `ptxas` tilefish resolves for `arch=`: `TRITON_PTXAS_PATH` when set, else on `sm_100+`
+   `TRITON_PTXAS_BLACKWELL_PATH` or auto-detected `triton/backends/nvidia/bin/ptxas-blackwell` / `torch/bin/ptxas` before Triton's default `ptxas`
+   and `PATH`; or for an export of prebuilt PTX only, `TILEFISH_PTXAS_PATH` first).
 2. Each library step takes the lock's record of its stem (`library.<op>.entries.<stem>` + `pins.<id>`), whose `declaration_digest` must be the
    declaration's on a device of the lock's SM count (an operator, option or bucket that changed is refused); a `cublaslt.matmul` declared
    `contract="measured-exact"` is refused a `binary-defined` pin, and one with a canary (the default) needs the lock's canary, as an export does; the

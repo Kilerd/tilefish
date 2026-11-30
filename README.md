@@ -111,13 +111,9 @@ cargo add tilefish                    # the Rust host (default bindings: cuda-12
 cmake -S crates/tilefish-capi -B build && cmake --build build   # the C/C++ host, from this repository
 ```
 
-The Rust and C/C++ hosts default to `cuda-12080` bindings (requiring a CUDA 12.8 or newer driver); to target another driver version (`cuda-12040`, `cuda-13000`, `cuda-13020`), pass `--no-default-features --features cuda-12040` (or `-DTILEFISH_CARGO_FEATURES=cuda-12040` to CMake).
+The Rust and C/C++ hosts default to `cuda-12080` bindings (requiring a CUDA 12.8 or newer driver); on Unix, default `cuda-12080` prebuilt wheels and crates reuse an already-mapped `libcublasLt.so.13` / `libcudnn.so.9` (such as `torch+cu130` and `nvidia.cu13.lib` wheels) without dual-loading conflicting system CUDA Toolkit libraries. To target another CUDA driver binding directly (`cuda-12040`, `cuda-13000`, `cuda-13020`), pass `--no-default-features --features cuda-12040` (or `-DTILEFISH_CARGO_FEATURES=cuda-12040` to CMake).
 
-Building for sm_103 needs a newer `ptxas` than the one Triton 3.5.1 bundles
-(CUDA 12.8's, which cannot target `sm_103a`): set `TRITON_PTXAS_PATH` to the
-`ptxas` of CUDA 12.9 or newer. A build that fails for this reason says so, and
-the GPU tests that build for an architecture the `ptxas` cannot target skip,
-naming it.
+When building for Blackwell architectures (`sm_100+`, including B300 `sm_103` and RTX 5090 `sm_120`), tilefish automatically probes `triton/backends/nvidia/bin/ptxas-blackwell` and `torch/bin/ptxas` (verifying target support) before falling back to Triton's default `ptxas` and `PATH`. If your environment only bundles an older `ptxas` that cannot target the architecture (such as Triton 3.5.1's CUDA 12.8 `ptxas` for `sm_103a`), set `TRITON_PTXAS_PATH` (which always takes highest priority over auto-detection) to a CUDA 12.9+ `ptxas` (`TILEFISH_PTXAS_PATH` remains highest priority for prebuilt PTX assembly). A build that fails for this reason says so, and the GPU tests that build for an architecture the `ptxas` cannot target skip, naming it.
 
 ## Quick start
 

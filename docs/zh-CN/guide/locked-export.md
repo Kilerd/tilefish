@@ -122,7 +122,7 @@ tilefish-lock diff locks/old.lock.json locks/new.lock.json
 
 ## 锁定导出按顺序检查什么
 
-1. lock 被严格读取（没有重复的键，每个字段都有类型，每个 pin ID 均被引用且与库类型匹配）；`arch=` 是 lock 的架构；tilefish、Triton 和 ptxas 的版本是 lock 的版本（Triton 编译所用的 ptxas，即 `TRITON_PTXAS_PATH`，或者对只有预构建 PTX 的导出，`TILEFISH_PTXAS_PATH`）。
+1. lock 被严格读取（没有重复的键，每个字段都有类型，每个 pin ID 均被引用且与库类型匹配）；`arch=` 是 lock 的架构；tilefish、Triton 和 ptxas 的版本是 lock 的版本（即 tilefish 为 `arch=` 解析出的 `ptxas`：设置了 `TRITON_PTXAS_PATH` 时优先使用它，否则在 `sm_100+` 上依次尝试 `TRITON_PTXAS_BLACKWELL_PATH` 以及自动探测的 `triton/backends/nvidia/bin/ptxas-blackwell` / `torch/bin/ptxas`，再回退到 Triton 默认的 `ptxas` 和 `PATH`；对只有预构建 PTX 的导出，`TILEFISH_PTXAS_PATH` 优先）。
 2. 每个库步骤取 lock 中它的 stem 的记录（`library.<op>.entries.<stem>` + `pins.<id>`），其 `declaration_digest` 必须是该声明在一个 SM 数与 lock 相同的设备上的 digest（改变了的算子、选项或 bucket 会被拒绝）；声明了 `contract="measured-exact"` 的 `cublaslt.matmul` 会拒绝一个 `binary-defined` 的 pin，带 canary 的（默认如此）需要 lock 中的 canary，与导出一样；由它生成的条目必须通过 manifest 读取方的每一条规则（`docs/zh-CN/manifest-schema-3.md` 第 9 节）。**不询问任何启发式，不加载任何库，不在设备上运行任何东西，无论有没有设备。**
 3. 导出会验证的每个融合区域（graph 的 `verify`，或 `verify=`）取 lock 中对它的记录。
 4. 每个二进制文件构建出来后，在写出任何东西之前，先与 `kernels.<stem>` 对照（先比工具链，再比 `sha256`，并说明机器码是否不同）。

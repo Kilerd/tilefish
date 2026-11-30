@@ -44,7 +44,10 @@ tree sum 65 us and its ten unfused kernels 103 us (the speed table is in `docs/e
 
 **Checked at every export.** `export` runs every region of more than one op against its ops one by one, `jit` on the device, at every bucket, on seeded inputs that
 reach every corner (NaNs with payloads, infinities, subnormals, signed zeros), and refuses the export at a difference (`verify=False` opts out; on a device of
-another architecture the check is skipped with a `TilefishFusionWarning`). It writes `<graph>.fusion.json` next to the plan, the **fusion report**: for every
+another architecture the check is skipped with a `TilefishFusionWarning`). To keep multi-layer, multi-bucket exports fast without weakening this guarantee,
+verification deduplicates isomorphic fused regions and hooked epilogues across layers, redundant buckets, and graphs in a plan set by canonical IR digest plus
+concrete shapes, strides, offsets, dtypes, seeds, and device, builds unfused single-op decompositions lazily only on cache misses, and samples verification
+tensors directly on device — preserving identical byte-for-byte results as well as `<graph>.fusion.json` and `tilefish.lock.v3` schemas. It writes `<graph>.fusion.json` next to the plan, the **fusion report**: for every
 region the ops of the body it took, what it reads (where it is, or a copy), what it writes, every rounding it
 keeps and the rewrites of the mode; `tilefish.fusion_report(graph)` and `tilefish.verify_fusion(graph)` give the same on demand. A view that is not
 dense (the halves above, a head, a transpose) is read where it is, a stride per axis (by a row region of version 1, copied by `tilefish.contiguous`

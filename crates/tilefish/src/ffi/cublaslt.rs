@@ -1,18 +1,19 @@
-//! cuBLASLt through cudarc's `cublaslt::result` and `cublaslt::sys`: what one pinned GEMM needs, as safe items over the `unsafe` calls.
+//! cuBLASLt through `cudarc::cublaslt::sys` types and `crate::ffi::dl`'s dynamic loader: what one pinned GEMM needs, as safe items
+//! over the `unsafe` calls.
 //!
 //! cudarc's safe `CudaBlasLT::matmul` always asks the heuristic for an algorithm and cannot take a pinned one, so this crate calls the
 //! library the way Python's `_cublaslt.py` does: a matmul descriptor and the matrix layouts of the problem, `cublasLtMatmulAlgoInit` and
 //! the configuration and capability attributes (to vet 64 bytes of an algorithm that only the library that made them can judge),
-//! `cublasLtMatmulAlgoCheck` and `cublasLtMatmul`. Every `unsafe` call is in this file, with the reason it is sound beside it; what is
-//! decided with the answers (the vetting, the order of the calls) is `crate::gemm`, which has no `unsafe`.
+//! `cublasLtMatmulAlgoCheck` and `cublasLtMatmul`. Every `unsafe` call is in this file (and `crate::ffi::dl`), with the reason it is sound
+//! beside it; what is decided with the answers (the vetting, the order of the calls) is `crate::gemm`, which has no `unsafe`.
 //!
-//! The library is cudarc's dynamically loaded `libcublasLt`: it is opened when the first function of it is called, and cudarc **panics**
-//! when it is missing, so every entry point here is behind [`available`], which the callers check first.
+//! On Unix, symbols are resolved through `crate::ffi::dl` (preferring an explicitly preloaded handle, `RTLD_DEFAULT`, or `RTLD_NOLOAD`
+//! before touching disk) so a process that already mapped a wheel's `libcublasLt.so.13` never dual-loads a system `libcublasLt.so`.
+//! On non-Unix targets, calls delegate to `cudarc::cublaslt::sys`. Every entry point here is behind [`available`], which callers check first.
 
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use cudarc::cublaslt::result;
 use cudarc::cublaslt::sys;
 use cudarc::driver::CudaContext;
 
@@ -22,6 +23,623 @@ use crate::library::ScaleMode;
 use crate::library::{GemmEpilogue, GemmForm};
 use crate::quant::ScalarFormat;
 use crate::tensor::DType;
+
+#[allow(unsafe_code)]
+mod raw {
+    #[cfg(unix)]
+    use std::ffi::c_int;
+    use std::ffi::c_void;
+    #[cfg(unix)]
+    use std::sync::{Mutex, OnceLock};
+
+    use cudarc::cublaslt::sys;
+
+    #[cfg(unix)]
+    use crate::ffi::dl::{load_sym, resolve_cublaslt_handle};
+
+    #[cfg(unix)]
+    struct Syms {
+        get_version: unsafe extern "C" fn() -> usize,
+        create: unsafe extern "C" fn(*mut sys::cublasLtHandle_t) -> sys::cublasStatus_t,
+        destroy: unsafe extern "C" fn(sys::cublasLtHandle_t) -> sys::cublasStatus_t,
+        matmul_algo_init: unsafe extern "C" fn(
+            sys::cublasLtHandle_t,
+            sys::cublasComputeType_t,
+            sys::cudaDataType,
+            sys::cudaDataType,
+            sys::cudaDataType,
+            sys::cudaDataType,
+            sys::cudaDataType,
+            c_int,
+            *mut sys::cublasLtMatmulAlgo_t,
+        ) -> sys::cublasStatus_t,
+        matmul_algo_config_get_attribute: unsafe extern "C" fn(
+            *const sys::cublasLtMatmulAlgo_t,
+            sys::cublasLtMatmulAlgoConfigAttributes_t,
+            *mut c_void,
+            usize,
+            *mut usize,
+        ) -> sys::cublasStatus_t,
+        matmul_algo_config_set_attribute: unsafe extern "C" fn(
+            *mut sys::cublasLtMatmulAlgo_t,
+            sys::cublasLtMatmulAlgoConfigAttributes_t,
+            *const c_void,
+            usize,
+        ) -> sys::cublasStatus_t,
+        matmul_algo_cap_get_attribute: unsafe extern "C" fn(
+            *const sys::cublasLtMatmulAlgo_t,
+            sys::cublasLtMatmulAlgoCapAttributes_t,
+            *mut c_void,
+            usize,
+            *mut usize,
+        ) -> sys::cublasStatus_t,
+        matrix_layout_create: unsafe extern "C" fn(
+            *mut sys::cublasLtMatrixLayout_t,
+            sys::cudaDataType,
+            u64,
+            u64,
+            i64,
+        ) -> sys::cublasStatus_t,
+        matrix_layout_destroy: unsafe extern "C" fn(sys::cublasLtMatrixLayout_t) -> sys::cublasStatus_t,
+        matmul_desc_create: unsafe extern "C" fn(
+            *mut sys::cublasLtMatmulDesc_t,
+            sys::cublasComputeType_t,
+            sys::cudaDataType,
+        ) -> sys::cublasStatus_t,
+        matmul_desc_set_attribute: unsafe extern "C" fn(
+            sys::cublasLtMatmulDesc_t,
+            sys::cublasLtMatmulDescAttributes_t,
+            *const c_void,
+            usize,
+        ) -> sys::cublasStatus_t,
+        matmul_desc_destroy: unsafe extern "C" fn(sys::cublasLtMatmulDesc_t) -> sys::cublasStatus_t,
+        matmul_algo_check: unsafe extern "C" fn(
+            sys::cublasLtHandle_t,
+            sys::cublasLtMatmulDesc_t,
+            sys::cublasLtMatrixLayout_t,
+            sys::cublasLtMatrixLayout_t,
+            sys::cublasLtMatrixLayout_t,
+            sys::cublasLtMatrixLayout_t,
+            *const sys::cublasLtMatmulAlgo_t,
+            *mut sys::cublasLtMatmulHeuristicResult_t,
+        ) -> sys::cublasStatus_t,
+        matmul: unsafe extern "C" fn(
+            sys::cublasLtHandle_t,
+            sys::cublasLtMatmulDesc_t,
+            *const c_void,
+            *const c_void,
+            sys::cublasLtMatrixLayout_t,
+            *const c_void,
+            sys::cublasLtMatrixLayout_t,
+            *const c_void,
+            *const c_void,
+            sys::cublasLtMatrixLayout_t,
+            *mut c_void,
+            sys::cublasLtMatrixLayout_t,
+            *const sys::cublasLtMatmulAlgo_t,
+            *mut c_void,
+            usize,
+            sys::cudaStream_t,
+        ) -> sys::cublasStatus_t,
+    }
+
+    #[cfg(unix)]
+    static SYMS: OnceLock<Syms> = OnceLock::new();
+    #[cfg(unix)]
+    static SYMS_INIT: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    fn resolve() -> Option<Syms> {
+        let h = resolve_cublaslt_handle()?;
+        Some(Syms {
+            get_version: load_sym!(h, c"cublasLtGetVersion", unsafe extern "C" fn() -> usize),
+            create: load_sym!(
+                h,
+                c"cublasLtCreate",
+                unsafe extern "C" fn(*mut sys::cublasLtHandle_t) -> sys::cublasStatus_t
+            ),
+            destroy: load_sym!(
+                h,
+                c"cublasLtDestroy",
+                unsafe extern "C" fn(sys::cublasLtHandle_t) -> sys::cublasStatus_t
+            ),
+            matmul_algo_init: load_sym!(
+                h,
+                c"cublasLtMatmulAlgoInit",
+                unsafe extern "C" fn(
+                    sys::cublasLtHandle_t,
+                    sys::cublasComputeType_t,
+                    sys::cudaDataType,
+                    sys::cudaDataType,
+                    sys::cudaDataType,
+                    sys::cudaDataType,
+                    sys::cudaDataType,
+                    c_int,
+                    *mut sys::cublasLtMatmulAlgo_t,
+                ) -> sys::cublasStatus_t
+            ),
+            matmul_algo_config_get_attribute: load_sym!(
+                h,
+                c"cublasLtMatmulAlgoConfigGetAttribute",
+                unsafe extern "C" fn(
+                    *const sys::cublasLtMatmulAlgo_t,
+                    sys::cublasLtMatmulAlgoConfigAttributes_t,
+                    *mut c_void,
+                    usize,
+                    *mut usize,
+                ) -> sys::cublasStatus_t
+            ),
+            matmul_algo_config_set_attribute: load_sym!(
+                h,
+                c"cublasLtMatmulAlgoConfigSetAttribute",
+                unsafe extern "C" fn(
+                    *mut sys::cublasLtMatmulAlgo_t,
+                    sys::cublasLtMatmulAlgoConfigAttributes_t,
+                    *const c_void,
+                    usize,
+                ) -> sys::cublasStatus_t
+            ),
+            matmul_algo_cap_get_attribute: load_sym!(
+                h,
+                c"cublasLtMatmulAlgoCapGetAttribute",
+                unsafe extern "C" fn(
+                    *const sys::cublasLtMatmulAlgo_t,
+                    sys::cublasLtMatmulAlgoCapAttributes_t,
+                    *mut c_void,
+                    usize,
+                    *mut usize,
+                ) -> sys::cublasStatus_t
+            ),
+            matrix_layout_create: load_sym!(
+                h,
+                c"cublasLtMatrixLayoutCreate",
+                unsafe extern "C" fn(
+                    *mut sys::cublasLtMatrixLayout_t,
+                    sys::cudaDataType,
+                    u64,
+                    u64,
+                    i64,
+                ) -> sys::cublasStatus_t
+            ),
+            matrix_layout_destroy: load_sym!(
+                h,
+                c"cublasLtMatrixLayoutDestroy",
+                unsafe extern "C" fn(sys::cublasLtMatrixLayout_t) -> sys::cublasStatus_t
+            ),
+            matmul_desc_create: load_sym!(
+                h,
+                c"cublasLtMatmulDescCreate",
+                unsafe extern "C" fn(
+                    *mut sys::cublasLtMatmulDesc_t,
+                    sys::cublasComputeType_t,
+                    sys::cudaDataType,
+                ) -> sys::cublasStatus_t
+            ),
+            matmul_desc_set_attribute: load_sym!(
+                h,
+                c"cublasLtMatmulDescSetAttribute",
+                unsafe extern "C" fn(
+                    sys::cublasLtMatmulDesc_t,
+                    sys::cublasLtMatmulDescAttributes_t,
+                    *const c_void,
+                    usize,
+                ) -> sys::cublasStatus_t
+            ),
+            matmul_desc_destroy: load_sym!(
+                h,
+                c"cublasLtMatmulDescDestroy",
+                unsafe extern "C" fn(sys::cublasLtMatmulDesc_t) -> sys::cublasStatus_t
+            ),
+            matmul_algo_check: load_sym!(
+                h,
+                c"cublasLtMatmulAlgoCheck",
+                unsafe extern "C" fn(
+                    sys::cublasLtHandle_t,
+                    sys::cublasLtMatmulDesc_t,
+                    sys::cublasLtMatrixLayout_t,
+                    sys::cublasLtMatrixLayout_t,
+                    sys::cublasLtMatrixLayout_t,
+                    sys::cublasLtMatrixLayout_t,
+                    *const sys::cublasLtMatmulAlgo_t,
+                    *mut sys::cublasLtMatmulHeuristicResult_t,
+                ) -> sys::cublasStatus_t
+            ),
+            matmul: load_sym!(
+                h,
+                c"cublasLtMatmul",
+                unsafe extern "C" fn(
+                    sys::cublasLtHandle_t,
+                    sys::cublasLtMatmulDesc_t,
+                    *const c_void,
+                    *const c_void,
+                    sys::cublasLtMatrixLayout_t,
+                    *const c_void,
+                    sys::cublasLtMatrixLayout_t,
+                    *const c_void,
+                    *const c_void,
+                    sys::cublasLtMatrixLayout_t,
+                    *mut c_void,
+                    sys::cublasLtMatrixLayout_t,
+                    *const sys::cublasLtMatmulAlgo_t,
+                    *mut c_void,
+                    usize,
+                    sys::cudaStream_t,
+                ) -> sys::cublasStatus_t
+            ),
+        })
+    }
+
+    #[cfg(unix)]
+    fn syms() -> Option<&'static Syms> {
+        if let Some(s) = SYMS.get() {
+            return Some(s);
+        }
+        let _guard = SYMS_INIT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = SYMS.get() {
+            return Some(s);
+        }
+        let resolved = resolve()?;
+        Some(SYMS.get_or_init(|| resolved))
+    }
+
+    pub(super) fn available() -> bool {
+        #[cfg(unix)]
+        {
+            syms().is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: `is_culib_present` only tries to open the library by its usual names and calls no function in it.
+            unsafe { sys::is_culib_present() }
+        }
+    }
+
+    pub(super) unsafe fn get_version() -> usize {
+        #[cfg(unix)]
+        {
+            // SAFETY: caller checked `available()`; `get_version` takes no arguments.
+            syms().map_or(0, |s| unsafe { (s.get_version)() })
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller checked `available()`; `cublasLtGetVersion` takes no arguments.
+            unsafe { sys::cublasLtGetVersion() }
+        }
+    }
+
+    pub(super) unsafe fn create(handle: *mut sys::cublasLtHandle_t) -> sys::cublasStatus_t {
+        #[cfg(unix)]
+        {
+            let Some(s) = syms() else {
+                return sys::cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+            };
+            // SAFETY: caller upholds `cublasLtCreate` preconditions.
+            unsafe { (s.create)(handle) }
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller upholds `cublasLtCreate` preconditions.
+            unsafe { sys::cublasLtCreate(handle) }
+        }
+    }
+
+    pub(super) unsafe fn destroy(handle: sys::cublasLtHandle_t) -> sys::cublasStatus_t {
+        #[cfg(unix)]
+        {
+            let Some(s) = syms() else {
+                return sys::cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+            };
+            // SAFETY: caller upholds `cublasLtDestroy` preconditions.
+            unsafe { (s.destroy)(handle) }
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller upholds `cublasLtDestroy` preconditions.
+            unsafe { sys::cublasLtDestroy(handle) }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn matmul_algo_init(
+        handle: sys::cublasLtHandle_t,
+        compute_type: sys::cublasComputeType_t,
+        scale_type: sys::cudaDataType,
+        a_type: sys::cudaDataType,
+        b_type: sys::cudaDataType,
+        c_type: sys::cudaDataType,
+        d_type: sys::cudaDataType,
+        algo_id: i32,
+        algo: *mut sys::cublasLtMatmulAlgo_t,
+    ) -> sys::cublasStatus_t {
+        #[cfg(unix)]
+        {
+            let Some(s) = syms() else {
+                return sys::cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+            };
+            // SAFETY: caller upholds `cublasLtMatmulAlgoInit` preconditions.
+            unsafe {
+                (s.matmul_algo_init)(handle, compute_type, scale_type, a_type, b_type, c_type, d_type, algo_id, algo)
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller upholds `cublasLtMatmulAlgoInit` preconditions.
+            unsafe {
+                sys::cublasLtMatmulAlgoInit(
+                    handle,
+                    compute_type,
+                    scale_type,
+                    a_type,
+                    b_type,
+                    c_type,
+                    d_type,
+                    algo_id,
+                    algo,
+                )
+            }
+        }
+    }
+
+    pub(super) unsafe fn matmul_algo_config_get_attribute(
+        algo: *const sys::cublasLtMatmulAlgo_t,
+        attr: sys::cublasLtMatmulAlgoConfigAttributes_t,
+        buf: *mut c_void,
+        size_in_bytes: usize,
+        size_written: *mut usize,
+    ) -> sys::cublasStatus_t {
+        #[cfg(unix)]
+        {
+            let Some(s) = syms() else {
+                return sys::cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+            };
+            // SAFETY: caller upholds `cublasLtMatmulAlgoConfigGetAttribute` preconditions.
+            unsafe { (s.matmul_algo_config_get_attribute)(algo, attr, buf, size_in_bytes, size_written) }
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller upholds `cublasLtMatmulAlgoConfigGetAttribute` preconditions.
+            unsafe { sys::cublasLtMatmulAlgoConfigGetAttribute(algo, attr, buf, size_in_bytes, size_written) }
+        }
+    }
+
+    pub(super) unsafe fn matmul_algo_config_set_attribute(
+        algo: *mut sys::cublasLtMatmulAlgo_t,
+        attr: sys::cublasLtMatmulAlgoConfigAttributes_t,
+        buf: *const c_void,
+        size_in_bytes: usize,
+    ) -> sys::cublasStatus_t {
+        #[cfg(unix)]
+        {
+            let Some(s) = syms() else {
+                return sys::cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+            };
+            // SAFETY: caller upholds `cublasLtMatmulAlgoConfigSetAttribute` preconditions.
+            unsafe { (s.matmul_algo_config_set_attribute)(algo, attr, buf, size_in_bytes) }
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller upholds `cublasLtMatmulAlgoConfigSetAttribute` preconditions.
+            unsafe { sys::cublasLtMatmulAlgoConfigSetAttribute(algo, attr, buf, size_in_bytes) }
+        }
+    }
+
+    pub(super) unsafe fn matmul_algo_cap_get_attribute(
+        algo: *const sys::cublasLtMatmulAlgo_t,
+        attr: sys::cublasLtMatmulAlgoCapAttributes_t,
+        buf: *mut c_void,
+        size_in_bytes: usize,
+        size_written: *mut usize,
+    ) -> sys::cublasStatus_t {
+        #[cfg(unix)]
+        {
+            let Some(s) = syms() else {
+                return sys::cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+            };
+            // SAFETY: caller upholds `cublasLtMatmulAlgoCapGetAttribute` preconditions.
+            unsafe { (s.matmul_algo_cap_get_attribute)(algo, attr, buf, size_in_bytes, size_written) }
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller upholds `cublasLtMatmulAlgoCapGetAttribute` preconditions.
+            unsafe { sys::cublasLtMatmulAlgoCapGetAttribute(algo, attr, buf, size_in_bytes, size_written) }
+        }
+    }
+
+    pub(super) unsafe fn matrix_layout_create(
+        mat_layout: *mut sys::cublasLtMatrixLayout_t,
+        data_type: sys::cudaDataType,
+        rows: u64,
+        cols: u64,
+        ld: i64,
+    ) -> sys::cublasStatus_t {
+        #[cfg(unix)]
+        {
+            let Some(s) = syms() else {
+                return sys::cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+            };
+            // SAFETY: caller upholds `cublasLtMatrixLayoutCreate` preconditions.
+            unsafe { (s.matrix_layout_create)(mat_layout, data_type, rows, cols, ld) }
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller upholds `cublasLtMatrixLayoutCreate` preconditions.
+            unsafe { sys::cublasLtMatrixLayoutCreate(mat_layout, data_type, rows, cols, ld) }
+        }
+    }
+
+    pub(super) unsafe fn matrix_layout_destroy(mat_layout: sys::cublasLtMatrixLayout_t) -> sys::cublasStatus_t {
+        #[cfg(unix)]
+        {
+            let Some(s) = syms() else {
+                return sys::cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+            };
+            // SAFETY: caller upholds `cublasLtMatrixLayoutDestroy` preconditions.
+            unsafe { (s.matrix_layout_destroy)(mat_layout) }
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller upholds `cublasLtMatrixLayoutDestroy` preconditions.
+            unsafe { sys::cublasLtMatrixLayoutDestroy(mat_layout) }
+        }
+    }
+
+    pub(super) unsafe fn matmul_desc_create(
+        matmul_desc: *mut sys::cublasLtMatmulDesc_t,
+        compute_type: sys::cublasComputeType_t,
+        scale_type: sys::cudaDataType,
+    ) -> sys::cublasStatus_t {
+        #[cfg(unix)]
+        {
+            let Some(s) = syms() else {
+                return sys::cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+            };
+            // SAFETY: caller upholds `cublasLtMatmulDescCreate` preconditions.
+            unsafe { (s.matmul_desc_create)(matmul_desc, compute_type, scale_type) }
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller upholds `cublasLtMatmulDescCreate` preconditions.
+            unsafe { sys::cublasLtMatmulDescCreate(matmul_desc, compute_type, scale_type) }
+        }
+    }
+
+    pub(super) unsafe fn matmul_desc_set_attribute(
+        matmul_desc: sys::cublasLtMatmulDesc_t,
+        attr: sys::cublasLtMatmulDescAttributes_t,
+        buf: *const c_void,
+        size_in_bytes: usize,
+    ) -> sys::cublasStatus_t {
+        #[cfg(unix)]
+        {
+            let Some(s) = syms() else {
+                return sys::cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+            };
+            // SAFETY: caller upholds `cublasLtMatmulDescSetAttribute` preconditions.
+            unsafe { (s.matmul_desc_set_attribute)(matmul_desc, attr, buf, size_in_bytes) }
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller upholds `cublasLtMatmulDescSetAttribute` preconditions.
+            unsafe { sys::cublasLtMatmulDescSetAttribute(matmul_desc, attr, buf, size_in_bytes) }
+        }
+    }
+
+    pub(super) unsafe fn matmul_desc_destroy(matmul_desc: sys::cublasLtMatmulDesc_t) -> sys::cublasStatus_t {
+        #[cfg(unix)]
+        {
+            let Some(s) = syms() else {
+                return sys::cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+            };
+            // SAFETY: caller upholds `cublasLtMatmulDescDestroy` preconditions.
+            unsafe { (s.matmul_desc_destroy)(matmul_desc) }
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller upholds `cublasLtMatmulDescDestroy` preconditions.
+            unsafe { sys::cublasLtMatmulDescDestroy(matmul_desc) }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn matmul_algo_check(
+        handle: sys::cublasLtHandle_t,
+        operation_desc: sys::cublasLtMatmulDesc_t,
+        a_desc: sys::cublasLtMatrixLayout_t,
+        b_desc: sys::cublasLtMatrixLayout_t,
+        c_desc: sys::cublasLtMatrixLayout_t,
+        d_desc: sys::cublasLtMatrixLayout_t,
+        algo: *const sys::cublasLtMatmulAlgo_t,
+        result: *mut sys::cublasLtMatmulHeuristicResult_t,
+    ) -> sys::cublasStatus_t {
+        #[cfg(unix)]
+        {
+            let Some(s) = syms() else {
+                return sys::cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+            };
+            // SAFETY: caller upholds `cublasLtMatmulAlgoCheck` preconditions.
+            unsafe { (s.matmul_algo_check)(handle, operation_desc, a_desc, b_desc, c_desc, d_desc, algo, result) }
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller upholds `cublasLtMatmulAlgoCheck` preconditions.
+            unsafe {
+                sys::cublasLtMatmulAlgoCheck(handle, operation_desc, a_desc, b_desc, c_desc, d_desc, algo, result)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn matmul(
+        handle: sys::cublasLtHandle_t,
+        compute_desc: sys::cublasLtMatmulDesc_t,
+        alpha: *const c_void,
+        a: *const c_void,
+        a_desc: sys::cublasLtMatrixLayout_t,
+        b: *const c_void,
+        b_desc: sys::cublasLtMatrixLayout_t,
+        beta: *const c_void,
+        c: *const c_void,
+        c_desc: sys::cublasLtMatrixLayout_t,
+        d: *mut c_void,
+        d_desc: sys::cublasLtMatrixLayout_t,
+        algo: *const sys::cublasLtMatmulAlgo_t,
+        workspace: *mut c_void,
+        workspace_size_in_bytes: usize,
+        stream: sys::cudaStream_t,
+    ) -> sys::cublasStatus_t {
+        #[cfg(unix)]
+        {
+            let Some(s) = syms() else {
+                return sys::cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+            };
+            // SAFETY: caller upholds `cublasLtMatmul` preconditions.
+            unsafe {
+                (s.matmul)(
+                    handle,
+                    compute_desc,
+                    alpha,
+                    a,
+                    a_desc,
+                    b,
+                    b_desc,
+                    beta,
+                    c,
+                    c_desc,
+                    d,
+                    d_desc,
+                    algo,
+                    workspace,
+                    workspace_size_in_bytes,
+                    stream,
+                )
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // SAFETY: caller upholds `cublasLtMatmul` preconditions.
+            unsafe {
+                sys::cublasLtMatmul(
+                    handle,
+                    compute_desc,
+                    alpha,
+                    a,
+                    a_desc,
+                    b,
+                    b_desc,
+                    beta,
+                    c,
+                    c_desc,
+                    d,
+                    d_desc,
+                    algo,
+                    workspace,
+                    workspace_size_in_bytes,
+                    stream,
+                )
+            }
+        }
+    }
+}
 
 const COMPUTE_32F: sys::cublasComputeType_t = sys::cublasComputeType_t::CUBLAS_COMPUTE_32F;
 const R_32F: sys::cudaDataType = sys::cudaDataType::CUDA_R_32F;
@@ -66,18 +684,15 @@ const OP_N: i32 = 0;
 const OP_T: i32 = 1;
 
 /// Whether libcublasLt can be loaded on this machine (it is opened and kept open when it is there; nothing in it is called).
-#[allow(unsafe_code)]
 pub(crate) fn available() -> bool {
-    // SAFETY: `is_culib_present` only tries to open the library by its usual names, running its initializers as any use of it does, and
-    // calls no function in it.
-    unsafe { sys::is_culib_present() }
+    raw::available()
 }
 
 /// `cublasLtGetVersion()`: the version of the library this process has (`120804` for 12.8.4). The caller has checked [`available`].
 #[allow(unsafe_code)]
 pub(crate) fn version() -> u64 {
     // SAFETY: the function takes no arguments, and the library is there (the caller checked).
-    unsafe { sys::cublasLtGetVersion() as u64 }
+    unsafe { raw::get_version() as u64 }
 }
 
 /// A cuBLASLt handle, destroyed when it is dropped. It holds no per-call state (the workspace, the descriptors and the pointers are arguments
@@ -97,10 +712,12 @@ unsafe impl Sync for Handle {}
 
 impl Handle {
     /// A handle for the device of `ctx`, made with that context current on this thread.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(unsafe_code, clippy::too_many_arguments)]
     pub(crate) fn new(ctx: &CudaContext) -> Result<Self> {
         ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
-        let raw = result::create_handle().map_err(Error::cublas("cublasLtCreate"))?;
+        let mut raw: sys::cublasLtHandle_t = std::ptr::null_mut();
+        // SAFETY: `raw` is a live local out-pointer that `cublasLtCreate` initializes on success.
+        unsafe { raw::create(&mut raw) }.result().map_err(Error::cublas("cublasLtCreate"))?;
         Ok(Self { raw })
     }
 }
@@ -108,9 +725,9 @@ impl Handle {
 impl Drop for Handle {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
-        // SAFETY: `raw` was made by `create_handle` and is destroyed once, here. A failure is ignored: there is nothing to do about it in a
+        // SAFETY: `raw` was made by `cublasLtCreate` and is destroyed once, here. A failure is ignored: there is nothing to do about it in a
         // destructor.
-        let _ = unsafe { result::destroy_handle(self.raw) };
+        let _ = unsafe { raw::destroy(self.raw) };
     }
 }
 
@@ -146,8 +763,7 @@ impl Algo {
         let mut algo = sys::cublasLtMatmulAlgo_t { data: [0; 8] };
         let (ab, cd) = (format_data_type(form.elem)?, data_type(form.out));
         // SAFETY: `handle` is live; `algo` is a live local struct the library fills.
-        let status =
-            unsafe { sys::cublasLtMatmulAlgoInit(handle.raw, COMPUTE_32F, R_32F, ab, ab, cd, cd, id, &mut algo) };
+        let status = unsafe { raw::matmul_algo_init(handle.raw, COMPUTE_32F, R_32F, ab, ab, cd, cd, id, &mut algo) };
         status.result().map_err(Error::cublas("cublasLtMatmulAlgoInit"))?;
         Ok(Self(algo))
     }
@@ -174,7 +790,7 @@ fn config_get<T: Copy + Default>(algo: &Algo, attr: ConfigAttr, call: &'static s
     let (mut value, mut written) = (T::default(), 0usize);
     // SAFETY: `algo` is a live algorithm struct; the buffer is the live local `value`, of the `size_of::<T>()` bytes it is told, a plain integer.
     let status = unsafe {
-        sys::cublasLtMatmulAlgoConfigGetAttribute(
+        raw::matmul_algo_config_get_attribute(
             &algo.0,
             attr,
             std::ptr::from_mut(&mut value).cast::<c_void>(),
@@ -190,7 +806,7 @@ fn config_get<T: Copy + Default>(algo: &Algo, attr: ConfigAttr, call: &'static s
 fn config_set<T: Copy>(algo: &mut Algo, attr: ConfigAttr, value: T, call: &'static str) -> Result<()> {
     // SAFETY: `algo` is a live algorithm struct; the buffer is the live local `value`, of the `size_of::<T>()` bytes it is told, a plain integer.
     let status = unsafe {
-        sys::cublasLtMatmulAlgoConfigSetAttribute(
+        raw::matmul_algo_config_set_attribute(
             &mut algo.0,
             attr,
             std::ptr::from_ref(&value).cast::<c_void>(),
@@ -240,7 +856,7 @@ fn cap_get<T: Copy + Default>(algo: &Algo, attr: CapAttr) -> Result<T> {
     let (mut value, mut written) = (T::default(), 0usize);
     // SAFETY: as `config_get`.
     let status = unsafe {
-        sys::cublasLtMatmulAlgoCapGetAttribute(
+        raw::matmul_algo_cap_get_attribute(
             &algo.0,
             attr,
             std::ptr::from_mut(&mut value).cast::<c_void>(),
@@ -258,13 +874,12 @@ fn cap_get_list(algo: &Algo, attr: CapAttr) -> Result<Vec<u32>> {
     const CALL: &str = "cublasLtMatmulAlgoCapGetAttribute";
     let mut written = 0usize;
     // SAFETY: a size query: a null buffer of size 0 is the documented way to ask how many bytes the list has.
-    let status =
-        unsafe { sys::cublasLtMatmulAlgoCapGetAttribute(&algo.0, attr, std::ptr::null_mut(), 0, &mut written) };
+    let status = unsafe { raw::matmul_algo_cap_get_attribute(&algo.0, attr, std::ptr::null_mut(), 0, &mut written) };
     status.result().map_err(Error::cublas(CALL))?;
     let mut values = vec![0u32; written / size_of::<u32>()];
     // SAFETY: the buffer is `values`, of exactly the `size_of_val(&values)` bytes it is told.
     let status = unsafe {
-        sys::cublasLtMatmulAlgoCapGetAttribute(
+        raw::matmul_algo_cap_get_attribute(
             &algo.0,
             attr,
             values.as_mut_ptr().cast::<c_void>(),
@@ -313,20 +928,24 @@ impl Algo {
 struct Layout(sys::cublasLtMatrixLayout_t);
 
 impl Layout {
+    #[allow(unsafe_code)]
+    fn create(dtype: sys::cudaDataType, rows: u64, cols: u64, ld: i64) -> Result<Self> {
+        let mut raw: sys::cublasLtMatrixLayout_t = std::ptr::null_mut();
+        // SAFETY: `raw` is a live local out-pointer initialized on success.
+        unsafe { raw::matrix_layout_create(&mut raw, dtype, rows, cols, ld) }
+            .result()
+            .map_err(Error::cublas("cublasLtMatrixLayoutCreate"))?;
+        Ok(Self(raw))
+    }
+
     /// A column-major matrix of `dtype`, `rows` x `cols` with leading dimension `ld`.
     fn new(dtype: DType, rows: u64, cols: u64, ld: i64) -> Result<Self> {
-        Ok(Self(
-            result::create_matrix_layout(data_type(dtype), rows, cols, ld)
-                .map_err(Error::cublas("cublasLtMatrixLayoutCreate"))?,
-        ))
+        Self::create(data_type(dtype), rows, cols, ld)
     }
 
     /// A column-major matrix of logical [`ScalarFormat`] (including FP8 and 4-bit FP4 `E2M1`), `rows` x `cols` in logical elements.
     fn new_format(fmt: ScalarFormat, rows: u64, cols: u64, ld: i64) -> Result<Self> {
-        Ok(Self(
-            result::create_matrix_layout(format_data_type(fmt)?, rows, cols, ld)
-                .map_err(Error::cublas("cublasLtMatrixLayoutCreate"))?,
-        ))
+        Self::create(format_data_type(fmt)?, rows, cols, ld)
     }
 }
 
@@ -336,8 +955,8 @@ impl Drop for Layout {
         if self.0.is_null() {
             return; // a problem whose construction failed before this layout was made
         }
-        // SAFETY: made by `create_matrix_layout`, destroyed once, here; a failure is ignored in a destructor.
-        let _ = unsafe { result::destroy_matrix_layout(self.0) };
+        // SAFETY: made by `cublasLtMatrixLayoutCreate`, destroyed once, here; a failure is ignored in a destructor.
+        let _ = unsafe { raw::matrix_layout_destroy(self.0) };
     }
 }
 
@@ -369,16 +988,15 @@ fn desc_set<T: Copy>(
 ) -> Result<()> {
     // SAFETY: `desc` is a live descriptor (the caller made it and has not destroyed it); the buffer is the live local `value`, of the
     // `size_of::<T>()` bytes it is told, a plain integer or pointer.
-    unsafe {
-        result::set_matmul_desc_attribute(desc, attr, std::ptr::from_ref(&value).cast::<c_void>(), size_of::<T>())
-    }
-    .map_err(Error::cublas("cublasLtMatmulDescSetAttribute"))
+    unsafe { raw::matmul_desc_set_attribute(desc, attr, std::ptr::from_ref(&value).cast::<c_void>(), size_of::<T>()) }
+        .result()
+        .map_err(Error::cublas("cublasLtMatmulDescSetAttribute"))
 }
 
 impl Problem {
     /// The problem of sizes `m`, `n`, `k` (tilefish's) of `form` with `epilogue`, `bias` the address of the bias vector of an epilogue that has
     /// one (and only of one), for `sm_count_target` SMs (`CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET`; `None`: unset, the device's count).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(unsafe_code, clippy::too_many_arguments)]
     pub(crate) fn new(
         m: u64,
         n: u64,
@@ -393,7 +1011,11 @@ impl Problem {
         let ld = |v: u64| {
             i64::try_from(v).map_err(|_| Error::Launch("a size of the problem does not fit 64 bits".to_owned()))
         };
-        let desc = result::create_matmul_desc(COMPUTE_32F, R_32F).map_err(Error::cublas("cublasLtMatmulDescCreate"))?;
+        let mut desc: sys::cublasLtMatmulDesc_t = std::ptr::null_mut();
+        // SAFETY: `desc` is a live local out-pointer initialized on success.
+        unsafe { raw::matmul_desc_create(&mut desc, COMPUTE_32F, R_32F) }
+            .result()
+            .map_err(Error::cublas("cublasLtMatmulDescCreate"))?;
         // from here on the descriptor is owned by `problem`, so an error destroys it
         let mut problem = Self {
             desc,
@@ -479,8 +1101,8 @@ impl Problem {
 impl Drop for Problem {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
-        // SAFETY: made by `create_matmul_desc`, destroyed once, here; a failure is ignored in a destructor.
-        let _ = unsafe { result::destroy_matmul_desc(self.desc) };
+        // SAFETY: made by `cublasLtMatmulDescCreate`, destroyed once, here; a failure is ignored in a destructor.
+        let _ = unsafe { raw::matmul_desc_destroy(self.desc) };
     }
 }
 
@@ -503,7 +1125,7 @@ pub(crate) fn check(handle: &Handle, problem: &Problem, algo: &Algo) -> Result<C
     };
     // SAFETY: the handle, the descriptor and the layouts are live; `algo` and `answer` are live locals.
     let status = unsafe {
-        sys::cublasLtMatmulAlgoCheck(
+        raw::matmul_algo_check(
             handle.raw,
             problem.desc,
             problem.a.0,
@@ -556,15 +1178,15 @@ pub(crate) unsafe fn matmul(
     // SAFETY: the handle, the descriptor, the layouts and the algorithm are live; alpha and beta are live locals (host pointer mode); the
     // rest is the caller's contract.
     unsafe {
-        result::matmul(
+        raw::matmul(
             handle.raw,
             problem.desc,
             std::ptr::from_ref(&alpha).cast::<c_void>(),
-            std::ptr::from_ref(&beta).cast::<c_void>(),
             addresses.b as *const c_void,
             problem.a.0,
             addresses.a as *const c_void,
             problem.b.0,
+            std::ptr::from_ref(&beta).cast::<c_void>(),
             c as *const c_void,
             problem.d.0,
             addresses.out as *mut c_void,
@@ -575,5 +1197,6 @@ pub(crate) unsafe fn matmul(
             stream.cast(),
         )
     }
+    .result()
     .map_err(Error::cublas("cublasLtMatmul"))
 }

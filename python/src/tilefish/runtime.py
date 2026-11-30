@@ -700,7 +700,8 @@ def build_for_device(spec: CompileSpec, fn: Any, device_index: int, instrument: 
     with _probe.instrumenting(cfg):
         digest = _ir_digest_of(spec, fn, cap, extra)
     environment = repr(sorted(_cache.codegen_environment().items()))
-    key = (spec.stem, cap, spec._fingerprint(), digest, repr(sorted(extra.items())), tuple(sorted(files.items())), environment)
+    ptxas_env = (os.environ.get("TRITON_PTXAS_PATH", ""), os.environ.get("TRITON_PTXAS_BLACKWELL_PATH", ""))
+    key = (spec.stem, cap, spec._fingerprint(), digest, repr(sorted(extra.items())), tuple(sorted(files.items())), environment, ptxas_env)
     if cfg is not None:
         key += (repr(sorted(cfg.key().items())),)
     with _lock:
@@ -771,7 +772,15 @@ def build_binary_for_device(spec: CompileSpec, target: Any, device_index: int) -
 
     torch = _torch()
     cap = _capability(torch, device_index)
-    key = (spec.stem, cap, spec._fingerprint(), tuple(sorted(target.digests.items())), os.environ.get("TILEFISH_PTXAS_PATH", ""))
+    key = (
+        spec.stem,
+        cap,
+        spec._fingerprint(),
+        tuple(sorted(target.digests.items())),
+        os.environ.get("TILEFISH_PTXAS_PATH", ""),
+        os.environ.get("TRITON_PTXAS_PATH", ""),
+        os.environ.get("TRITON_PTXAS_BLACKWELL_PATH", ""),
+    )
     with _lock:
         built = _builds.get(key)
     if built is None:

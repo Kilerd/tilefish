@@ -652,16 +652,20 @@ def _mapped_paths() -> "list[str]":
 def _wheel_path() -> "str | None":
     import importlib.util
 
-    try:
-        spec = importlib.util.find_spec("nvidia.cudnn.lib")
-    except (ImportError, ValueError):
-        return None
-    if spec is None or not spec.submodule_search_locations:
-        return None
-    for directory in spec.submodule_search_locations:
-        candidates = sorted(p for p in glob.glob(os.path.join(directory, "libcudnn.so*")) if _LIB_NAME.match(os.path.basename(p)))
-        if candidates:
-            return os.path.realpath(candidates[-1])
+    for pkg in ("nvidia.cudnn.lib", "nvidia.cu13.lib"):
+        try:
+            spec = importlib.util.find_spec(pkg)
+        except (ImportError, ValueError):
+            continue
+        if spec is None or not spec.submodule_search_locations:
+            continue
+        for directory in spec.submodule_search_locations:
+            candidates = sorted(
+                (p for p in glob.glob(os.path.join(directory, "libcudnn.so*")) if _LIB_NAME.match(os.path.basename(p))),
+                key=lambda p: (tuple(int(n) for n in re.findall(r"\d+", os.path.basename(p))), os.path.basename(p)),
+            )
+            if candidates:
+                return os.path.realpath(candidates[-1])
     return None
 
 

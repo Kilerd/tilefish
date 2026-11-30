@@ -131,5 +131,5 @@ Verified on **NVIDIA GeForce RTX 5090 (`sm_120`, Blackwell)** with **cuBLASLt 13
 
 Notes for CUDA 13 environments:
 
-* `crates/tilefish` defaults to `cuda-12080` (`libcublasLt.so.12`). On CUDA 13 wheels (such as PyTorch `cu130`/`cu132`, which ship `libcublasLt.so.13`), build with `--no-default-features --features cuda-13000` or `cuda-13020`.
+* `crates/tilefish` defaults to `cuda-12080` driver bindings, and on Unix its dynamic loader resolves `libcublasLt` / `libcudnn` via explicit `preload_cuda_lib` handles → `RTLD_DEFAULT` → `RTLD_NOLOAD` versioned SONAMEs → versioned-first fallback (while Python preloading also discovers `nvidia.cu13.lib` wheels). Default `cuda-12080` prebuilt wheels therefore interoperate cleanly with PyTorch `cu130`/`cu132` (`libcublasLt.so.13` and `libcudnn.so.9`) without dual-loading conflicting system CUDA Toolkit libraries; `--no-default-features --features cuda-13000` or `cuda-13020` is only needed if you explicitly want CUDA 13 driver-API bindings in Rust/C++.
 * `e5m2 × e5m2` is not a valid Tensor Core operand pair in cuBLASLt (`e4m3 × e4m3` is the standard inference pairing).
