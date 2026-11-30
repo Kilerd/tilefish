@@ -5,7 +5,9 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
-## Unreleased
+## tilefish 0.0.20 (2026-11-30)
+
+Unified PyPI and crates.io release (`0.0.20`), verified end-to-end on real **NVIDIA B300 MIG (`sm_103`, Blackwell)** with PyTorch 2.10+cu130, cuBLASLt 13.1 (`130100`), and Triton 3.6.0. Manifest schema 3 and plan schema 1 (`tilefish.plan.v1`) remain backward-compatible.
 
 ### CUDA 13 & Single-Handle `libcublasLt` / `libcudnn` Loading
 
