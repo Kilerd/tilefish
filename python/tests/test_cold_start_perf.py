@@ -196,7 +196,7 @@ def test_native_replay_skips_duplicate_python_gpu_canary_while_keeping_metadata_
     def mm_bias(a: Tensor[Rb, 64, bf16], b: Tensor[64, 64, bf16], bias: Tensor[64, bf16]) -> Tensor[Rb, 64, bf16]: ...
 
     @tilefish.graph(inputs=("a",), weights=("b", "bias"))
-    def g_mm(a: Tensor[Rb, 64, bf16], b: Tensor[64, 64, bf16], bias: Tensor[64, 64, bf16]):
+    def g_mm(a: Tensor[Rb, 64, bf16], b: Tensor[64, 64, bf16], bias: Tensor[64, bf16]):
         return mm_bias(a, b, bias)
 
     p = tilefish.plan(g_mm)
