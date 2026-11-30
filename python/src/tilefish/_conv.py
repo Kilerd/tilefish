@@ -717,7 +717,18 @@ def check_canary(built: BuiltConv, device_index: int) -> None:
         return
     spec = built.spec
     pin_json = json.dumps(built.pin.to_json(), sort_keys=True)
-    key = (device_index, built.stem, built.arch, pin_json, built.cudnn_version, spec.workspace_bytes, canary["seed"], canary["y_digest"])
+    key = (
+        device_index,
+        spec.problem,
+        built.arch,
+        built.sm_count,
+        _run_target(spec, built.pin),
+        pin_json,
+        built.cudnn_version,
+        spec.workspace_bytes,
+        canary["seed"],
+        canary["y_digest"],
+    )
     with _canary_lock:
         if key in _canaries_passed:
             return
@@ -741,7 +752,9 @@ def check_canary(built: BuiltConv, device_index: int) -> None:
         _canaries_passed.add(key)
 
 
-def built_from_manifest(manifest: Any, spec: ConvSpec, arch: str, sm_count: int, device_index: "int | None" = None) -> BuiltConv:
+def built_from_manifest(
+    manifest: Any, spec: ConvSpec, arch: str, sm_count: int, device_index: "int | None" = None, *, canary: bool = True
+) -> BuiltConv:
     """The pinned convolution of ``spec`` from a manifest, for a device of ``arch`` with ``sm_count`` SMs, after the checks of a replay: the entry is
     there, was pinned on a device of this SM count, is what the declaration asks for, has a pin of the declaration's API (the table's, when it imports),
     and the process has the cuDNN version that chose it and no ``NVIDIA_TF32_OVERRIDE``."""
@@ -795,7 +808,7 @@ def built_from_manifest(manifest: Any, spec: ConvSpec, arch: str, sm_count: int,
                 + (want.what if want is not None else f"none for {arch} with {sm_count} SMs and cuDNN {pinned_by}")
             )
     built = BuiltConv(spec, arch, pin, pinned_by, pinned_on, entry.get("canary"))
-    if built.canary is not None:
+    if canary and built.canary is not None:
         from ._library import _device_index
 
         check_canary(built, _device_index(device_index))

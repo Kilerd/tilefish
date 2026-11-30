@@ -18,10 +18,12 @@
 //! ([`DevicePtr::from_raw`](crate::DevicePtr::from_raw)) on the capturing stream: the driver copies `kernelParams` at the call. A
 //! launch of tensors made of cudarc slices on a capturing stream is refused.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use cudarc::driver::CudaFunction;
+use cudarc::driver::{CudaFunction, CudaModule};
 use cudarc::driver::sys::{CUdevice_attribute, CUfunction_attribute};
 use cudarc::nvrtc::Ptx;
 
@@ -76,9 +78,47 @@ impl fmt::Display for Arch {
     }
 }
 
+type ModuleCache = HashMap<(usize, String), Weak<CudaModule>>;
+
+/// Content-addressed loaded `CUmodule` cache shared across stems and separate `Manifest` loads on the same `CUcontext`.
+///
+/// Keyed by `(cu_ctx, cubin_sha256)`. Entries are held weakly; because each `CudaModule` keeps its `CudaContext`
+/// alive, a live entry's `CUcontext` address cannot be reused by another context while its `Weak` upgrades.
+static LOADED_MODULES: LazyLock<Mutex<ModuleCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn load_module_cached(ctx: &Arc<CudaContext>, sha256: &str, cubin: &[u8]) -> Result<Arc<CudaModule>> {
+    let key = (ctx.cu_ctx() as usize, sha256.to_owned());
+    {
+        let mut modules = LOADED_MODULES.lock().unwrap_or_else(|p| p.into_inner());
+        modules.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(found) = modules.get(&key).and_then(Weak::upgrade) {
+            return Ok(found);
+        }
+    }
+    let loaded = ctx.load_module(Ptx::from_binary(cubin.to_vec())).map_err(Error::driver("cuModuleLoadData"))?;
+    let existing = {
+        let mut modules = LOADED_MODULES.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = modules.get(&key).and_then(Weak::upgrade) {
+            Some(prev)
+        } else {
+            modules.insert(key, Arc::downgrade(&loaded));
+            None
+        }
+    };
+    match existing {
+        Some(prev) => {
+            drop(loaded);
+            Ok(prev)
+        }
+        None => Ok(loaded),
+    }
+}
+
 struct Loaded {
     // the function first: it holds its module, which holds the context, and is gone before this struct's own handle on it
     function: CudaFunction,
+    /// Whether `cuFuncLoad` has already succeeded for this function (avoids redundant driver calls across plans/buckets).
+    func_loaded: AtomicBool,
     context: Arc<CudaContext>,
     device: DeviceInfo,
     /// The SMs a persistent kernel's grid is resolved for (the device's, or the partition the manifest says the host runs on); `None` for any
@@ -153,6 +193,17 @@ impl Kernel {
         &self.loaded.function
     }
 
+    /// Eagerly load this function's machine code (`cuFuncLoad`) at most once per loaded kernel.
+    pub(crate) fn ensure_loaded(&self) -> Result<()> {
+        if self.loaded.func_loaded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.loaded.context.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
+        ffi::plan::load_function(&self.loaded.function)?;
+        self.loaded.func_loaded.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// The operator of the binary.
     pub fn op(&self) -> &str {
         &self.loaded.op
@@ -189,13 +240,19 @@ impl Kernel {
         self.check_with(tensors, &[])
     }
 
+    /// Check every precondition, grid limit, and TMA descriptor parameter without calling `cuTensorMapEncodeTiled`.
+    /// Used during plan instantiation with synthetic external addresses before real addresses are encoded at launch/capture.
+    pub(crate) fn check_without_maps(&self, tensors: &[TensorArg<'_>], given: &[(&str, i64)]) -> Result<Prepared> {
+        self.plan.prepare_for(tensors, given, Some(&self.loaded.device), self.loaded.sm_count)
+    }
+
     /// [`Kernel::check`] of a call that gives the values of the binary's fixed arguments per call (`given`, by name: a prebuilt binary's
     /// `const[i32]` or `const[i64]` with no default; [`Plan::given_names`]).
     ///
     /// The `CUtensorMap` of every TMA descriptor parameter is encoded here (`cuTensorMapEncodeTiled`), from the tensor of the call: a launch
     /// passes the maps of its own tensors, and a launch on a capturing stream is captured with them by value.
     pub fn check_with(&self, tensors: &[TensorArg<'_>], given: &[(&str, i64)]) -> Result<Prepared> {
-        let mut prepared = self.plan.prepare_for(tensors, given, Some(&self.loaded.device), self.loaded.sm_count)?;
+        let mut prepared = self.check_without_maps(tensors, given)?;
         if !prepared.maps.is_empty() {
             ffi::encode_tensor_maps(&mut prepared)?;
         }
@@ -348,7 +405,6 @@ impl Manifest {
     pub fn kernel(&self, ctx: &Arc<CudaContext>, name: &str, buckets: &[(&str, u64)], arch: Arch) -> Result<Kernel> {
         let index = self.select(name, buckets, &arch.to_string())?;
         let entry = &self.entries[index];
-        let plan = Plan::new(entry)?;
         let device_arch = Arch::of_context(ctx)?;
         if device_arch != arch {
             return Err(Error::Unsupported(format!(
@@ -397,6 +453,7 @@ impl Manifest {
         {
             return Ok(Kernel { loaded, plan: Arc::clone(&cached.plan) });
         }
+        let plan = Plan::new(entry)?;
         let max_grid = max_grid(attribute)?;
         let shared_optin = attribute(
             CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
@@ -405,8 +462,7 @@ impl Manifest {
         if entry.symbol.contains('\0') {
             return Err(Error::Unsupported(format!("the symbol {:?} has a NUL byte", entry.symbol)));
         }
-        let module =
-            ctx.load_module(Ptx::from_binary(entry.cubin.to_vec())).map_err(Error::driver("cuModuleLoadData"))?;
+        let module = load_module_cached(ctx, &entry.sha256, &entry.cubin)?;
         let function = module.load_function(&entry.symbol).map_err(Error::driver("cuModuleGetFunction"))?;
         let who = format!("'{}' ({})", entry.stem, entry.arch);
         // the loaded function must take the parameters of the manifest's ABI, with the sizes it says (Python's `_check_params`): a prebuilt
@@ -437,6 +493,7 @@ impl Manifest {
         let kernel = Kernel {
             loaded: Arc::new(Loaded {
                 function,
+                func_loaded: AtomicBool::new(false),
                 context: Arc::clone(ctx),
                 device: DeviceInfo { ordinal: ctx.ordinal() as i32, context: Some(ctx.cu_ctx() as usize), max_grid },
                 sm_count,

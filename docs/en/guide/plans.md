@@ -32,9 +32,10 @@ stream for the run before it and records the event after its last launch, so the
 (a run on the stream of the event's last record skips the wait: runs that stay on one stream cost one `cuEventRecord` each).
 Runs that must run concurrently need an arena each: `lane = tilefish.runtime.share_arena([graph], name="lane1")` is another arena of the same plan
 (its own memory, lock and event; `lane.run(graph, x)` on its stream does not wait for the runs on the first), one per stream (Rust: one instantiation per lane).
-`tilefish.capture(graph, *inputs, devscalars=..., outputs=...)` captures the plan in a CUDA graph of its own: its `replay()` takes the arena's lock and waits for and records that event
+`tilefish.capture(graph, *inputs, devscalars=..., outputs=..., lazy=False)` captures the plan in a CUDA graph of its own: its `replay()` takes the arena's lock and waits for and records that event
 around the graph, as a run does, so **its replays are ordered with every run and replay of the plan, from any thread and on any stream**, and `set_devscalar` changes a device scalar for
-the next replays with no synchronization. A plan run inside your own `torch.cuda.graph(...)` captures too: the wait and the record are external event nodes of the graph, so its arena is
+the next replays with no synchronization. Passing `lazy=True` validates inputs, outputs, and weights upfront (so `cap.outputs` is immediately available) and defers binary loading and CUDA graph
+capture until the first `cap.replay()`, reducing cold-start latency for plans with many buckets. A plan run inside your own `torch.cuda.graph(...)` captures too: the wait and the record are external event nodes of the graph, so its arena is
 the plan's arena and its replays are ordered with the runs whose record they see. But torch's `replay()` takes no lock: **a raw graph replayed while another thread is in the middle of a run
 of the same plan overlaps that run** (wrong bytes, no error), so order the two yourself, replay with `tilefish.runtime.replay_graph(g)` (which takes the arena's lock around `g.replay()`), or use
 `tilefish.capture`. The second thread that uses an arena such a graph holds gets a `TilefishOrderWarning` (an error with `warnings.simplefilter("error", tilefish.TilefishOrderWarning)`).

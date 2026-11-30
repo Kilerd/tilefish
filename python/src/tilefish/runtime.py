@@ -1086,15 +1086,15 @@ def jit_pin(spec: Any, index: int) -> Any:
     return built
 
 
-def replay_pin(spec: Any, manifest: Manifest, index: int) -> Any:
+def replay_pin(spec: Any, manifest: Manifest, index: int, *, canary: bool = True) -> Any:
     """The pin a manifest recorded for a library spec on device ``index``, after checking that it was pinned on a device of this one's SM count,
     that its entry is what the declaration asks for and that the library is the version that chose it."""
     from . import _conv, _library
 
     arch, sms = f"sm_{_capability(_torch(), index)}", _library.sm_count(index)
     if isinstance(spec, _conv.ConvSpec):
-        return _conv.built_from_manifest(manifest, spec, arch, sms, index)
-    return _library.built_from_manifest(manifest, spec, arch, sms, index)
+        return _conv.built_from_manifest(manifest, spec, arch, sms, index, canary=canary)
+    return _library.built_from_manifest(manifest, spec, arch, sms, index, canary=canary)
 
 
 def _run_extern_reference(op: ExternOp, args: "tuple[Any, ...]", kwargs: "dict[str, Any]") -> Any:
@@ -1462,6 +1462,7 @@ def capture(
     stream: Any = None,
     taps: Any = None,
     probes: Any = None,
+    lazy: bool = False,
 ) -> Any:
     """Capture the launch plan of a ``@tilefish.graph`` in a CUDA graph of its own: a :class:`~tilefish._planrun.CapturedPlan`, whose ``replay(stream=None)``
     is ordered with every other run and replay of the plan, from any thread and on any stream (it takes the arena's lock and waits for and records the arena's
@@ -1472,7 +1473,8 @@ def capture(
     ``plan``, ``pin`` and ``trust_directory`` choose the plan as for :func:`run`. The ``CapturedPlan`` keeps the externals and the arena alive. See
     :func:`tilefish._planrun.capture` and ``docs/en/plan-schema-1.md``, section 10. ``probes=`` (a :class:`tilefish.Probes`) captures the instrumented
     variant, whose steps record into a probe region the graph holds the address of: ``CapturedPlan.collect()`` reads a replay's records
-    (``docs/en/instrument.md``)."""
+    (``docs/en/instrument.md``). ``lazy=True`` validates inputs and allocates outputs upfront while deferring CUDA graph capture until the first
+    :meth:`~tilefish._planrun.CapturedPlan.replay`."""
     if not isinstance(op, GraphOp) or isinstance(op, KernelOp):
         raise TilefishRuntimeError(f"tilefish.capture takes a @tilefish.graph, got {op!r}")
     probes = _probes_of(probes)
@@ -1482,7 +1484,7 @@ def capture(
 
     return _capture(
         op, externals, mode=mode, plan=plan, pin=pin, trust_directory=trust_directory, devscalars=devscalars, outputs=outputs, stream=stream, taps=taps,
-        probes=probes,
+        probes=probes, lazy=lazy,
     )
 
 

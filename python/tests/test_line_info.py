@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import sys
 import types
 
@@ -381,12 +382,12 @@ def test_gpu_default_strips_line_info_for_formatting_resilient_cubins(tmp_path, 
         assert ext_a.ptx == ext_b.ptx
         assert ext_a.cubin == ext_b.cubin
         assert ext_a.sha256 == ext_b.sha256 == hashlib.sha256(ext_a.cubin).hexdigest()
-        assert ".loc " not in ext_a.ptx
+        assert re.search(r"\.loc\s+", ext_a.ptx) is None
 
         # With line_info=True, source line info is emitted and shifted lines differ in PTX/cubin while machine code matches.
         ext_a_li = aot.build(ext_spec_a, arch=arch, fn=mod_a.fmt_add_jit, cache=False, line_info=True)
         ext_b_li = aot.build(ext_spec_b, arch=arch, fn=mod_b.fmt_add_jit, cache=False, line_info=True)
-        assert ".loc " in ext_a_li.ptx and ".loc " in ext_b_li.ptx
+        assert re.search(r"\.loc\s+", ext_a_li.ptx) is not None and re.search(r"\.loc\s+", ext_b_li.ptx) is not None
         assert ext_a_li.sha256 != ext_b_li.sha256
         assert ext_a_li.sha256_code == ext_b_li.sha256_code == ext_a.sha256_code
 
@@ -399,9 +400,9 @@ def test_gpu_default_strips_line_info_for_formatting_resilient_cubins(tmp_path, 
         assert built_a.ptx == built_b.ptx
         assert built_a.cubin == built_b.cubin
         assert built_a.sha256 == built_b.sha256
-        assert ".loc " not in built_a.ptx
+        assert re.search(r"\.loc\s+", built_a.ptx) is None
         built_li = aot.build(spec_a, arch=arch, fn=fn_a, cache=False, line_info=True)
-        assert ".loc " in built_li.ptx
+        assert re.search(r"\.loc\s+", built_li.ptx) is not None
         assert built_li.sha256_code == built_a.sha256_code
     finally:
         sys.modules.pop("_tf_fmt_mod_a", None)

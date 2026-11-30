@@ -87,6 +87,7 @@ from . import _ir, _plan, _probe, _selection, runtime
 from ._build import check_launch_config
 from ._launch import (
     TORCH_DTYPE_NAMES,
+    _logical_shape_for_param,
     bind_call,
     bind_infos,
     check_dim_constraints,
@@ -313,6 +314,10 @@ class Backend:
         """A context in which ``stream`` (a ``torch.cuda.Stream``, or ``None`` for the current one) is the current stream of device ``index``."""
         raise NotImplementedError
 
+    def new_capture_stream(self, index: int) -> Any:
+        """Allocate a reusable non-default capture stream for device ``index``, or ``None`` if the backend manages its own."""
+        return None
+
     def capture_graph(self, index: int, stream: Any, enqueue: Any) -> Any:
         """Capture what ``enqueue(stream_handle)`` enqueues in a new CUDA graph on ``stream`` (a ``torch.cuda.Stream``, or ``None`` for a stream of
         its own), in the thread-local capture mode, and return the graph (what :meth:`replay_graph` replays). The capture is ended, and the graph
@@ -471,6 +476,9 @@ class TorchBackend(Backend):
             raise TilefishRuntimeError(f"stream= is a stream of device {stream.device_index}, but the plan runs on device {index}")
         return self.torch.cuda.stream(stream)
 
+    def new_capture_stream(self, index: int) -> Any:
+        return self.torch.cuda.Stream(device=index)
+
     def capture_graph(self, index: int, stream: Any, enqueue: Any) -> Any:
         torch = self.torch
         graph = torch.cuda.CUDAGraph()
@@ -620,8 +628,8 @@ class ReplayProvider:
     def kernel(self, callee: _plan.Callee, spec: Any, index: int) -> Any:
         return runtime.replay_built(callee.target, spec, self.manifest, self.pinned, index)
 
-    def pin(self, spec: Any, index: int) -> Any:
-        return runtime.replay_pin(spec, self.manifest, index)
+    def pin(self, spec: Any, index: int, *, canary: bool = True) -> Any:
+        return runtime.replay_pin(spec, self.manifest, index, canary=canary)
 
 
 # -- the runner --------------------------------------------------------------------------------------------------------------------------
@@ -751,6 +759,19 @@ class _StepRT:
     probe: "_ProbeStep | None" = None  # an instrumented binary of an instrumented runner: where its records go
     native_op: Any = None  # tilefish._native NativeKernel / NativeGemm / NativeConv (single source of truth in mode='replay')
     workspace_bytes: int = 0
+    native_tensor_names: "tuple[str, ...] | None" = None
+    native_given: "dict[str, int] | None" = None
+
+
+@dataclass(frozen=True)
+class _PreboundWeights:
+    """Validated weight tensors and metadata cached once by :func:`weighted` (:class:`WeightedRun`)."""
+
+    tensors: "dict[str, Any]"
+    infos: "dict[str, Any]"
+    equations: "tuple[tuple[Any, ...], ...]"
+    device: "str | None"
+    device_index: "int | None"
 
 
 @dataclass
@@ -967,7 +988,10 @@ class PlanRunner:
         self._backend = backend
         self._doc = plan._doc
         self._buffers = {b["name"]: b for b in self._doc["buffers"]}
+        self._buffer_order = {b["name"]: i for i, b in enumerate(self._doc["buffers"])}
         self._rts: "dict[tuple, _BucketRT]" = {}
+        self._entry_cache: "dict[tuple[Any, ...], Any]" = {}
+        self._capture_streams: "dict[int, Any]" = {}
         self._lock = threading.RLock()
         self.has_library = any(s["kind"] == "library" for s in self._doc["buckets"][0]["steps"])
         self.shared = arena is not None  # the arena is a SharedArena's (other plans run on it too)
@@ -1003,19 +1027,75 @@ class PlanRunner:
         """Allocate the arena of device ``index``, build or load the binary of every step of the given bucket combinations (all of them by default),
         load the functions into the device and create the cuBLASLt handle. Everything a run does that cannot be captured in a CUDA graph is done here
         (and a run does it for itself the first time, outside a capture)."""
+        from . import _cuda
+
         be = self.backend
         if be.capturing(index):
             raise TilefishRuntimeError("a plan cannot be prepared while a CUDA graph is being captured: its arena, binaries and handles are made outside the capture")
+        selected = [dict(values) for values in (buckets if buckets is not None else self.plan.buckets())]
         with _gate.shared(), self._lock, _ir.frontend_scope():  # (the frontend runs once per distinct kernel input, not once per bucket)
             self._arena(index)
-            for values in buckets if buckets is not None else self.plan.buckets():
-                self._bucket(dict(values), index)
+            _preloaded = self._preload_library_entries(selected, index, _cuda.current_partition())
+            for values in selected:
+                self._bucket(values, index)
             be.warm(index, self.has_library)
+            del _preloaded
 
     def _reset(self) -> None:
         """Forget the binaries this runner loaded (``clear_caches`` unloads every module)."""
         with self._lock:
             self._rts.clear()
+            self._entry_cache.clear()
+            self._capture_streams.clear()
+
+    def _capture_stream(self, index: int, stream: Any) -> Any:
+        """Return ``stream`` when supplied, else a reusable per-device non-default capture stream (called under the arena's lock)."""
+        if stream is not None:
+            return stream
+        cached = self._capture_streams.get(index)
+        if cached is None:
+            cached = self.backend.new_capture_stream(index)
+            if cached is not None:
+                self._capture_streams[index] = cached
+        return cached
+
+    def _preload_library_entries(self, bucket_values: "Sequence[Mapping[str, int]]", index: int, partition: Any) -> Any:
+        """Batch-preload uncached library entries in Rust when available (returns a guard keeping weak caches warm)."""
+        be = self.backend
+        if not (isinstance(self.provider, ReplayProvider) and isinstance(be, TorchBackend)):
+            return None
+        if not self.has_library:
+            return None
+        from . import _native_runtime
+
+        callees = self.plan._callees
+        wanted: "list[str]" = []
+        seen: "set[str]" = set()
+        has_gemm = False
+        has_conv = False
+        by_values = {tuple(sorted(b["values"].items())): b["steps"] for b in self._doc["buckets"]}
+        for values in bucket_values:
+            steps_doc = by_values.get(tuple(sorted(values.items())))
+            if not steps_doc:
+                continue
+            for st in steps_doc:
+                if st["kind"] != "library":
+                    continue
+                stem = st["entry"]
+                if stem in seen or ("library", stem, index, partition, True) in self._entry_cache:
+                    continue
+                seen.add(stem)
+                wanted.append(stem)
+                callee = callees.get(stem)
+                if callee is not None and callee.specs:
+                    if _is_conv_spec(callee.specs[0]):
+                        has_conv = True
+                    else:
+                        has_gemm = True
+        if wanted:
+            arch = f"sm_{be.capability(index)}"
+            return _native_runtime.preload_library_entries(self.provider.manifest, wanted, arch, index, has_gemm=has_gemm, has_conv=has_conv)
+        return None
 
     def arena_of(self, index: int) -> "_Arena | None":
         """The arena of this runner on device ``index``, if it exists: the one of this plan's layout (shared by every runner of that layout), or the
@@ -1057,7 +1137,8 @@ class PlanRunner:
     def _bucket(self, values: "Mapping[str, int]", index: int) -> _BucketRT:
         from . import _cuda
 
-        key = (tuple(sorted(values.items())), index, _cuda.current_partition())  # (a persistent kernel is loaded for the SMs of the partition)
+        partition = _cuda.current_partition()
+        key = (tuple(sorted(values.items())), index, partition)  # (a persistent kernel is loaded for the SMs of the partition)
         rt = self._rts.get(key)
         if rt is not None:
             return rt
@@ -1067,13 +1148,17 @@ class PlanRunner:
                 f"the plan of graph '{self.plan.name}' has not been prepared for {dict(values)} on device {index}, and its binaries are not built or loaded "
                 "while a CUDA graph is being captured: run it once outside the capture (or call tilefish.runtime.prepare)"
             )
-        with self._lock:
+        with self._lock, _ir.frontend_scope():
             rt = self._rts.get(key)
             if rt is None:
-                rt = self._rts[key] = self._build(dict(values), index)
+                rt = self._rts[key] = self._build(dict(values), index, partition)
         return rt
 
-    def _build(self, values: "dict[str, int]", index: int) -> _BucketRT:
+    def _build(self, values: "dict[str, int]", index: int, partition: Any = None) -> _BucketRT:
+        from . import _cuda
+
+        if partition is None:
+            partition = _cuda.current_partition()
         be = self.backend
         doc = self._doc
         steps_doc = next((b["steps"] for b in doc["buckets"] if b["values"] == values), None)
@@ -1081,12 +1166,17 @@ class PlanRunner:
             raise TilefishPreconditionError(f"the plan has no bucket {values}", kind="bucket")
         shapes = _plan.buffer_shapes(doc, values)
         callees = self.plan._callees
+        resolved_steps = getattr(self.plan, "_resolved", None)
+        bucket_key = tuple(sorted(values.items()))
         steps: "list[_StepRT]" = []
         probe_bytes = 0
         use_native = isinstance(self.provider, ReplayProvider) and isinstance(be, TorchBackend)
         arch = f"sm_{be.capability(index)}" if use_native else ""
+        _preloaded_bucket = None
         if use_native:
             from . import _native_runtime
+
+            _preloaded_bucket = self._preload_library_entries([values], index, partition)
         for i, st in enumerate(steps_doc):
             if st["kind"] == "copy":  # a device-to-device copy: no binary to build or load
                 steps.append(_StepRT(_CopyBound.of(st["args"], shapes), None, (), None, None))
@@ -1094,44 +1184,77 @@ class PlanRunner:
             if st["kind"] == "memset":  # bytes set to zero: no binary either
                 steps.append(_StepRT(_MemsetBound.of(st["args"], shapes), None, (), None, None))
                 continue
-            callee = callees.get(st["entry"])
-            where = f"graph '{self.plan.name}' at {values or 'its only size'}, step #{i} ({st['entry']})"
+            entry_stem = st["entry"]
+            callee = callees.get(entry_stem)
+            where = f"graph '{self.plan.name}' at {values or 'its only size'}, step #{i} ({entry_stem})"
             if callee is None:
-                raise TilefishManifestError(f"{where}: the graph calls no operator that has the binary '{st['entry']}'")
+                raise TilefishManifestError(f"{where}: the graph calls no operator that has the binary '{entry_stem}'")
             if callee.implementations is not None:  # an extern declared with by_arch=: the implementation of the device's architecture
                 callee = callee.at(be.capability(index))
-            bound = _plan.resolve_step(callee, st["args"], shapes, where, st.get("given"))
-            if bound.stem != st["entry"]:
-                raise TilefishManifestError(f"{where}: the arguments of the step select the binary '{bound.stem}', not '{st['entry']}'")
+            bound = resolved_steps.get((bucket_key, i, id(callee), entry_stem)) if resolved_steps else None
+            if bound is None:
+                bound = _plan.resolve_step(callee, st["args"], shapes, where, st.get("given"), _order=self._buffer_order)
+            if bound.stem != entry_stem:
+                raise TilefishManifestError(f"{where}: the arguments of the step select the binary '{bound.stem}', not '{entry_stem}'")
             if callee.kind == "library":
                 ws = st["workspace"]
                 ws_bytes = shapes[ws][1][0]
                 if ws_bytes < bound.spec.workspace_bytes:
                     raise TilefishManifestError(f"{where}: the workspace '{ws}' has {ws_bytes} bytes, but the entry needs {bound.spec.workspace_bytes}")
-                built = self.provider.pin(bound.spec, index)
-                # once, here: a launch repeats it, but a refusal must not come after another step has run (or inside a capture)
-                if _is_conv_spec(bound.spec):
+                entry_key = ("library", entry_stem, index, partition, use_native)
+                cached = self._entry_cache.get(entry_key)
+                if cached is None:
                     if use_native:
-                        nc = _native_runtime.load_conv(self.provider.manifest, bound.spec.op, bound.spec.buckets, arch, index)
-                        steps.append(_StepRT(bound, None, (), built, ws, native_op=nc, workspace_bytes=ws_bytes))
+                        # Skip duplicate Python GPU canary: Rust NativeManifest.gemm/conv runs the authoritative canary & vetting.
+                        built = self.provider.pin(bound.spec, index, canary=False)
+                        if _is_conv_spec(bound.spec):
+                            native_op = _native_runtime.load_conv(self.provider.manifest, bound.spec.op, bound.spec.buckets, arch, index)
+                            algo_or_built = built
+                        else:
+                            native_op = _native_runtime.load_gemm(self.provider.manifest, bound.spec.op, bound.spec.buckets, arch, index)
+                            algo_or_built = built.algo
                     else:
-                        be.check_conv(built, index)
-                        steps.append(_StepRT(bound, None, (), built, ws, workspace_bytes=ws_bytes))  # a convolution step runs its BuiltConv
+                        built = self.provider.pin(bound.spec, index)
+                        native_op = None
+                        # once, here: a launch repeats it, but a refusal must not come after another step has run (or inside a capture)
+                        if _is_conv_spec(bound.spec):
+                            be.check_conv(built, index)
+                            algo_or_built = built  # a convolution step runs its BuiltConv
+                        else:
+                            be.check_gemm(bound.spec, built.algo, index)
+                            algo_or_built = built.algo
+                    cached = (algo_or_built, native_op)
+                    self._entry_cache[entry_key] = cached
                 else:
-                    if use_native:
-                        ng = _native_runtime.load_gemm(self.provider.manifest, bound.spec.op, bound.spec.buckets, arch, index)
-                        steps.append(_StepRT(bound, None, (), built.algo, ws, native_op=ng, workspace_bytes=ws_bytes))
-                    else:
-                        be.check_gemm(bound.spec, built.algo, index)
-                        steps.append(_StepRT(bound, None, (), built.algo, ws, workspace_bytes=ws_bytes))
+                    algo_or_built, native_op = cached
+                steps.append(_StepRT(bound, None, (), algo_or_built, ws, native_op=native_op, workspace_bytes=ws_bytes))
             else:
-                built = self.provider.kernel(callee, bound.spec, index)
-                check_launch_config(built, bound.spec)  # the declared warps (a warp-specialised kernel's default partition, and more)
-                if getattr(built, "cute", None) is not None:  # a CuTe DSL kernel: the parameters and the grid of the compiled kernel (its build's)
-                    order = tuple((p["kind"], p["name"]) for p in built.abi()["params"] if p["kind"] in ("pointer", "tensormap"))
-                    bound = dataclasses.replace(bound, grid=built.grid)
+                use_native_kernel = use_native and not self.instrumented
+                entry_key = ("kernel", entry_stem, index, partition, use_native_kernel)
+                cached = self._entry_cache.get(entry_key)
+                if cached is None:
+                    built = self.provider.kernel(callee, bound.spec, index)
+                    check_launch_config(built, bound.spec)  # the declared warps (a warp-specialised kernel's default partition, and more)
+                    if getattr(built, "cute", None) is not None:  # a CuTe DSL kernel: the parameters and the grid of the compiled kernel (its build's)
+                        order = tuple((p["kind"], p["name"]) for p in built.abi()["params"] if p["kind"] in ("pointer", "tensormap"))
+                        cute_grid = built.grid
+                    else:
+                        order = tuple((a.kind, a.name) for a in bound.spec.args if a.kind in ("pointer", "tensordesc", "scalar", "given"))
+                        cute_grid = None
+                    if use_native_kernel:
+                        native_op = _native_runtime.load_kernel(self.provider.manifest, bound.spec.op, bound.spec.buckets, arch, index)
+                        native_tensor_names = tuple(native_op.tensor_names)
+                        loaded = None
+                    else:
+                        loaded = be.load(built, index)
+                        native_op = None
+                        native_tensor_names = None
+                    cached = (built, order, cute_grid, loaded, native_op, native_tensor_names)
+                    self._entry_cache[entry_key] = cached
                 else:
-                    order = tuple((a.kind, a.name) for a in bound.spec.args if a.kind in ("pointer", "tensordesc", "scalar", "given"))
+                    built, order, cute_grid, loaded, native_op, native_tensor_names = cached
+                if cute_grid is not None:
+                    bound = dataclasses.replace(bound, grid=cute_grid)
                 ws = st.get("workspace")  # a kernel with a global scratch: the workspace of the arena, every CTA of the launch its share
                 if (ws is None) != (bound.spec.global_scratch == 0):
                     raise TilefishManifestError(
@@ -1139,15 +1262,26 @@ class PlanRunner:
                         + ("names no workspace" if ws is None else f"names the workspace '{ws}'")
                     )
                 ws_bytes = shapes[ws][1][0] if ws is not None else 0
-                if use_native and not self.instrumented:
-                    nk = _native_runtime.load_kernel(self.provider.manifest, bound.spec.op, bound.spec.buckets, arch, index)
+                if use_native_kernel:
                     if ws is not None:
                         need = _native_runtime._scratch_bytes_for_kernel(be.torch, built, bound.grid, index)
                         if ws_bytes < need:
                             raise TilefishManifestError(f"{where}: the workspace '{ws}' has {ws_bytes} bytes, but the global scratch of the launch is {need}")
-                    steps.append(_StepRT(bound, None, order, None, ws, native_op=nk, workspace_bytes=ws_bytes))
+                    native_given = dict(bound.given) if bound.given else None
+                    steps.append(
+                        _StepRT(
+                            bound,
+                            None,
+                            order,
+                            None,
+                            ws,
+                            native_op=native_op,
+                            workspace_bytes=ws_bytes,
+                            native_tensor_names=native_tensor_names,
+                            native_given=native_given,
+                        )
+                    )
                 else:
-                    loaded = be.load(built, index)
                     be.check_grid(loaded, bound.grid)
                     probe = None
                     if self.instrumented and getattr(built, "instrument", None) is not None:  # its records: a region of the bucket's probe region
@@ -1170,9 +1304,18 @@ class PlanRunner:
 
     # -- running ----------------------------------------------------------------------------------------------------------------
 
-    def run(self, args: "tuple[Any, ...]", kwargs: "dict[str, Any]", outputs: Any = None, taps: Any = None, probes: Any = None) -> Any:
+    def run(
+        self,
+        args: "tuple[Any, ...]",
+        kwargs: "dict[str, Any]",
+        outputs: Any = None,
+        taps: Any = None,
+        probes: Any = None,
+        *,
+        _prebound_weights: "_PreboundWeights | None" = None,
+    ) -> Any:
         be = self.backend
-        bound = self._bind(args, kwargs)
+        bound = self._bind(args, kwargs, _prebound_weights=_prebound_weights)
         index = bound.index
         with _gate.shared():
             capturing = be.capturing(index)
@@ -1362,7 +1505,13 @@ class PlanRunner:
                                 be.destroy_event(e, index)
         return out
 
-    def _bind(self, args: "tuple[Any, ...]", kwargs: "dict[str, Any]") -> "_BoundCall":
+    def _bind(
+        self,
+        args: "tuple[Any, ...]",
+        kwargs: "dict[str, Any]",
+        *,
+        _prebound_weights: "_PreboundWeights | None" = None,
+    ) -> "_BoundCall":
         """Match the arguments to the graph's signature (a ``DevScalar`` passed as a number becomes a tensor of one element on the host), bind the
         dimensions and select the bucket, find the device. Touches no arena and no binary."""
         be = self.backend
@@ -1370,35 +1519,29 @@ class PlanRunner:
         sig = graph.signature
         doc = self._doc
         carried = self.plan.carried
-        if self._pruned:
-            param_names = list(self._call_signature.parameters)
-            extra = {
-                n: _PRUNED
-                for i, n in enumerate(param_names)
-                if n in self._pruned and i >= len(args) and n not in kwargs
-            }
-            if extra:
-                kwargs = {**kwargs, **extra}
-        try:
-            bound = self._call_signature.bind(*args, **kwargs)
-        except TypeError as e:
-            held = f" (the carried parameters {', '.join(carried)} are held by the plan's arena: a call does not give them)" if carried else ""
-            raise TilefishPreconditionError(f"{graph.name}: {e}; signature {sig}{held}", kind="shape") from None
-        bound.apply_defaults()
-        scalar_params = [p for p in sig.params if p.kind == "tensor" and p.is_devscalar]
-        sources: "dict[str, Any]" = {}
-        for p in scalar_params:
-            v = bound.arguments[p.name]
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                bound.arguments[p.name] = v = be.devscalar_tensor(devscalar_number(p, v), p.type.dtype.name)  # type: ignore[union-attr]
-            sources[p.name] = v
-        has_pruned = any(v is _PRUNED for v in bound.arguments.values())
-        if not carried and not has_pruned:
-            call = bind_call(graph.name, sig, bound.args, bound.kwargs)
-        else:  # the tensors of the other parameters, then the dimensions from them and from the carried buffers the plan reads (their shapes)
-            call, equations = self._bind_given(bound.arguments)
+        if _prebound_weights is not None:
+            dyn_sig = self._call_signature.replace(
+                parameters=[
+                    q
+                    for q in self._call_signature.parameters.values()
+                    if q.name not in _prebound_weights.tensors and q.name not in self._pruned
+                ]
+            )
+            try:
+                bound = dyn_sig.bind(*args, **kwargs)
+            except TypeError as e:
+                held = f" (the carried parameters {', '.join(carried)} are held by the plan's arena: a call does not give them)" if carried else ""
+                raise TilefishPreconditionError(f"{graph.name}: {e}; signature {sig}{held}", kind="shape") from None
+            bound.apply_defaults()
+            scalar_params = [p for p in sig.params if p.kind == "tensor" and p.is_devscalar]
+            sources: "dict[str, Any]" = {}
+            for p in scalar_params:
+                v = bound.arguments[p.name]
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    bound.arguments[p.name] = v = be.devscalar_tensor(devscalar_number(p, v), p.type.dtype.name)  # type: ignore[union-attr]
+                sources[p.name] = v
+            call, equations, index = self._bind_prebound(bound.arguments, _prebound_weights, sources)
             if carried:
-                index = self._device_index(call, sources)
                 arena = self.arena_of(index)
                 params = {p.name: p for p in sig.params}
                 for name in self._carried_uses[0]:
@@ -1407,6 +1550,46 @@ class PlanRunner:
                     if have is not None and len(have) == len(p.type.shape):  # (otherwise the read is refused under the arena's lock)
                         equations.extend((name, axis, pattern, actual, f"{p.type} (the carried buffer)", "dimension") for axis, (pattern, actual) in enumerate(zip(p.type.shape, have)))
             call.dims = solve_dims(graph.name, equations)
+        else:
+            if self._pruned:
+                param_names = list(self._call_signature.parameters)
+                extra = {
+                    n: _PRUNED
+                    for i, n in enumerate(param_names)
+                    if n in self._pruned and i >= len(args) and n not in kwargs
+                }
+                if extra:
+                    kwargs = {**kwargs, **extra}
+            try:
+                bound = self._call_signature.bind(*args, **kwargs)
+            except TypeError as e:
+                held = f" (the carried parameters {', '.join(carried)} are held by the plan's arena: a call does not give them)" if carried else ""
+                raise TilefishPreconditionError(f"{graph.name}: {e}; signature {sig}{held}", kind="shape") from None
+            bound.apply_defaults()
+            scalar_params = [p for p in sig.params if p.kind == "tensor" and p.is_devscalar]
+            sources = {}
+            for p in scalar_params:
+                v = bound.arguments[p.name]
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    bound.arguments[p.name] = v = be.devscalar_tensor(devscalar_number(p, v), p.type.dtype.name)  # type: ignore[union-attr]
+                sources[p.name] = v
+            has_pruned = any(v is _PRUNED for v in bound.arguments.values())
+            if not carried and not has_pruned:
+                call = bind_call(graph.name, sig, bound.args, bound.kwargs)
+            else:  # the tensors of the other parameters, then the dimensions from them and from the carried buffers the plan reads (their shapes)
+                call, equations = self._bind_given(bound.arguments)
+                if carried:
+                    index = self._device_index(call, sources)
+                    arena = self.arena_of(index)
+                    params = {p.name: p for p in sig.params}
+                    for name in self._carried_uses[0]:
+                        have = arena.shapes.get(name) if arena is not None else None
+                        p = params[name]
+                        if have is not None and len(have) == len(p.type.shape):  # (otherwise the read is refused under the arena's lock)
+                            equations.extend((name, axis, pattern, actual, f"{p.type} (the carried buffer)", "dimension") for axis, (pattern, actual) in enumerate(zip(p.type.shape, have)))
+                call.dims = solve_dims(graph.name, equations)
+            if not carried:  # (with carried buffers the device was found first: their shapes are the arena's on that device)
+                index = None  # resolved after bucket check below, matching original error order
         check_dim_constraints(call.dims, buckets=False)
         by_name = dims_by_name(call.dims)
         values: "dict[str, int]" = {}
@@ -1427,8 +1610,9 @@ class PlanRunner:
                 kind="bucket",
                 arg=next(iter(values), None),
             )
-        if not carried:  # (with carried buffers the device was found first: their shapes are the arena's on that device)
+        if _prebound_weights is None and not carried:  # (with carried buffers or prebound weights the device was already resolved)
             index = self._device_index(call, sources)
+        assert index is not None
         arch = self.plan.arch
         if arch is not None and arch != f"sm_{be.capability(index)}":
             raise TilefishRuntimeError(f"the plan of graph '{graph.name}' was built for {arch}, but device {index} is sm_{be.capability(index)}")
@@ -1437,6 +1621,48 @@ class PlanRunner:
             if where != "cpu" and be.device_index(where) != index:
                 raise TilefishPreconditionError(f"the device scalar '{name}' is on {where}, but the other tensors of the call are on device {index}", kind="device", arg=name)
         return _BoundCall(call, sources, values, index)
+
+    def _bind_prebound(
+        self,
+        arguments: "Mapping[str, Any]",
+        prebound: "_PreboundWeights",
+        sources: "Mapping[str, Any]",
+    ) -> "tuple[Any, list[tuple[Any, ...]], int]":
+        """Fast bind path for :class:`WeightedRun`: validates only the dynamic (non-weight) inputs and reuses the pre-validated weight metadata."""
+        from ._launch import Call
+
+        sig = self.plan.graph.signature
+        carried = set(self.plan.carried)
+        weight_names = prebound.tensors
+        dyn_tensors: "dict[str, Any]" = {}
+        dyn_infos: "dict[str, Any]" = {}
+        equations: "list[tuple[Any, ...]]" = list(prebound.equations)
+        for p in sig.params:
+            if p.kind != "tensor" or p.access == "out" or p.name in carried or p.name in weight_names or p.name in self._pruned:
+                continue
+            t = arguments[p.name]
+            info = tensor_info(p.name, t)
+            check_tensor(p, info)
+            dyn_tensors[p.name] = t
+            dyn_infos[p.name] = info
+            assert p.type is not None
+            logical_shape = _logical_shape_for_param(p, info.shape)
+            equations.extend((p.name, axis, pattern, actual, str(p.type), "dimension") for axis, (pattern, actual) in enumerate(zip(p.type.shape, logical_shape)))
+        tensors = {**prebound.tensors, **dyn_tensors}
+        infos = {**prebound.infos, **dyn_infos}
+        call = Call(tensors, infos, {}, {})
+        if prebound.device is not None and prebound.device_index is not None:
+            dyn_devices = {i.device for n, i in dyn_infos.items() if n not in sources}
+            other_devices = {d for d in dyn_devices if d != prebound.device}
+            if other_devices:
+                raise TilefishPreconditionError(
+                    f"the tensors are on different devices ({', '.join(sorted(other_devices | {prebound.device}))}); every tensor of a call must be on one device",
+                    kind="device",
+                )
+            index = prebound.device_index
+        else:
+            index = self._device_index(call, sources)
+        return call, equations, index
 
     def _device_index(self, call: Any, sources: "Mapping[str, Any]") -> int:
         """The device of a call: its tensors' (not the device scalars', which may be on the host). A call of a plan whose parameters are all carried or
@@ -1594,7 +1820,17 @@ class PlanRunner:
                 _native_runtime.plan_gemm_launch(st.native_op, st.bound.spec, real, list(st.bound.names), bases[st.workspace], st.workspace_bytes, stream, index)  # type: ignore[index]
             else:
                 ws_ptr = bases[st.workspace] if st.workspace is not None else None
-                _native_runtime.plan_kernel_launch(st.native_op, real, st.bound.given, ws_ptr, st.workspace_bytes, stream, index)
+                given = st.native_given if st.native_given is not None else st.bound.given
+                _native_runtime.plan_kernel_launch(
+                    st.native_op,
+                    real,
+                    given,
+                    ws_ptr,
+                    st.workspace_bytes,
+                    stream,
+                    index,
+                    tensor_names=st.native_tensor_names,
+                )
         elif st.algo is not None and _is_conv_spec(st.bound.spec):
             names = list(st.bound.names)
             be.conv(st.algo, real[names[0]].ptr, real[names[1]].ptr, real[names[-1]].ptr, bases[st.workspace], stream, index)  # type: ignore[index]
@@ -1695,14 +1931,155 @@ class PlanRunner:
             )
         arena.captured = (capture, stream)
 
+    def _written_doc(self, st_doc: "Mapping[str, Any]") -> "set[str]":
+        """The buffers a document step writes (mirrors :meth:`_written` without requiring loaded binaries)."""
+        kind = st_doc["kind"]
+        if kind == "copy":
+            return {st_doc["args"][1]["binding"]}
+        if kind == "memset":
+            return {st_doc["args"][0]["binding"]}
+        if kind == "library":
+            return {a["binding"] for a in st_doc["args"] if a["name"] == "out"}
+        extern = self.plan._callees[st_doc["entry"]].variants()[0].extern
+        assert extern is not None
+        written = {p.name for p in extern.signature.params if p.kind == "tensor" and p.access in ("out", "inout")}
+        return {a["binding"] for a in st_doc["args"] if a["name"] in written}
+
+    def _taps_from_doc(
+        self,
+        taps: Any,
+        steps_doc: "Sequence[Mapping[str, Any]]",
+        shapes: "Mapping[str, tuple[str, tuple[int, ...]]]",
+        bases: "Mapping[str, int]",
+        arena: _Arena,
+        index: int,
+    ) -> "list[_Tap]":
+        """Validate ``taps=`` upfront against the plan document without loading step binaries (used by ``lazy=True`` capture)."""
+        if taps is None:
+            return []
+        if not isinstance(taps, Mapping):
+            raise TilefishRuntimeError(f"taps= maps a buffer name (or a (name, step) pair) to the tensor it is copied into, got {taps!r}")
+        out: "list[_Tap]" = []
+        n_steps = len(steps_doc)
+        ranges = [(arena.ptr, arena.ptr + arena.nbytes)] if arena.nbytes else []
+        for b in self._doc["buffers"]:
+            if b["role"] in ("input", "weight", "inout", "output"):
+                dtype, shape = shapes[b["name"]]
+                ranges.append((bases[b["name"]], bases[b["name"]] + math.prod(shape) * _plan.ITEMSIZE[dtype]))
+        for spec, tensor in taps.items():
+            if isinstance(spec, str):
+                name, after = spec, None
+            elif isinstance(spec, tuple) and len(spec) == 2:
+                name, after = spec
+            else:
+                name, after = None, None
+            buffer = name if isinstance(name, str) and name in self._buffers else _plan.output_buffer(self._doc, name)
+            if buffer is None or self._buffers[buffer]["role"] == "workspace":
+                raise TilefishRuntimeError(
+                    f"taps= names {spec!r}: a tap is a buffer of the plan of graph '{self.plan.name}' (not the workspace), or (buffer, step); its buffers are "
+                    f"{', '.join(b['name'] for b in self._doc['buffers'] if b['role'] != 'workspace')}"
+                )
+            if after is None:
+                writers = [i for i, st in enumerate(steps_doc) if buffer in self._written_doc(st)]
+                if not writers:
+                    raise TilefishRuntimeError(f"taps= names '{buffer}', which no step writes: give the step to copy it after, ({buffer!r}, step)")
+                after = writers[-1]
+            if isinstance(after, bool) or not isinstance(after, int) or not 0 <= after < n_steps:
+                raise TilefishRuntimeError(f"taps= {spec!r}: the step is an index of the {n_steps} steps of the bucket, got {after!r}")
+            dtype, shape = shapes[buffer]
+            self._check_output(f"taps[{spec!r}]", tensor, dtype, shape, index)
+            nbytes = math.prod(shape) * _plan.ITEMSIZE[dtype]
+            dst = int(tensor.data_ptr())
+            for lo, hi in ranges:
+                if dst < hi and lo < dst + nbytes:
+                    raise TilefishPreconditionError(f"the tensor of taps[{spec!r}] overlaps a tensor of the call or the plan's arena", kind="alias", arg=buffer)
+            ranges.append((dst, dst + nbytes))
+            out.append(_Tap(buffer, after, tensor, dst, nbytes))
+        return sorted(out, key=lambda t: t.after)
+
+    def _prepare_lazy_capture(
+        self,
+        bound: "_BoundCall",
+        outputs: Any,
+        taps: Any,
+        probes: Any,
+    ) -> "tuple[_Arena, list[Any], list[tuple[dict, Any, bool]], list[_Tap]]":
+        """Validate outputs, external/arena non-aliasing, device scalars, taps, and probes upfront for ``lazy=True`` capture without loading binaries."""
+        be = self.backend
+        doc = self._doc
+        call, index = bound.call, bound.index
+        if probes is not None and not self.instrumented:
+            raise TilefishRuntimeError(f"the plan of graph '{self.plan.name}' was not loaded with probes: run it with probes= from the start")
+        steps_doc = next((b["steps"] for b in doc["buckets"] if b["values"] == bound.values), None)
+        if steps_doc is None:  # pragma: no cover - _bind checked the bucket
+            raise TilefishPreconditionError(f"the plan has no bucket {bound.values}", kind="bucket")
+        shapes = _plan.buffer_shapes(doc, bound.values)
+        arena = self._arena(index)
+        out_names = doc["outputs"]
+        made: "list[Any]" = []
+        given = self._given_outputs(outputs, out_names)
+        bases: "dict[str, int]" = {}
+        written: "list[str]" = []
+        for b in doc["buffers"]:
+            name, role = b["name"], b["role"]
+            if role in ("input", "weight", "inout"):
+                t = call.infos[name]
+                if t.shape != shapes[name][1]:  # pragma: no cover
+                    raise TilefishPreconditionError(f"argument '{name}' has shape {list(t.shape)}, but the plan has {list(shapes[name][1])}", kind="shape", arg=name)
+                bases[name] = t.ptr
+                if role == "inout":
+                    written.append(name)
+            elif role == "output":
+                shape = shapes[name][1]
+                position = out_names.index(name)
+                if given is not None:
+                    t_out = given[position]
+                    self._check_output(name, t_out, b["dtype"], shape, index)
+                else:
+                    t_out = be.empty(shape, b["dtype"], index)
+                made.append((position, t_out))
+                bases[name] = int(t_out.data_ptr())
+                written.append(name)
+            elif role == _plan.CARRIED:
+                bases[name] = arena.ptr + self._carried.regions[name][0]
+            else:
+                bases[name] = arena.ptr + b["offset"]
+        self._check_externals(bases, written, shapes, arena)
+        slots = []
+        for b in doc["buffers"]:
+            if b["role"] == "devscalar":
+                source, on_device = be.devscalar_source(bound.sources[b["name"]], b["dtype"], index)
+                slots.append((b, source, on_device))
+        results = [t for _, t in sorted(made, key=lambda p: p[0])]
+        checked_taps = self._taps_from_doc(taps, steps_doc, shapes, bases, arena, index)
+        return arena, results, slots, checked_taps
+
     def capture(
-        self, externals: "tuple[Any, ...]", devscalars: "Mapping[str, Any]", outputs: Any, stream: Any, taps: Any = None, probes: Any = None
+        self,
+        externals: "tuple[Any, ...]",
+        devscalars: "Mapping[str, Any]",
+        outputs: Any,
+        stream: Any,
+        taps: Any = None,
+        probes: Any = None,
+        *,
+        lazy: bool = False,
+        _prebound_weights: "_PreboundWeights | None" = None,
     ) -> "CapturedPlan":
         """:func:`capture` of this runner's plan (see there)."""
+        if not isinstance(lazy, bool):
+            raise TilefishRuntimeError(f"lazy= is True or False, got {lazy!r}")
         be = self.backend
         sig = self.plan.graph.signature
         scalar_names = [p.name for p in sig.params if p.kind == "tensor" and p.is_devscalar]
-        others = [n for n in self._call_signature.parameters if n not in scalar_names and n not in self._pruned]  # (not carried or pruned weights)
+        if _prebound_weights is not None:
+            others = [
+                n
+                for n in self._call_signature.parameters
+                if n not in scalar_names and n not in self._pruned and n not in _prebound_weights.tensors
+            ]
+        else:
+            others = [n for n in self._call_signature.parameters if n not in scalar_names and n not in self._pruned]  # (not carried or pruned weights)
         if len(externals) > len(others):
             raise TilefishPreconditionError(
                 f"tilefish.capture of graph '{self.plan.name}' takes at most {len(others)} externals ({', '.join(others)}): the device scalars "
@@ -1720,19 +2097,38 @@ class PlanRunner:
                 + (f"; {', '.join(missing)} is missing" if missing else ""),
                 kind="shape",
             )
-        bound = self._bind((), {**dict(zip(others, externals)), **devscalars})
+        bound = self._bind((), {**dict(zip(others, externals)), **devscalars}, _prebound_weights=_prebound_weights)
         index = bound.index
-        with _gate.shared():
+        with _gate.shared(), _ir.frontend_scope():
             if be.capturing(index):
                 raise TilefishRuntimeError(
                     "tilefish.capture makes a CUDA graph of its own and is called outside a capture (the current stream is capturing one): to capture a plan in a "
                     "graph of yours, call tilefish.run inside torch.cuda.graph (see the docs for how its replays are ordered)"
                 )
+            if lazy:
+                if stream is not None:
+                    with be.use_stream(stream, index):
+                        pass
+                arena, results, slots, checked_taps = self._prepare_lazy_capture(bound, outputs, taps, probes)
+                epoch = _epoch[0]
+                held = tuple(bound.call.tensors.values()) + tuple(results) + tuple(t.tensor for t in checked_taps)
+                captured = CapturedPlan(
+                    self,
+                    None,
+                    None,
+                    index,
+                    epoch,
+                    held,
+                    _lazy=(bound, results, stream, taps, probes, arena, dict(bound.values), slots),
+                )
+                captured.probes = probes
+                return captured
             call = self._call(bound, outputs, slots_in_graph=False, taps=taps, probes=probes)
             arena = call.arena
             epoch = _epoch[0]
             with arena.lock, be.scope(index):  # no other run of the plan is enqueued while the graph is captured
-                graph = be.capture_graph(index, stream, lambda s: self._enqueue(call, s, index, slots=False))
+                on_stream = self._capture_stream(index, stream)
+                graph = be.capture_graph(index, on_stream, lambda s: self._enqueue(call, s, index, slots=False))
         held = tuple(bound.call.tensors.values()) + tuple(call.results) + tuple(t.tensor for t in call.taps)
         if call.probe_tensor is not None:  # (the caller's probe buffer: the graph holds its address)
             held += (call.probe_tensor,)
@@ -1863,13 +2259,14 @@ class PlanRunner:
         if self.backend.device_index(info.device) != index:
             raise TilefishPreconditionError(f"the output for '{name}' is on {info.device}, not on device {index}", kind="device", arg=name)
 
-    def _check_externals(self, bases: "Mapping[str, int]", written: "Sequence[str]", rt: _BucketRT, arena: _Arena) -> None:
+    def _check_externals(self, bases: "Mapping[str, int]", written: "Sequence[str]", rt_or_shapes: Any, arena: _Arena) -> None:
         """A tensor the plan writes (an output or an in-place tensor) must not overlap any other external: the steps are ordered, but the plan is not
         written for two names for one memory. No external may overlap the arena: it is the plan's own."""
+        shapes = rt_or_shapes.shapes if isinstance(rt_or_shapes, _BucketRT) else rt_or_shapes
         ranges = {}
         for b in self._doc["buffers"]:
             if b["role"] in ("input", "weight", "inout", "output"):
-                dtype, shape = rt.shapes[b["name"]]
+                dtype, shape = shapes[b["name"]]
                 ranges[b["name"]] = (bases[b["name"]], bases[b["name"]] + math.prod(shape) * _plan.ITEMSIZE[dtype])
                 if arena.nbytes and ranges[b["name"]][0] < arena.ptr + arena.nbytes and arena.ptr < ranges[b["name"]][1]:
                     raise TilefishPreconditionError(
@@ -1907,24 +2304,69 @@ class CapturedPlan:
     After ``tilefish.runtime.clear_caches()`` (which unloads the binaries the graph launches) it cannot be replayed: capture again.
     """
 
-    def __init__(self, runner: PlanRunner, graph: Any, call: _Call, index: int, epoch: int, externals: "tuple[Any, ...]") -> None:
+    def __init__(
+        self,
+        runner: PlanRunner,
+        graph: Any,
+        call: "_Call | None",
+        index: int,
+        epoch: int,
+        externals: "tuple[Any, ...]",
+        *,
+        _lazy: "tuple[Any, ...] | None" = None,
+    ) -> None:
         self._runner = runner
         self._graph = graph
         self._call = call
-        self._arena = call.arena  # the memory the graph holds the address of: kept alive with the graph
+        self._lazy = _lazy
+        self._capture_lock = threading.Lock()
+        if _lazy is not None:
+            _, results, _, _, _, arena, bucket_values, slots = _lazy
+            self._arena = arena  # the memory the graph holds the address of: kept alive with the graph
+            self._slots = [(b, _host_copy(s, on_device), on_device) for b, s, on_device in slots]
+            self.outputs = runtime._result(list(results))
+            self.bucket = dict(bucket_values)
+        else:
+            assert call is not None
+            self._arena = call.arena  # the memory the graph holds the address of: kept alive with the graph
+            self._slots = [(b, _host_copy(s, on_device), on_device) for b, s, on_device in call.slots]  # (buffer, source, on_device) of every device scalar: written before every replay
+            self.outputs = runtime._result(list(call.results))  # what the graph writes its returned values into (the caller's outputs=, or allocated by capture)
+            self.bucket = dict(call.rt.values)
         self._index = index
         self._epoch = epoch
         self._externals = externals  # the tensors the graph holds the addresses of: kept alive with the graph
-        self._slots = [(b, _host_copy(s, on_device), on_device) for b, s, on_device in call.slots]  # (buffer, source, on_device) of every device scalar: written before every replay
-        self.outputs = runtime._result(list(call.results))  # what the graph writes its returned values into (the caller's outputs=, or allocated by capture)
-        self.bucket = dict(call.rt.values)
         self.probes: Any = None  # tilefish.capture(..., probes=): the recorder collect() reads the records into
+
+    @property
+    def captured(self) -> bool:
+        """Whether the CUDA graph has been captured (``False`` until the first :meth:`replay` when created with ``lazy=True``)."""
+        return self._graph is not None
+
+    def _materialize(self) -> None:
+        """Perform deferred CUDA graph capture on the first :meth:`replay` of a ``lazy=True`` plan (caller holds ``_gate.shared`` and ``_capture_lock``)."""
+        if self._graph is not None:
+            return
+        assert self._lazy is not None
+        bound, results, stream, taps, probes, arena, _, _ = self._lazy
+        runner = self._runner
+        be = runner.backend
+        index = self._index
+        with _ir.frontend_scope():
+            call = runner._call(bound, list(results), slots_in_graph=False, taps=taps, probes=probes)
+        with arena.lock, be.scope(index):
+            on_stream = runner._capture_stream(index, stream)
+            graph = be.capture_graph(index, on_stream, lambda s: runner._enqueue(call, s, index, slots=False))
+        if call.probe_tensor is not None:
+            self._externals = self._externals + (call.probe_tensor,)
+        self._call = call
+        self._lazy = None
+        self._graph = graph
 
     def collect(self, probes: Any = None) -> None:
         """Read the records the last replay of an instrumented plan made (``tilefish.capture(..., probes=rec)``, ``docs/en/instrument.md``) into
         ``probes`` (default: the recorder given to the capture). Waits for the device to finish what was enqueued."""
         rec = probes if probes is not None else self.probes
-        if rec is None or not self._call.probes:
+        if rec is None or self._call is None or not self._call.probes:
             raise TilefishRuntimeError("CapturedPlan.collect: the plan was captured without probes= (tilefish.capture(..., probes=tilefish.Probes()))")
         be = self._runner.backend
         with be.scope(self._index), self._arena.lock:  # (no run or replay of the plan is enqueued while its records are read back)
@@ -1962,6 +2404,11 @@ class CapturedPlan:
                         "a CapturedPlan is not replayed while the stream captures a CUDA graph: its replay waits for and records the arena's order event, which "
                         "are not what a capture records (capture tilefish.run in torch.cuda.graph instead)"
                     )
+                if self._graph is None:
+                    with self._capture_lock:
+                        if self._graph is None:
+                            self._materialize()
+                assert self._call is not None
                 with arena.lock:
                     s = be.stream(index)
                     rt = self._call.rt
@@ -2151,6 +2598,7 @@ def capture(
     stream: Any = None,
     taps: Any = None,
     probes: Any = None,
+    lazy: bool = False,
 ) -> CapturedPlan:
     """:func:`tilefish.capture`: the plan of ``graph`` (``jit`` or ``replay``, chosen as by :func:`tilefish.run`) captured in a CUDA graph of its own for the
     externals given, as a :class:`CapturedPlan` whose :meth:`~CapturedPlan.replay` is ordered with every other run of the plan.
@@ -2158,9 +2606,10 @@ def capture(
     ``externals`` are the graph's arguments in the order of its signature, **without its device scalars**, which ``devscalars={name: value}`` gives (the values
     the first replay writes; :meth:`~CapturedPlan.set_devscalar` changes them). ``outputs=`` gives the tensors the graph writes its returned values into (by
     default they are allocated here, before the capture, and are ``CapturedPlan.outputs``). ``stream=`` is the stream the graph is captured on (default: a
-    new one; the default stream cannot capture). The plan is prepared (arena, binaries, cuBLASLt handle) first, outside the capture; nothing is allocated
-    inside it and nothing runs: the graph holds the launches of the steps only (no write of a device scalar and no event node: :meth:`~CapturedPlan.replay`
-    does those)."""
+    reusable non-default stream; the default stream cannot capture). ``lazy=True`` validates inputs and allocates outputs upfront while deferring bucket binary
+    loading and CUDA graph capture until the first :meth:`~CapturedPlan.replay`. The plan is prepared (arena, binaries, cuBLASLt handle) first, outside the
+    capture; nothing is allocated inside it and nothing runs: the graph holds the launches of the steps only (no write of a device scalar and no event node:
+    :meth:`~CapturedPlan.replay` does those)."""
     if mode not in ("jit", "replay"):
         raise TilefishRuntimeError(f"tilefish.capture: mode is 'jit' or 'replay', got {mode!r}")
     if mode == "jit":
@@ -2179,7 +2628,7 @@ def capture(
         if trust_directory is not True and trust_directory is not False:
             raise TilefishRuntimeError(f"trust_directory= is True or False, got {trust_directory!r}")
         runner = _replay_runner(graph, _plan_directory(plan), pin, trust_directory, probes is not None)
-    return runner.capture(tuple(externals), {} if devscalars is None else devscalars, outputs, stream, taps, probes)
+    return runner.capture(tuple(externals), {} if devscalars is None else devscalars, outputs, stream, taps, probes, lazy=lazy)
 
 
 def _runner_for(graph: GraphOp, what: str, mode: str, plan: Any, pin: "str | None", trust_directory: bool) -> PlanRunner:
@@ -2209,14 +2658,16 @@ class WeightedRun:
     It holds the weight tensors (a run reads them where they are: write new values into them in place, as into any input). Runs and captures go
     through the plan's runner, so they are ordered with every other run of the plan as :func:`tilefish.run` is."""
 
-    def __init__(self, runner: PlanRunner, weights: "dict[str, Any]") -> None:
+    def __init__(self, runner: PlanRunner, weights: "dict[str, Any]", *, _prebound: "_PreboundWeights | None" = None) -> None:
         self._runner = runner
         self._weights = weights
+        self._prebound = _prebound
         sig = runner.plan.graph.signature
         call = runner._call_signature  # the parameters a call gives (not the carried ones, which the arena holds, nor pruned weights)
         self._names = [n for n in call.parameters if n not in weights and n not in runner._pruned]  # what a run takes, in the order of the signature
         scalars = {p.name for p in sig.params if p.kind == "tensor" and p.is_devscalar}
         self._others = [n for n in call.parameters if n not in scalars and n not in runner._pruned]  # the externals of a capture, weights included
+        self._dynamic_others = [n for n in self._others if n not in weights]
 
     def __repr__(self) -> str:
         return f"WeightedRun(graph={self.plan.name!r}, weights={list(self._weights)}, takes={self._names})"
@@ -2230,7 +2681,7 @@ class WeightedRun:
         """The weights, by name (the tensors bound: write into them in place to change them)."""
         return dict(self._weights)
 
-    def _arguments(self, args: "tuple[Any, ...]", kwargs: "Mapping[str, Any]", names: "Sequence[str]", what: str) -> "dict[str, Any]":
+    def _dynamic_arguments(self, args: "tuple[Any, ...]", kwargs: "Mapping[str, Any]", names: "Sequence[str]", what: str) -> "dict[str, Any]":
         given = [n for n in kwargs if n in self._weights]
         if given:
             raise TilefishPreconditionError(
@@ -2243,22 +2694,45 @@ class WeightedRun:
                 f"{what} of graph '{self.plan.name}' takes at most {len(names)} argument(s) besides its weights ({', '.join(names)}), got {len(args)}",
                 kind="shape",
             )
-        return {**self._weights, **dict(zip(names, args)), **kwargs}
+        return {**dict(zip(names, args)), **kwargs}
 
     def run(self, *args: Any, outputs: Any = None, taps: Any = None, **kwargs: Any) -> Any:
         """``tilefish.run`` of the graph with the weights bound: ``args`` are the parameters that are not weights, in the order of the signature (or by
         name); ``outputs=`` and ``taps=`` as there."""
-        return self._runner.run((), self._arguments(args, kwargs, self._names, "a run"), outputs, taps)
+        dyn = self._dynamic_arguments(args, kwargs, self._names, "a run")
+        if self._prebound is not None:
+            return self._runner.run((), dyn, outputs, taps, _prebound_weights=self._prebound)
+        return self._runner.run((), {**self._weights, **dyn}, outputs, taps)
 
-    def capture(self, *externals: Any, devscalars: "Mapping[str, Any] | None" = None, outputs: Any = None, stream: Any = None, taps: Any = None) -> CapturedPlan:
+    def capture(
+        self,
+        *externals: Any,
+        devscalars: "Mapping[str, Any] | None" = None,
+        outputs: Any = None,
+        stream: Any = None,
+        taps: Any = None,
+        lazy: bool = False,
+    ) -> CapturedPlan:
         """``tilefish.capture`` of the graph with the weights bound: ``externals`` are the parameters that are neither weights nor device scalars, in
-        the order of the signature; ``devscalars=``, ``outputs=``, ``stream=`` and ``taps=`` as there."""
-        names = [n for n in self._others if n not in self._weights]
-        merged = self._arguments(externals, {}, names, "a capture")
-        missing = [n for n in self._others if n not in merged]
+        the order of the signature; ``devscalars=``, ``outputs=``, ``stream=``, ``taps=`` and ``lazy=`` as there."""
+        names = self._dynamic_others
+        dyn = self._dynamic_arguments(externals, {}, names, "a capture")
+        missing = [n for n in names if n not in dyn]
         if missing:
             raise TilefishPreconditionError(f"a capture of graph '{self.plan.name}' needs {', '.join(missing)}", kind="shape", arg=missing[0])
-        return self._runner.capture(tuple(merged[n] for n in self._others), {} if devscalars is None else devscalars, outputs, stream, taps)
+        with _ir.frontend_scope():
+            if self._prebound is not None:
+                return self._runner.capture(
+                    tuple(dyn[n] for n in names),
+                    {} if devscalars is None else devscalars,
+                    outputs,
+                    stream,
+                    taps,
+                    lazy=lazy,
+                    _prebound_weights=self._prebound,
+                )
+            merged = {**self._weights, **dyn}
+            return self._runner.capture(tuple(merged[n] for n in self._others), {} if devscalars is None else devscalars, outputs, stream, taps, lazy=lazy)
 
     def prepare(self, device: Any = None, buckets: "Sequence[Mapping[str, int]] | None" = None) -> None:
         """:func:`prepare` of the plan (its arena, binaries and handles), on ``device`` (default: the weights')."""
@@ -2312,22 +2786,37 @@ def weighted(runner: PlanRunner, weights: "Mapping[str, Any]") -> WeightedRun:
         )
     params = {q.name: q for q in graph.signature.params}
     device = None
-    shapes = {b["name"]: b["shape"] for b in p.doc["buffers"]}
+    device_index: "int | None" = None
+    shapes = {b["name"]: b["shape"] for b in p._doc["buffers"]}
+    weight_infos: "dict[str, Any]" = {}
+    weight_equations: "list[tuple[Any, ...]]" = []
     for name, t in weights.items():
         info = tensor_info(name, t)
-        check_tensor(params[name], info)
+        param = params[name]
+        check_tensor(param, info)
         if not str(info.device).startswith("cuda"):
             raise TilefishPreconditionError(f"bind_weights: the weight '{name}' is on {info.device}; a plan runs on a CUDA device", kind="device", arg=name)
+        idx = runner.backend.device_index(info.device)
         if device is None:
             device = info.device
-        elif runner.backend.device_index(info.device) != runner.backend.device_index(device):
+            device_index = idx
+        elif idx != device_index:
             raise TilefishPreconditionError(f"bind_weights: the weight '{name}' is on {info.device}, the others on {device}", kind="device", arg=name)
         for axis, (want_size, size) in enumerate(zip(shapes[name], info.shape)):
             if isinstance(want_size, int) and want_size != size:
                 raise TilefishPreconditionError(
                     f"bind_weights: the weight '{name}' has size {size} on axis {axis}, but the plan has {want_size} there", kind="static_size", arg=name
                 )
-    return WeightedRun(runner, {n: weights[n] for n in want})
+        weight_infos[name] = info
+        assert param.type is not None
+        logical_shape = _logical_shape_for_param(param, info.shape)
+        weight_equations.extend(
+            (name, axis, pattern, actual, str(param.type), "dimension") for axis, (pattern, actual) in enumerate(zip(param.type.shape, logical_shape))
+        )
+    ordered_weights = {n: weights[n] for n in want}
+    ordered_infos = {n: weight_infos[n] for n in want}
+    prebound = _PreboundWeights(ordered_weights, ordered_infos, tuple(weight_equations), str(device) if device is not None else None, device_index)
+    return WeightedRun(runner, ordered_weights, _prebound=prebound)
 
 
 # -- an arena shared by several plans ------------------------------------------------------------------------------------------------------
@@ -2427,11 +2916,18 @@ class SharedArena:
         return self.runner(graph).run(args, kwargs, outputs, taps)
 
     def capture(
-        self, graph: Any, *externals: Any, devscalars: "Mapping[str, Any] | None" = None, outputs: Any = None, stream: Any = None, taps: Any = None
+        self,
+        graph: Any,
+        *externals: Any,
+        devscalars: "Mapping[str, Any] | None" = None,
+        outputs: Any = None,
+        stream: Any = None,
+        taps: Any = None,
+        lazy: bool = False,
     ) -> CapturedPlan:
         """``tilefish.capture`` of one plan of the arena, on the arena: the :class:`CapturedPlan`'s replays are ordered with every run and replay of
         every plan of the arena."""
-        return self.runner(graph).capture(tuple(externals), {} if devscalars is None else devscalars, outputs, stream, taps)
+        return self.runner(graph).capture(tuple(externals), {} if devscalars is None else devscalars, outputs, stream, taps, lazy=lazy)
 
     def bind_weights(self, graph: Any, weights: "Mapping[str, Any]") -> WeightedRun:
         """``bind_weights`` of one plan of the arena: its runs and captures are on the arena."""
@@ -2450,8 +2946,9 @@ class SharedArena:
             unknown = sorted(set(buckets) - set(self._runners))
             if unknown:
                 raise TilefishRuntimeError(f"prepare: buckets= names {unknown}, which are not graphs of this shared arena ({list(self._runners)})")
-        for name, r in self._runners.items():
-            r.prepare(index, None if buckets is None or name not in buckets else buckets[name])
+        with _ir.frontend_scope():
+            for name, r in self._runners.items():
+                r.prepare(index, None if buckets is None or name not in buckets else buckets[name])
 
     def arena_of(self, index: int) -> "_Arena | None":
         """The arena on device ``index``, if it was allocated."""

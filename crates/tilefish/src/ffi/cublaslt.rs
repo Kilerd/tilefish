@@ -927,6 +927,13 @@ impl Algo {
 #[derive(Debug)]
 struct Layout(sys::cublasLtMatrixLayout_t);
 
+// SAFETY: a `cublasLtMatrixLayout_t` is a host-side immutable descriptor once created by `cublasLtMatrixLayoutCreate`;
+// it is not tied to an OS thread, is never mutated after construction, and is only read by cuBLASLt calls until `Drop`.
+#[allow(unsafe_code)]
+unsafe impl Send for Layout {}
+#[allow(unsafe_code)]
+unsafe impl Sync for Layout {}
+
 impl Layout {
     #[allow(unsafe_code)]
     fn create(dtype: sys::cudaDataType, rows: u64, cols: u64, ld: i64) -> Result<Self> {
@@ -960,8 +967,9 @@ impl Drop for Layout {
     }
 }
 
-/// The descriptors of one call: the matmul descriptor and the layouts of the two operands and of `D` (`C` is the same). Made per call and
-/// destroyed at its end, so nothing mutable is shared between threads (the bias pointer is in the descriptor).
+/// The descriptors of a GEMM call: the matmul descriptor and the layouts of the two operands and of `D` (`C` is the same).
+/// When the descriptor carries no per-call pointers (no bias and no scale pointers), one `Problem` is immutable after construction
+/// and may be shared across threads and reused across launches and captures.
 ///
 /// The problem is the one `docs/en/manifest-schema-3.md` (section 9) gives, tilefish's `out[m, n] = a[m, k] @ b[n, k]^T (+ bias[n])` posed to the
 /// column-major library as the TN gemm `m_cublas = n`, `n_cublas = m`, `k_cublas = k`: the cuBLAS "A" operand is tilefish's `b` (`transa = T`,
@@ -979,6 +987,14 @@ pub(crate) struct Problem {
     b: Layout,
     d: Layout,
 }
+
+// SAFETY: `Problem` owns its `cublasLtMatmulDesc_t` and `Layout` handles; none are thread-affine, and `Problem` has no
+// mutating methods after `Problem::new` finishes setting attributes. Both `cublasLtMatmulAlgoCheck` and `cublasLtMatmul`
+// treat the descriptors as read-only inputs, and `Drop` destroys them only once no references remain.
+#[allow(unsafe_code)]
+unsafe impl Send for Problem {}
+#[allow(unsafe_code)]
+unsafe impl Sync for Problem {}
 
 #[allow(unsafe_code)]
 fn desc_set<T: Copy>(

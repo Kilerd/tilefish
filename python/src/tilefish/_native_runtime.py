@@ -249,7 +249,7 @@ def load_kernel(manifest: Any, op: str, buckets: "Mapping[str, int] | None", arc
     """Load (and cache) a verified `NativeKernel` from ``manifest`` on device ``device_index``."""
     nm, sms = _native_manifest_for_partition(manifest)
     bkey = _buckets_key(buckets)
-    key = (manifest.digest, op, bkey, arch, device_index, bool(manifest.instrumented), sms)
+    key = (nm.digest, op, bkey, arch, device_index, bool(manifest.instrumented), sms)
     with _lock:
         nk = _kernels.get(key)
     if nk is None:
@@ -265,7 +265,7 @@ def load_gemm(manifest: Any, op: str, buckets: "Mapping[str, int] | None", arch:
     preload_torch_cuda_libs(cublaslt=True)
     nm, sms = _native_manifest_for_partition(manifest)
     bkey = _buckets_key(buckets)
-    key = (manifest.digest, op, bkey, arch, device_index, sms)
+    key = (nm.digest, op, bkey, arch, device_index, sms)
     with _lock:
         ng = _gemms.get(key)
     if ng is None:
@@ -281,7 +281,7 @@ def load_conv(manifest: Any, op: str, buckets: "Mapping[str, int] | None", arch:
     preload_torch_cuda_libs(cudnn=True)
     nm, sms = _native_manifest_for_partition(manifest)
     bkey = _buckets_key(buckets)
-    key = (manifest.digest, op, bkey, arch, device_index, sms)
+    key = (nm.digest, op, bkey, arch, device_index, sms)
     with _lock:
         nc = _convs.get(key)
     if nc is None:
@@ -290,6 +290,27 @@ def load_conv(manifest: Any, op: str, buckets: "Mapping[str, int] | None", arch:
         with _lock:
             nc = _convs.setdefault(key, nc)
     return nc
+
+
+def preload_library_entries(
+    manifest: Any,
+    stems: "Sequence[str]",
+    arch: str,
+    device_index: int,
+    *,
+    has_gemm: bool = True,
+    has_conv: bool = False,
+) -> Any:
+    """Pre-warm / batch-vet library entries in Rust when `NativeManifest.preload_library_entries` is available."""
+    if not stems:
+        return None
+    preload_torch_cuda_libs(cublaslt=has_gemm, cudnn=has_conv)
+    nm, _ = _native_manifest_for_partition(manifest)
+    preload = getattr(nm, "preload_library_entries", None)
+    if preload is not None:
+        ctx = context_for(device_index)
+        return preload(ctx, arch, list(stems))
+    return None
 
 
 # -- zero-copy region dict builder (for raw device addresses / plan arenas) --------------------------------
@@ -340,8 +361,25 @@ def tensor_region(
 def info_to_region(info: Any, device_index: int, *, access: str = "inout") -> "dict[str, Any]":
     """Convert a `tilefish._launch.TensorInfo` (with a live CUDA pointer) to a native region dict."""
     if info.contiguous:
-        return tensor_region(info.ptr, device_index, info.dtype, info.shape, access=access)
-    return tensor_region(info.ptr, device_index, info.dtype, info.shape, strides=info.strides, offset=0, access=access)
+        return {
+            "addr": int(info.ptr),
+            "len_bytes": int(info.nbytes),
+            "device": int(device_index),
+            "dtype": info.dtype,
+            "shape": list(info.shape),
+            "offset": 0,
+            "access": access,
+        }
+    return {
+        "addr": int(info.ptr),
+        "len_bytes": int(info.nbytes),
+        "device": int(device_index),
+        "dtype": info.dtype,
+        "shape": list(info.shape),
+        "strides": list(info.strides),
+        "offset": 0,
+        "access": access,
+    }
 
 
 # -- single-op replay (called by tilefish.runtime) ---------------------------------------------------------
@@ -492,17 +530,19 @@ def plan_gemm_launch(
     device_index: int,
 ) -> None:
     """Launch a pinned GEMM step of a plan via Rust `NativeGemm` using arena/external addresses."""
+    ws_b = int(workspace_bytes)
     tensors = [info_to_region(real_infos[n], device_index, access="in") for n in names[:-1]]
     tensors.append(info_to_region(real_infos[names[-1]], device_index, access="out"))
     tensors.append(
-        tensor_region(
-            workspace_ptr,
-            device_index,
-            "u8",
-            [int(workspace_bytes)],
-            len_bytes=int(workspace_bytes),
-            access="out",
-        )
+        {
+            "addr": int(workspace_ptr),
+            "len_bytes": ws_b,
+            "device": int(device_index),
+            "dtype": "u8",
+            "shape": [ws_b],
+            "offset": 0,
+            "access": "out",
+        }
     )
     ng.launch(stream, tensors)
 
@@ -517,18 +557,20 @@ def plan_conv_launch(
     device_index: int,
 ) -> None:
     """Launch a pinned Conv step of a plan via Rust `NativeConv` using arena/external addresses."""
+    ws_b = int(workspace_bytes)
     tensors = [
         info_to_region(real_infos[names[0]], device_index, access="in"),
         info_to_region(real_infos[names[1]], device_index, access="in"),
         info_to_region(real_infos[names[-1]], device_index, access="out"),
-        tensor_region(
-            workspace_ptr,
-            device_index,
-            "u8",
-            [int(workspace_bytes)],
-            len_bytes=int(workspace_bytes),
-            access="out",
-        ),
+        {
+            "addr": int(workspace_ptr),
+            "len_bytes": ws_b,
+            "device": int(device_index),
+            "dtype": "u8",
+            "shape": [ws_b],
+            "offset": 0,
+            "access": "out",
+        },
     ]
     nc.launch(stream, tensors)
 
@@ -541,21 +583,25 @@ def plan_kernel_launch(
     workspace_bytes: int,
     stream: int,
     device_index: int,
+    *,
+    tensor_names: "Sequence[str] | None" = None,
 ) -> None:
     """Launch a kernel step of a plan via Rust `NativeKernel` using arena/external addresses."""
+    names = nk.tensor_names if tensor_names is None else tensor_names
     tensors = []
-    for name in nk.tensor_names:
+    for name in names:
         if name == "global_scratch":
             assert workspace_ptr is not None
             tensors.append(
-                tensor_region(
-                    workspace_ptr,
-                    device_index,
-                    "u8",
-                    [int(workspace_bytes)],
-                    len_bytes=int(workspace_bytes),
-                    access="out",
-                )
+                {
+                    "addr": int(workspace_ptr),
+                    "len_bytes": int(workspace_bytes),
+                    "device": int(device_index),
+                    "dtype": "u8",
+                    "shape": [int(workspace_bytes)],
+                    "offset": 0,
+                    "access": "out",
+                }
             )
         else:
             tensors.append(info_to_region(real_infos[name], device_index, access="inout"))

@@ -7,6 +7,15 @@ each section names the release that added it.
 
 ## Unreleased
 
+### Multi-Bucket Cold-Start & Capture Acceleration
+
+- **Rust runtime handle, descriptor, module, and canary batching (`crates/tilefish`, `crates/tilefish-py`)**:
+  - Shared one stateless `cublasLtHandle_t` per `CUcontext`, cached vetted algorithm checks (`VETTED_ALGOS`) and immutable cuBLASLt descriptors (`STATIC_PROBLEMS`) across isomorphic GEMM stems, and added content-addressed cross-manifest weak caches for `CUmodule` (`LOADED_MODULES`) and finalized cuDNN plans (`CONV_PLANS`).
+  - Deduplicated isomorphic GEMM and cuDNN convolution canaries semantically (omitting stem names) and added single-stream, single-sync batched async canary verification (`Manifest::preload_library_entries` / `preload_library_entries_retained`, wired into `PlanSet::load_entries`, `PlanRun::new`, and `NativeManifest.preload_library_entries`).
+- **Python multi-bucket `PlanRunner` / `WeightedRun` speedup & lazy capture (`_planrun.py`, `_plan.py`, `_native_runtime.py`, `_matmul.py`, `_conv.py`)**:
+  - Entered `_ir.frontend_scope()` and deduplicated per-entry kernel/library resolution across all layers and buckets in `PlanRunner`, eliminated duplicate Python GPU canaries in native `mode="replay"`, deduplicated Python canaries semantically, cached validated weight metadata across buckets on `WeightedRun`, and reused a single capture stream per device.
+  - Added optional `lazy=True` capture on `capture()` / `WeightedRun.capture()` / `SharedArena.capture()` to validate upfront while deferring CUDA graph capture until first `.replay()`.
+
 ### Deterministic Line-Number-Free Builds & Lock Compatibility
 
 - **Strip source line info by default (`_source.py`, `_build.py`, `_cache.py`, `_sass.py`, `explain.py`)**: Triton-compiled cubins now disable debug line info by default (`triton.knobs.compilation.disable_line_info = True`), so adding comments or reformatting Python kernel files does not change cubin hashes or invalidate committed locks. Pass `line_info=True` to `build()` / `export()` or set `TILEFISH_LINE_INFO=1` when source-line SASS annotations are needed for `tilefish explain` (`CACHE_RECIPE` bumped to `6`, `COMPILER_RECIPE` bumped to `2`).

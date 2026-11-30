@@ -264,7 +264,7 @@ def test_the_arena_is_allocated_once_and_the_binaries_are_loaded_once_per_bucket
     assert len(be.launches()) == 18
     w32 = Weights(32)
     r.run(w32.args(), {})
-    assert be.arenas == 1 and len([e for e in be.log if e[0] == "load"]) == 10  # another bucket: its own binaries, the same arena
+    assert be.arenas == 1 and len([e for e in be.log if e[0] == "load"]) == 5  # shared kernel entries loaded once across buckets; same arena
 
 
 def test_each_bucket_selects_its_own_binaries_and_grids():
@@ -280,7 +280,7 @@ def test_each_bucket_selects_its_own_binaries_and_grids():
 def test_prepare_does_everything_a_capture_cannot_and_a_captured_run_then_launches():
     r, be = runner()
     r.prepare(0)
-    assert be.arenas == 1 and len([e for e in be.log if e[0] == "load"]) == 15 and ("warm", True) in be.log
+    assert be.arenas == 1 and len([e for e in be.log if e[0] == "load"]) == 5 and ("warm", True) in be.log
     assert not be.launches() and not any(e[0] == "empty" for e in be.log)
     be.capture = True
     w = Weights(64)

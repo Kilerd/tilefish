@@ -970,6 +970,14 @@ class Bound:
     infos: "dict[str, TensorInfo]"
     written: "frozenset[str]"
     aliases: "Mapping[str, str]" = field(default_factory=dict)  # an Out that may be written over an input (MayAlias) -> that input
+    _align_checks: "tuple[tuple[str, int], ...]" = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._align_checks = tuple(
+            (pre.arg, pre.bytes)  # type: ignore[misc]
+            for pre in self.spec.preconditions
+            if pre.kind == "pointer_alignment"
+        )
 
     @property
     def stem(self) -> str:
@@ -985,13 +993,25 @@ class Bound:
     def check(self, bases: "Mapping[str, int]") -> "dict[str, TensorInfo]":
         """The facts with the real addresses (``bases``: buffer name -> address of its first byte), after the checks that depend on them: every
         pointer's alignment (and what else the spec's preconditions say) and that a tensor that is written overlaps no other argument."""
-        real = {n: replace(self.infos[n], ptr=bases[b] + off) for n, b, off in zip(self.names, self.bindings, self.offsets)}
+        infos = self.infos
+        real: "dict[str, TensorInfo]" = {}
+        for n, b, off in zip(self.names, self.bindings, self.offsets):
+            i = infos[n]
+            real[n] = TensorInfo(i.shape, i.dtype, bases[b] + off, i.contiguous, i.device, i.nbytes, i.strides, i.itemsize)
         if self.callee.kind == "library":
             check_no_alias(real, {"out"})
-            check_spec_preconditions(self.spec, real, {}, self.dims)
         else:
             check_no_alias(real, self.written, self.aliases)
-            check_spec_preconditions(self.spec, real, self.scalars, self.dims)
+        for arg, align in self._align_checks:
+            ptr = real[arg].ptr
+            if ptr % align:
+                raise TilefishPreconditionError(
+                    f"argument '{arg}' is at address {ptr:#x}, which is not aligned to "
+                    f"{align} bytes; every pointer of '{self.spec.stem}' is compiled as {align}-byte aligned "
+                    "(allocate it aligned, or copy it)",
+                    kind="pointer_alignment",
+                    arg=arg,
+                )
         return real
 
 
@@ -1022,6 +1042,8 @@ def resolve_step(
     buffers: "Mapping[str, tuple[str, tuple[int, ...]]]",
     where: str,
     given: "Mapping[str, Any] | None" = None,
+    *,
+    _order: "Mapping[str, int] | None" = None,
 ) -> Bound:
     """Bind one step at one bucket: the facts about its arguments (from the document: each ``{name, binding, view?}`` against the buffers' dtype
     and shape at this bucket), the dimensions, the binary, the scalars and the grid. This is the one place that decides all of them: a plan is
@@ -1033,7 +1055,7 @@ def resolve_step(
         raise TilefishPlanError(f"{where}: '{callee.name}' has an implementation per architecture: a step is resolved with callee.at(arch)")
     infos: "dict[str, TensorInfo]" = {}
     names, bindings, offsets = [], [], []
-    order = {n: i for i, n in enumerate(buffers)}
+    order = {n: i for i, n in enumerate(buffers)} if _order is None else _order
     for a in args:
         dtype, bshape = buffers[a["binding"]]
         view = a.get("view")
@@ -1232,11 +1254,20 @@ class Plan:
     was only made (:func:`plan`, what ``jit`` runs) and the architecture and the digest of the manifest for one that was exported or loaded.
     """
 
-    def __init__(self, graph: GraphOp, doc: "dict[str, Any]", callees: "dict[str, Callee]", arena_variants: "dict[bool, int]") -> None:
+    def __init__(
+        self,
+        graph: GraphOp,
+        doc: "dict[str, Any]",
+        callees: "dict[str, Callee]",
+        arena_variants: "dict[bool, int]",
+        *,
+        resolved: "dict[tuple[Any, ...], Bound] | None" = None,
+    ) -> None:
         self.graph = graph
         self._doc = doc
         self._callees = callees  # entry stem -> the operator whose binary it is
         self._arena_variants = arena_variants
+        self._resolved: "dict[tuple[Any, ...], Bound]" = {} if resolved is None else resolved
         self._jit_runner: Any = None  # the runner that ``jit`` made for this plan (kept here, so that a plan and its runner are freed together)
         self._layout: "str | None" = None
         self.directory: "pathlib.Path | None" = None  # where it was exported to or loaded from (a plan that was only made has none)
@@ -1426,11 +1457,11 @@ class Plan:
         doc["arch"] = arch
         doc["manifest_digest"] = manifest_digest
         doc["plan_digest"] = plan_digest(doc)
-        return Plan(self.graph, doc, self._callees, self._arena_variants)
+        return Plan(self.graph, doc, self._callees, self._arena_variants, resolved=self._resolved)
 
     def with_document(self, doc: "dict[str, Any]") -> "Plan":
         """This plan's operators with another (verified) document: what a replay runs, after the document was shown to be this graph's plan."""
-        return Plan(self.graph, doc, self._callees, self._arena_variants)
+        return Plan(self.graph, doc, self._callees, self._arena_variants, resolved=self._resolved)
 
     def stale_reason(self, doc: "Mapping[str, Any]") -> "str | None":
         """Where ``doc`` first differs from this graph's plan (ignoring the architecture, the manifest digest, the version and the digest), or ``None``."""
@@ -1463,6 +1494,17 @@ def plan(graph: Any, buckets: Any = None, *, reuse: bool = False, prune_weights:
     parameters of role ``weight`` (defaults to the graph's ``@tilefish.graph(prune_weights=...)``). Needs no GPU: nothing is built, no binary is
     chosen but by name (the stem of its manifest entry), no torch is imported.
     """
+    return _plan_impl(graph, buckets, reuse=reuse, prune_weights=prune_weights, self_check=True)
+
+
+def _plan_impl(
+    graph: Any,
+    buckets: Any = None,
+    *,
+    reuse: bool = False,
+    prune_weights: "bool | None" = None,
+    self_check: bool = True,
+) -> Plan:
     if not isinstance(graph, GraphOp) or isinstance(graph, KernelOp):
         raise TilefishPlanError(
             f"tilefish.plan takes a @tilefish.graph, got {graph!r}" + (" (a kernel is launched by tilefish.run directly)" if isinstance(graph, KernelOp) else "")
@@ -1489,14 +1531,19 @@ def plan(graph: Any, buckets: Any = None, *, reuse: bool = False, prune_weights:
             if b.first < 0:
                 b.first = index
             b.last = index
+    workspace_name: "str | None" = None
     for b in w.buffers:
         if b.role == "workspace":
             b.first, b.last = 0, max(len(w.steps) - 1, 0)
+            if workspace_name is None:
+                workspace_name = b.name
 
     sizes: "dict[str, int]" = {b.name: 0 for b in w.buffers}
+    buffer_order: "dict[str, int]" = {b.name: i for i, b in enumerate(w.buffers)}
     scratch = 0  # the most global scratch a kernel step needs, at any bucket: the workspace holds it
     buckets_doc: "list[dict[str, Any]]" = []
     callees: "dict[str, Callee]" = {}
+    resolved: "dict[tuple[Any, ...], Bound]" = {}
     first_kinds: "list[tuple[str, str]] | None" = None
     for combo in combos:
         mapping = {by_name[n]: v for n, v in combo.items()}
@@ -1507,8 +1554,9 @@ def plan(graph: Any, buckets: Any = None, *, reuse: bool = False, prune_weights:
             shape = tuple(_eval(d, mapping, name, f"the shape of '{b.name}'") for d in b.shape)
             shapes[b.name] = (b.dtype, shape)
             sizes[b.name] = max(sizes[b.name], math.prod(shape) * _itemsize(b.dtype))
+        bucket_key = tuple(sorted(combo.items()))
         steps_doc: "list[dict[str, Any]]" = []
-        for s in w.steps:
+        for step_idx, s in enumerate(w.steps):
             args_doc: "list[dict[str, Any]]" = []
             for a in s.args:
                 l = a.loc
@@ -1542,7 +1590,8 @@ def plan(graph: Any, buckets: Any = None, *, reuse: bool = False, prune_weights:
             where = f"graph '{name}' at {combo or 'its only size'}, {s.what}"
             # every implementation of an extern declared with by_arch= binds the step (the plan is for any architecture), to the same entry, with
             # its own ABI and preconditions (a TMA descriptor's 16-byte strides, say): a plan relies on no architecture
-            bounds = [resolve_step(c, args_doc, shapes, _variant_where(where, s.callee, c), values) for c in s.callee.variants()]
+            variants_list = s.callee.variants()
+            bounds = [resolve_step(c, args_doc, shapes, _variant_where(where, s.callee, c), values, _order=buffer_order) for c in variants_list]
             bound = bounds[0]
             if any(b.stem != bound.stem or b.given != bound.given for b in bounds[1:]):  # pragma: no cover - the declaration holds them to one ABI
                 raise TilefishPlanError(f"{where}: the implementations of '{s.callee.name}' bind the step to {sorted({b.stem for b in bounds})}")
@@ -1557,13 +1606,17 @@ def plan(graph: Any, buckets: Any = None, *, reuse: bool = False, prune_weights:
                 raise TilefishPlanError(
                     f"graph '{name}': two different operators are both named '{s.callee.name}' (the binary '{bound.stem}' would be the entry of both): rename one"
                 )
+            for c, b in zip(variants_list, bounds):
+                resolved[(bucket_key, step_idx, id(c), bound.stem)] = b
             step: "dict[str, Any]" = {"entry": bound.stem, "kind": s.callee.kind, "args": args_doc}
             if s.library:
-                step["workspace"] = next(b.name for b in w.buffers if b.role == "workspace")
+                assert workspace_name is not None
+                step["workspace"] = workspace_name
             elif _has_scratch(s.callee):  # a kernel with a global scratch: the workspace is its scratch (the steps run one after the other)
                 if any(b.spec.global_scratch == 0 for b in bounds):  # pragma: no cover - the declaration holds the implementations to one
                     raise TilefishPlanError(f"{where}: some implementations of '{s.callee.name}' have a global scratch and some do not")
-                step["workspace"] = next(b.name for b in w.buffers if b.role == "workspace")
+                assert workspace_name is not None
+                step["workspace"] = workspace_name
                 scratch = max(scratch, *(_scratch_bytes(b) for b in bounds))
             given = bound.given
             if given:  # the fixed arguments per call of a prebuilt binary: the values this call gives, at this bucket (part of the digest)
@@ -1587,8 +1640,9 @@ def plan(graph: Any, buckets: Any = None, *, reuse: bool = False, prune_weights:
         for b in w.buffers
         if b.role in ARENA_ROLES
     ]
-    variants = {flag: plan_arena(items, flag)[1] for flag in (False, True)}
-    offsets, arena = plan_arena(items, reuse)
+    planned_arenas = {flag: plan_arena(items, flag) for flag in (False, True)}
+    variants = {flag: planned_arenas[flag][1] for flag in (False, True)}
+    offsets, arena = planned_arenas[reuse]
     buffers_doc = []
     for b in w.buffers:
         buffers_doc.append(
@@ -1621,12 +1675,14 @@ def plan(graph: Any, buckets: Any = None, *, reuse: bool = False, prune_weights:
         doc["roles"] = ROLES_DECLARED
     if is_explicit:  # only then: a Cartesian plan (and its digest) is what it always was
         doc["bucket_mode"] = BUCKET_MODE_EXPLICIT
+    if not self_check:
+        return Plan(graph, doc, callees, variants, resolved=resolved)
     doc["plan_digest"] = plan_digest(doc)
     try:  # every rule a reader holds a file to, the overlap sweep of the arena among them: what jit runs is checked as a replay's plan is
         validate_doc(doc, made=True)
     except TilefishManifestError as e:
         raise TilefishPlanError(f"graph '{name}': the plan made is not a valid plan (a bug of the planner): {str(e).removeprefix('plan.json: ')}") from e
-    made = Plan(graph, doc, callees, variants)
+    made = Plan(graph, doc, callees, variants, resolved=resolved)
     _check_resolves(made)
     return made
 
@@ -1697,6 +1753,7 @@ def _variant_where(where: str, callee: Callee, variant: Callee) -> str:
 def _check_resolves(p: Plan) -> None:
     """Resolve every step of the finished document again, the way a runner does (from the document alone): what a runner will bind is what the plan found."""
     doc = p._doc
+    order = {b["name"]: i for i, b in enumerate(doc["buffers"])}
     for b in doc["buckets"]:
         shapes = buffer_shapes(doc, b["values"])
         for i, st in enumerate(b["steps"]):
@@ -1705,7 +1762,7 @@ def _check_resolves(p: Plan) -> None:
             outer = p._callees[st["entry"]]
             for callee in outer.variants():
                 where = _variant_where(f"graph '{doc['graph']}' at {b['values'] or 'its only size'}, step #{i}", outer, callee)
-                bound = resolve_step(callee, st["args"], shapes, where, st.get("given"))
+                bound = resolve_step(callee, st["args"], shapes, where, st.get("given"), _order=order)
                 if bound.stem != st["entry"]:  # pragma: no cover - the entry was taken from this very resolution
                     raise TilefishPlanError(f"step #{i} of graph '{doc['graph']}' resolves to '{bound.stem}', not '{st['entry']}'")
 
@@ -2207,11 +2264,11 @@ def load_plan(
         else {n: v for n, v in doc["dims"].items()}
     )
     try:
-        derived = plan(graph, buckets_arg, reuse=doc["reuse"])
+        derived = _plan_impl(graph, buckets_arg, reuse=doc["reuse"], self_check=False)
     except (TilefishPlanError, TilefishPreconditionError) as e:  # the graph (or an operator it calls) is not what it was: the plan on disk is stale
         from ._fusion import other_version_of_plan
 
-        version = other_version_of_plan(graph, doc, lambda g: plan(g, buckets_arg, reuse=doc["reuse"]))
+        version = other_version_of_plan(graph, doc, lambda g: _plan_impl(g, buckets_arg, reuse=doc["reuse"], self_check=False))
         raise TilefishManifestError(
             f"the plan in {str(directory)!r} is not the plan of graph '{graph.graph.name}' as this process holds it: the graph can no longer be planned for the "
             f"same buckets ({str(e)[:400]}); " + (version if version else "export it again (and pin the new plan)")
@@ -2220,7 +2277,7 @@ def load_plan(
     if why is not None:
         from ._fusion import other_version_of_plan
 
-        version = other_version_of_plan(graph, doc, lambda g: plan(g, buckets_arg, reuse=doc["reuse"]))
+        version = other_version_of_plan(graph, doc, lambda g: _plan_impl(g, buckets_arg, reuse=doc["reuse"], self_check=False))
         raise TilefishManifestError(
             f"the plan in {str(directory)!r} is not the plan of graph '{graph.graph.name}' as this process holds it: {why}; "
             + (version if version else "the graph (or an operator it calls) changed since the plan was exported, so its steps are stale: export it again (and pin the new plan)")

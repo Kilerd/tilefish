@@ -21,15 +21,17 @@ use std::sync::{Arc, Mutex, Weak};
 use cudarc::driver::CudaStream;
 use serde_json::Value;
 
-use crate::conv::{CachedConv, Conv, ConvEntry};
+use crate::conv::{CachedConv, ConvEntry};
 use crate::elf::sha256_hex;
 use crate::error::{Error, Result};
-use crate::gemm::{CachedGemm, Gemm};
+use crate::gemm::CachedGemm;
 use crate::json::{canonical, parse_strict, type_name};
 use crate::kernel::{Arch, Cached, Kernel};
 use crate::launch_plan::{LaunchPlan, StepKind};
 use crate::library::LibraryEntry;
-use crate::manifest::{Entry, KernelKey, MANIFEST_NAME, Manifest, Pin, is_arch, is_digest, is_ident};
+use crate::manifest::{
+    Entry, KernelKey, MANIFEST_NAME, Manifest, Pin, PreloadedEntries, StemIndex, is_arch, is_digest, is_ident,
+};
 use crate::par;
 use crate::plan_run::{PlanRun, SharedArena};
 
@@ -75,6 +77,9 @@ struct WeakManifest {
     entries: Weak<Vec<Entry>>,
     library: Weak<Vec<LibraryEntry>>,
     convs: Weak<Vec<ConvEntry>>,
+    entry_index: Weak<StemIndex>,
+    library_index: Weak<StemIndex>,
+    conv_index: Weak<StemIndex>,
     kernels: Weak<Mutex<HashMap<KernelKey, Cached>>>,
     gemms: Weak<Mutex<HashMap<(usize, usize), CachedGemm>>>,
     conv_cache: Weak<Mutex<HashMap<(usize, usize), CachedConv>>>,
@@ -87,6 +92,9 @@ impl WeakManifest {
             entries: Arc::downgrade(&m.entries),
             library: Arc::downgrade(&m.library),
             convs: Arc::downgrade(&m.convs),
+            entry_index: Arc::downgrade(&m.entry_index),
+            library_index: Arc::downgrade(&m.library_index),
+            conv_index: Arc::downgrade(&m.conv_index),
             kernels: Arc::downgrade(&m.kernels),
             gemms: Arc::downgrade(&m.gemms),
             conv_cache: Arc::downgrade(&m.conv_cache),
@@ -101,6 +109,9 @@ impl WeakManifest {
             entries: self.entries.upgrade()?,
             library: self.library.upgrade()?,
             convs: self.convs.upgrade()?,
+            entry_index: self.entry_index.upgrade()?,
+            library_index: self.library_index.upgrade()?,
+            conv_index: self.conv_index.upgrade()?,
             kernels: self.kernels.upgrade()?,
             gemms: self.gemms.upgrade()?,
             conv_cache: self.conv_cache.upgrade()?,
@@ -403,42 +414,49 @@ impl PlanSet {
     }
 
     /// Every entry `plans` launch, each once, loaded in the arena's context (the manifest's caches then have them, and the instantiations on
-    /// threads find them loaded); the first refusal in the order the plans launch them.
-    fn load_entries(&self, arena: &SharedArena, plans: &[LaunchPlan]) -> Result<Vec<Loaded>> {
+    /// threads find them loaded); library entries (GEMMs and convolutions) are batch-loaded and canary-verified together in one pass.
+    fn load_entries(&self, arena: &SharedArena, plans: &[LaunchPlan]) -> Result<LoadedSet> {
         let ctx = arena.context();
         let arch = Arch::of_context(ctx)?;
-        let mut seen = std::collections::HashSet::new();
-        let mut entries: Vec<(StepKind, &str)> = Vec::new();
+        let mut seen_kernels = std::collections::HashSet::new();
+        let mut seen_library = std::collections::HashSet::new();
+        let mut kernel_stems: Vec<&str> = Vec::new();
+        let mut library_stems: Vec<&str> = Vec::new();
         for plan in plans {
             for step in plan.buckets().iter().flat_map(|b| &b.steps) {
-                // (a copy step and a memset step load nothing)
-                if !matches!(step.kind, StepKind::Copy | StepKind::Memset)
-                    && seen.insert((step.kind == StepKind::Library, step.entry.as_str()))
-                {
-                    entries.push((step.kind, &step.entry));
+                match step.kind {
+                    StepKind::Copy | StepKind::Memset => {}
+                    StepKind::Kernel => {
+                        if seen_kernels.insert(step.entry.as_str()) {
+                            kernel_stems.push(step.entry.as_str());
+                        }
+                    }
+                    StepKind::Library => {
+                        if seen_library.insert(step.entry.as_str()) {
+                            library_stems.push(step.entry.as_str());
+                        }
+                    }
                 }
             }
         }
         let m = &self.manifest;
-        entries
+        let library = m.preload_library_entries_retained(ctx, &library_stems)?;
+        let kernels: Vec<Kernel> = kernel_stems
             .iter()
-            .map(|&(kind, stem)| match kind {
-                StepKind::Kernel => m.kernel(ctx, stem, &[], arch).map(Loaded::Kernel),
-                StepKind::Library if m.conv_entry(stem, &self.arch).is_some() => {
-                    m.conv(ctx, stem, &[], arch).map(Loaded::Conv)
-                }
-                _ => m.gemm(ctx, stem, &[], arch).map(Loaded::Gemm),
+            .map(|&stem| {
+                let k = m.kernel(ctx, stem, &[], arch)?;
+                k.ensure_loaded()?;
+                Ok(k)
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok(LoadedSet { _kernels: kernels, _library: library })
     }
 }
 
-/// An entry loaded ahead of the instantiations of a set, held until they are made.
-#[allow(dead_code)] // held, not read
-enum Loaded {
-    Kernel(Kernel),
-    Gemm(Gemm),
-    Conv(Conv),
+/// All entries loaded ahead of the instantiations of a set, held alive in the manifest's weak caches until they are made.
+struct LoadedSet {
+    _kernels: Vec<Kernel>,
+    _library: PreloadedEntries,
 }
 
 impl PlanSet {}

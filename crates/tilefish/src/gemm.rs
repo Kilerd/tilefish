@@ -27,12 +27,14 @@
 //! could run other kernels for the pin), on a stream of its own, never the NULL stream, as a convolution's canary ([`Gemm::check_canary`] runs it
 //! again).
 
-use std::sync::{Arc, Weak};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 
+use crate::canary::{CanaryBatchContext, CanarySizes};
 use crate::error::{Error, PreconditionKind, Result};
-use crate::ffi::cublaslt::{self, Algo, AlgoConfig, Handle, ScalePointers};
+use crate::ffi::cublaslt::{self, Algo, AlgoConfig, Handle, Problem, ScalePointers};
 use crate::kernel::Arch;
 use crate::library::{
     GemmEpilogue, GemmForm, GemmLayout, LibraryEntry, LibraryImpl, MatmulCanary, MatmulContract, ScaleMode,
@@ -80,6 +82,160 @@ const REDUCTION_OUTPUT_TYPE: u32 = 4;
 /// The alignment of every operand tilefish guarantees (and the library is told: `MIN_ALIGNMENT_{A,B,C,D}_BYTES = 16`).
 const OPERAND_ALIGNMENT: u32 = 16;
 
+/// The cuBLASLt handle of a CUDA context, shared by every GEMM loaded in that context (from any manifest, alone or in a plan)
+/// and alive as long as the last of them: one `cublasLtCreate` per context instead of one per GEMM stem.
+#[derive(Debug)]
+struct SharedCublasLtHandle {
+    // handle first so `cublasLtDestroy` runs before `_context` is dropped
+    handle: Handle,
+    _context: Arc<CudaContext>,
+}
+
+/// Shared stateless `cublasLtHandle_t` per raw `CUcontext` address (weakly held; a live handle keeps its `CudaContext`
+/// alive, so no other context can take the same address meanwhile).
+static SHARED_HANDLES: LazyLock<Mutex<HashMap<usize, Weak<SharedCublasLtHandle>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn shared_handle(ctx: &Arc<CudaContext>) -> Result<Arc<SharedCublasLtHandle>> {
+    let key = ctx.cu_ctx() as usize;
+    let mut handles = SHARED_HANDLES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    handles.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(found) = handles.get(&key).and_then(Weak::upgrade) {
+        return Ok(found);
+    }
+    let shared = Arc::new(SharedCublasLtHandle { handle: Handle::new(ctx)?, _context: Arc::clone(ctx) });
+    handles.insert(key, Arc::downgrade(&shared));
+    Ok(shared)
+}
+
+/// Semantic key for caching `vet()` + `cublasLtMatmulAlgoCheck()` workspace results across isomorphic GEMM stems.
+/// Intentionally omits `stem` and `workspace_bytes` (each entry independently checks `required <= entry.workspace_bytes`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct VetKey {
+    pub cu_ctx: usize,
+    pub sm_count: u64,
+    pub cublaslt_version: u64,
+    pub m: u64,
+    pub n: u64,
+    pub k: u64,
+    pub form: GemmForm,
+    pub epilogue: GemmEpilogue,
+    pub has_c: bool,
+    pub allow_output_reduction: bool,
+    pub sm_count_target: Option<u64>,
+    pub algo: [u8; 64],
+}
+
+impl VetKey {
+    pub(crate) fn from_entry(cu_ctx: usize, entry: &LibraryEntry) -> Self {
+        Self {
+            cu_ctx,
+            sm_count: entry.sm_count,
+            cublaslt_version: entry.cublaslt_version,
+            m: entry.m,
+            n: entry.n,
+            k: entry.k,
+            form: entry.form(),
+            epilogue: entry.epilogue,
+            has_c: entry.has_c(),
+            allow_output_reduction: entry.allows_output_type_reduction(),
+            sm_count_target: entry.sm_count_target,
+            algo: entry.algo,
+        }
+    }
+}
+
+/// Process-global cache of vetted & checked cuBLASLt algorithms -> required workspace size in bytes.
+static VETTED_ALGOS: LazyLock<Mutex<HashMap<VetKey, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Key for sharing immutable `cublaslt::Problem` descriptors (only for GEMMs with no per-call pointers in `MatmulDesc`:
+/// `!epilogue.has_bias() && form.scale_mode.is_none()`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StaticProblemKey {
+    cublaslt_version: u64,
+    m: u64,
+    n: u64,
+    k: u64,
+    epilogue: GemmEpilogue,
+    form: GemmForm,
+    sm_count_target: Option<u64>,
+}
+
+static STATIC_PROBLEMS: LazyLock<Mutex<HashMap<StaticProblemKey, Weak<Problem>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn intern_static_problem(key: StaticProblemKey, created: Option<Problem>) -> Result<Arc<Problem>> {
+    {
+        let mut cache = STATIC_PROBLEMS.lock().unwrap_or_else(|p| p.into_inner());
+        cache.retain(|_, w| w.strong_count() > 0);
+        if let Some(existing) = cache.get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+    }
+    let problem = match created {
+        Some(p) => p,
+        None => Problem::new(key.m, key.n, key.k, key.epilogue, None, &key.form, key.sm_count_target, None)?,
+    };
+    let arc = Arc::new(problem);
+    let mut cache = STATIC_PROBLEMS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(existing) = cache.get(&key).and_then(Weak::upgrade) {
+        return Ok(existing);
+    }
+    cache.insert(key, Arc::downgrade(&arc));
+    Ok(arc)
+}
+
+/// Semantic key for deduplicating verified cuBLASLt matmul canaries across isomorphic stems.
+/// Intentionally omits `stem`; includes the expected `digest` so a tampered digest always misses and fails.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct GemmCanaryKey {
+    pub cu_ctx: usize,
+    pub sm_count: u64,
+    pub cublaslt_version: u64,
+    pub m: u64,
+    pub n: u64,
+    pub k: u64,
+    pub form: GemmForm,
+    pub epilogue: GemmEpilogue,
+    pub has_c: bool,
+    pub sm_count_target: Option<u64>,
+    pub algo: [u8; 64],
+    pub seed: u64,
+    pub digest: String,
+}
+
+impl GemmCanaryKey {
+    #[cfg(test)]
+    pub(crate) fn from_entry(cu_ctx: usize, entry: &LibraryEntry, canary: &MatmulCanary) -> Self {
+        Self {
+            cu_ctx,
+            sm_count: entry.sm_count,
+            cublaslt_version: entry.cublaslt_version,
+            m: entry.m,
+            n: entry.n,
+            k: entry.k,
+            form: entry.form(),
+            epilogue: entry.epilogue,
+            has_c: entry.has_c(),
+            sm_count_target: entry.sm_count_target,
+            algo: entry.algo,
+            seed: canary.seed,
+            digest: canary.out_digest.clone(),
+        }
+    }
+}
+
+/// Process-global set of GEMM canary keys that have already passed verification in this process.
+static PASSED_GEMM_CANARIES: LazyLock<Mutex<HashSet<GemmCanaryKey>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+pub(crate) fn is_canary_passed(key: &GemmCanaryKey) -> bool {
+    PASSED_GEMM_CANARIES.lock().unwrap_or_else(|p| p.into_inner()).contains(key)
+}
+
+pub(crate) fn mark_canaries_passed(keys: impl IntoIterator<Item = GemmCanaryKey>) {
+    PASSED_GEMM_CANARIES.lock().unwrap_or_else(|p| p.into_inner()).extend(keys);
+}
+
 /// What a manifest remembers of a GEMM it loaded: the handle and the checked algorithm are shared by the GEMMs of the same context while
 /// any of them is alive.
 #[derive(Debug)]
@@ -88,10 +244,21 @@ pub(crate) struct CachedGemm {
     plan: Arc<Plan>,
 }
 
+impl CachedGemm {
+    pub(crate) fn of(gemm: &Gemm) -> Self {
+        Self { loaded: Arc::downgrade(&gemm.loaded), plan: Arc::clone(&gemm.plan) }
+    }
+
+    pub(crate) fn upgrade(&self) -> Option<Gemm> {
+        self.loaded.upgrade().map(|loaded| Gemm { loaded, plan: Arc::clone(&self.plan) })
+    }
+}
+
 #[derive(Debug)]
-struct LoadedGemm {
-    // the handle first: it is destroyed before this struct's own handle on the context
-    handle: Handle,
+pub(crate) struct LoadedGemm {
+    // descriptor and handle first: destroyed before this struct's own handle on the context
+    static_problem: Option<Arc<Problem>>,
+    handle: Arc<SharedCublasLtHandle>,
     context: Arc<CudaContext>,
     device: DeviceInfo,
     algo: Algo,
@@ -113,8 +280,6 @@ struct LoadedGemm {
     cublaslt_version: u64,
     contract: Option<MatmulContract>,
     canary: Option<MatmulCanary>,
-    /// The canary's kernels in the context, kept while the GEMM lives (an entry with a canary).
-    canary_kernels: Option<Arc<crate::canary::Kernels>>,
 }
 
 /// A pinned GEMM of a manifest, loaded in a context and ready to launch. Cheap to clone; it can be shared between threads. It keeps its
@@ -123,6 +288,12 @@ struct LoadedGemm {
 pub struct Gemm {
     loaded: Arc<LoadedGemm>,
     plan: Arc<Plan>,
+}
+
+impl Gemm {
+    pub(crate) fn from_parts(loaded: Arc<LoadedGemm>, plan: Arc<Plan>) -> Self {
+        Self { loaded, plan }
+    }
 }
 
 /// The addresses of a checked call.
@@ -361,7 +532,6 @@ impl Manifest {
         if let Some(partition) = self.sm_partition {
             partition_matches(entry, partition)?;
         }
-        let plan = Plan::for_library(entry)?;
         let device_arch = Arch::of_context(ctx)?;
         if device_arch != arch {
             return Err(Error::Unsupported(format!(
@@ -372,14 +542,13 @@ impl Manifest {
         }
         let key = (index, ctx.cu_ctx() as usize);
         let mut cache = self.gemms.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.get(&key)
-            && let Some(loaded) = cached.loaded.upgrade()
-        {
-            return Ok(Gemm { loaded, plan: Arc::clone(&cached.plan) });
+        if let Some(gemm) = cache.get(&key).and_then(CachedGemm::upgrade) {
+            return Ok(gemm);
         }
+        let plan = Plan::for_library(entry)?;
         let loaded = load(entry, ctx)?;
         let gemm = Gemm { loaded: Arc::new(loaded), plan: Arc::new(plan) };
-        cache.insert(key, CachedGemm { loaded: Arc::downgrade(&gemm.loaded), plan: Arc::clone(&gemm.plan) });
+        cache.insert(key, CachedGemm::of(&gemm));
         Ok(gemm)
     }
 }
@@ -410,7 +579,7 @@ impl Manifest {
 }
 
 /// Refuse an entry whose algorithm was chosen for another SM count than the partition the host runs it on.
-fn partition_matches(entry: &LibraryEntry, partition: u64) -> Result<()> {
+pub(crate) fn partition_matches(entry: &LibraryEntry, partition: u64) -> Result<()> {
     let chosen_for = entry.sm_count_chosen_for();
     if chosen_for != partition {
         let what = match entry.sm_count_target {
@@ -444,7 +613,7 @@ fn sm_count_matches(stem: &str, arch: &str, pinned: u64, device: u64) -> Result<
     Ok(())
 }
 
-fn load(entry: &LibraryEntry, ctx: &Arc<CudaContext>) -> Result<LoadedGemm> {
+pub(crate) fn load_without_canary(entry: &LibraryEntry, ctx: &Arc<CudaContext>) -> Result<LoadedGemm> {
     let who = format!("'{}' ({})", entry.stem, entry.arch);
     let sm_count = ctx
         .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
@@ -465,41 +634,67 @@ fn load(entry: &LibraryEntry, ctx: &Arc<CudaContext>) -> Result<LoadedGemm> {
             entry.stem, entry.arch, entry.cublaslt_version
         )));
     }
-    let handle = Handle::new(ctx)?;
+    let handle = shared_handle(ctx)?;
     let algo = Algo::from_bytes(&entry.algo);
     let form = entry.form();
-    vet(&handle, &algo, &who, entry.allows_output_type_reduction(), entry.epilogue, &form)?;
-    // the bias pointer the check is given: a 16-byte aligned dummy (what Python's check gives), never read
-    let scales = entry.scale_mode.map(|_| ScalePointers { a_scale: 16, b_scale: 16 });
-    let problem = cublaslt::Problem::new(
-        entry.m,
-        entry.n,
-        entry.k,
-        entry.epilogue,
-        entry.has_bias().then_some(16),
-        &form,
-        entry.sm_count_target,
-        scales,
-    )?;
-    let what = problem_words(entry);
-    let checked = cublaslt::check(&handle, &problem, &algo)
-        .map_err(|e| Error::Manifest(format!("{who}: the pinned cuBLASLt algorithm is not valid for {what}: {e}")))?;
-    if checked.workspace as u64 > entry.workspace_bytes {
+    let cu_ctx = ctx.cu_ctx() as usize;
+    let is_static_problem = !entry.has_bias() && entry.scale_mode.is_none();
+    let vet_key = VetKey::from_entry(cu_ctx, entry);
+    let cached_workspace = VETTED_ALGOS.lock().unwrap_or_else(|p| p.into_inner()).get(&vet_key).copied();
+    let (required, created_static_problem) = if let Some(ws) = cached_workspace {
+        (ws, None)
+    } else {
+        vet(&handle.handle, &algo, &who, entry.allows_output_type_reduction(), entry.epilogue, &form)?;
+        // the bias pointer the check is given: a 16-byte aligned dummy (what Python's check gives), never read
+        let scales = entry.scale_mode.map(|_| ScalePointers { a_scale: 16, b_scale: 16 });
+        let problem = Problem::new(
+            entry.m,
+            entry.n,
+            entry.k,
+            entry.epilogue,
+            entry.has_bias().then_some(16),
+            &form,
+            entry.sm_count_target,
+            scales,
+        )?;
+        let what = problem_words(entry);
+        let checked = cublaslt::check(&handle.handle, &problem, &algo)
+            .map_err(|e| Error::Manifest(format!("{who}: the pinned cuBLASLt algorithm is not valid for {what}: {e}")))?;
+        VETTED_ALGOS.lock().unwrap_or_else(|p| p.into_inner()).insert(vet_key, checked.workspace);
+        (checked.workspace, is_static_problem.then_some(problem))
+    };
+    if required as u64 > entry.workspace_bytes {
+        let what = problem_words(entry);
         return Err(Error::Manifest(format!(
-            "{who}: the pinned cuBLASLt algorithm needs {} bytes of workspace for {what}, more than the {} recorded",
-            checked.workspace, entry.workspace_bytes
+            "{who}: the pinned cuBLASLt algorithm needs {required} bytes of workspace for {what}, more than the {} recorded",
+            entry.workspace_bytes
         )));
     }
-    let mut loaded = LoadedGemm {
+    let static_problem = if is_static_problem {
+        let pkey = StaticProblemKey {
+            cublaslt_version: entry.cublaslt_version,
+            m: entry.m,
+            n: entry.n,
+            k: entry.k,
+            epilogue: entry.epilogue,
+            form,
+            sm_count_target: entry.sm_count_target,
+        };
+        Some(intern_static_problem(pkey, created_static_problem)?)
+    } else {
+        None
+    };
+    Ok(LoadedGemm {
+        static_problem,
         handle,
         context: Arc::clone(ctx),
         device: DeviceInfo {
             ordinal: ctx.ordinal() as i32,
-            context: Some(ctx.cu_ctx() as usize),
+            context: Some(cu_ctx),
             max_grid: [i64::MAX; 3],
         },
         algo,
-        required: checked.workspace,
+        required,
         stem: entry.stem.clone(),
         arch: entry.arch.clone(),
         m: entry.m,
@@ -515,12 +710,18 @@ fn load(entry: &LibraryEntry, ctx: &Arc<CudaContext>) -> Result<LoadedGemm> {
         cublaslt_version: entry.cublaslt_version,
         contract: entry.contract,
         canary: entry.canary.clone(),
-        canary_kernels: None,
-    };
-    // the canary, before the pin is used (an entry without one loads as before)
-    if loaded.canary.is_some() {
-        loaded.canary_kernels = Some(crate::canary::kernels(ctx)?);
-        loaded.check_canary()?;
+    })
+}
+
+fn load(entry: &LibraryEntry, ctx: &Arc<CudaContext>) -> Result<LoadedGemm> {
+    let loaded = load_without_canary(entry, ctx)?;
+    // the canary, before the pin is used (an entry without one loads as before; isomorphic verified pins are cached)
+    if let Some(canary) = &loaded.canary {
+        let key = loaded.canary_key(canary);
+        if !is_canary_passed(&key) {
+            loaded.check_canary()?;
+            mark_canaries_passed([key]);
+        }
     }
     Ok(loaded)
 }
@@ -536,12 +737,45 @@ fn problem_words(entry: &LibraryEntry) -> String {
 }
 
 impl LoadedGemm {
-    /// Run the canary ([`LoadedGemm::run_canary`]) and refuse another digest than the entry's, in the words of Python's `check_canary`.
-    fn check_canary(&self) -> Result<()> {
+    pub(crate) fn canary(&self) -> Option<&MatmulCanary> {
+        self.canary.as_ref()
+    }
+
+    pub(crate) fn canary_key(&self, canary: &MatmulCanary) -> GemmCanaryKey {
+        GemmCanaryKey {
+            cu_ctx: self.context.cu_ctx() as usize,
+            sm_count: self.sm_count,
+            cublaslt_version: self.cublaslt_version,
+            m: self.m,
+            n: self.n,
+            k: self.k,
+            form: self.form,
+            epilogue: self.epilogue,
+            has_c: self.has_c,
+            sm_count_target: self.sm_count_target,
+            algo: self.algo.to_bytes(),
+            seed: canary.seed,
+            digest: canary.out_digest.clone(),
+        }
+    }
+
+    pub(crate) fn canary_sizes(&self) -> CanarySizes {
+        let size = self.form.dtype.size() as u64;
+        let (m, n, k) = (self.m, self.n, self.k);
+        CanarySizes {
+            op0_bytes: m * k * size,
+            op1_bytes: n * k * size,
+            op2_bytes: if self.epilogue.has_bias() { n * size } else { 0 },
+            op3_bytes: if self.has_c { m * n * size } else { 0 },
+            out_bytes: (m * n * self.form.out.size() as u64).div_ceil(4) * 4,
+            workspace_bytes: self.required as u64,
+        }
+    }
+
+    pub(crate) fn verify_canary_digest(&self, got: &str) -> Result<()> {
         let Some(canary) = &self.canary else {
             return Ok(());
         };
-        let got = self.run_canary(canary.seed)?;
         if got != canary.out_digest {
             let config = self.algo.config().ok();
             let algo = self.algo.to_bytes();
@@ -560,75 +794,85 @@ impl LoadedGemm {
         Ok(())
     }
 
+    /// Enqueue this GEMM's canary into a batch stream context (`slot` in `0..batch.count`).
+    #[allow(unsafe_code)]
+    pub(crate) fn enqueue_canary_in_batch(
+        &self,
+        batch: &CanaryBatchContext<'_>,
+        slot: usize,
+        seed: u64,
+        need_zero: bool,
+    ) -> Result<()> {
+        let need = self.canary_sizes();
+        let sums_ptr = batch.slot_sums_ptr(need, slot)?;
+        let ptrs = batch.ptrs();
+        let stream = batch.stream();
+        let kernels = batch.kernels();
+        let (m, n, k) = (self.m, self.n, self.k);
+        // SAFETY: `batch` guarantees `stream` is of this context (current on this thread) and every scratch buffer
+        // addresses at least `need` bytes alive until `run_batch` synchronizes `stream`.
+        unsafe {
+            kernels.fill(stream, ptrs.op0, m * k, self.form.dtype, seed, 0)?;
+            kernels.fill(stream, ptrs.op1, n * k, self.form.dtype, seed, 1)?;
+            if self.epilogue.has_bias() {
+                kernels.fill(stream, ptrs.op2.expect("bias scratch"), n, self.form.dtype, seed, 2)?;
+            }
+            if self.has_c {
+                kernels.fill(stream, ptrs.op3.expect("c scratch"), m * n, self.form.dtype, seed, 3)?;
+            }
+            if need_zero {
+                crate::canary::memset_zero(stream, ptrs.out, need.out_bytes as usize)?;
+                if self.required > 0 {
+                    crate::canary::memset_zero(stream, ptrs.workspace.expect("ws scratch"), self.required)?;
+                }
+            }
+        }
+        let bias = self.epilogue.has_bias().then(|| ptrs.op2.expect("bias scratch"));
+        let c = self.has_c.then(|| ptrs.op3.expect("c scratch"));
+        let addresses = cublaslt::Addresses {
+            a: ptrs.op0,
+            b: ptrs.op1,
+            c,
+            out: ptrs.out,
+            workspace: if self.required == 0 { 0 } else { ptrs.workspace.expect("ws scratch") },
+        };
+        self.context.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
+        if let Some(problem) = &self.static_problem {
+            // SAFETY: as above; `static_problem` holds no dynamic per-call pointers.
+            unsafe {
+                cublaslt::matmul(&self.handle.handle, problem, &self.algo, &addresses, self.required, stream.cu_stream())
+            }?;
+        } else {
+            let problem = Problem::new(m, n, k, self.epilogue, bias, &self.form, self.sm_count_target, None)?;
+            // SAFETY: as above; `problem` lives through the synchronous enqueue of `cublaslt::matmul`.
+            unsafe {
+                cublaslt::matmul(&self.handle.handle, &problem, &self.algo, &addresses, self.required, stream.cu_stream())
+            }?;
+        }
+        // SAFETY: `ptrs.out` holds `need.out_bytes / 4` zero-padded words and `sums_ptr` holds two zeroed `u64`s.
+        unsafe { kernels.digest(stream, ptrs.out, need.out_bytes / 4, sums_ptr) }?;
+        Ok(())
+    }
+
+    /// Run the canary ([`LoadedGemm::run_canary`]) and refuse another digest than the entry's, in the words of Python's `check_canary`.
+    fn check_canary(&self) -> Result<()> {
+        let Some(canary) = &self.canary else {
+            return Ok(());
+        };
+        let got = self.run_canary(canary.seed)?;
+        self.verify_canary_digest(&got)
+    }
+
     /// The digest of the `out` the pin computes from the canary's operands of `seed` (Python's `tilefish._matmul.canary_digest`): on a stream made
     /// for it (`ctx.new_stream()`: non-blocking, ordered with no other stream, the NULL stream included), the operands made by the fill kernel of
     /// `canary.ptx` (`a` tag 0, `b` tag 1, `bias` tag 2, `c` tag 3, of the entry's type, dense in their layouts), `out` (zero-padded to a whole
-    /// word) and a workspace of the entry's `workspace_bytes` zeroed, the GEMM with the entry's descriptor, the digest kernel over the words of
+    /// word) and a workspace of the algorithm's required bytes zeroed, the GEMM with the entry's descriptor, the digest kernel over the words of
     /// `out`, and the copy of its 16 bytes back, which waits for that stream alone.
-    #[allow(unsafe_code)]
     fn run_canary(&self, seed: u64) -> Result<String> {
-        use cudarc::driver::{DevicePtr, DevicePtrMut};
-        let ctx = &self.context;
-        let kernels = match &self.canary_kernels {
-            Some(kernels) => Arc::clone(kernels),
-            None => crate::canary::kernels(ctx)?,
-        };
-        let stream = ctx.new_stream().map_err(Error::driver("cuStreamCreate"))?;
-        let size = self.form.dtype.size() as u64;
-        let alloc = |bytes: u64| {
-            let bytes = usize::try_from(bytes)
-                .map_err(|_| Error::Launch("a canary buffer does not fit the address space".to_owned()))?;
-            stream.alloc_zeros::<u8>(bytes).map_err(Error::driver("cuMemAllocAsync"))
-        };
-        let (m, n, k) = (self.m, self.n, self.k);
-        let mut operands: Vec<(u8, u64, CudaSlice<u8>)> =
-            vec![(0, m * k, alloc(m * k * size)?), (1, n * k, alloc(n * k * size)?)];
-        if self.epilogue.has_bias() {
-            operands.push((2, n, alloc(n * size)?));
-        }
-        if self.has_c {
-            operands.push((3, m * n, alloc(m * n * size)?));
-        }
-        let out_bytes = (m * n * self.form.out.size() as u64).div_ceil(4) * 4;
-        let mut out = alloc(out_bytes)?;
-        let mut workspace = alloc(self.workspace_bytes)?;
-        let mut sums = stream.alloc_zeros::<u64>(2).map_err(Error::driver("cuMemAllocAsync"))?;
-        {
-            let pointers: Vec<_> =
-                operands.iter().map(|(tag, elements, slice)| (*tag, *elements, slice.device_ptr(&stream))).collect();
-            let (out_ptr, _out) = out.device_ptr_mut(&stream);
-            let (ws_ptr, _ws) = workspace.device_ptr_mut(&stream);
-            let (sums_ptr, _sums) = sums.device_ptr_mut(&stream);
-            for (tag, elements, (ptr, _)) in &pointers {
-                // SAFETY: the stream is of this context; the address is a slice of it of `elements` elements of the operands' type, alive until the
-                // copy back below has waited for the stream.
-                unsafe { kernels.fill(&stream, *ptr, *elements, self.form.dtype, seed, *tag) }?;
-            }
-            let address = |tag: u8| pointers.iter().find(|(t, _, _)| *t == tag).map(|(_, _, (ptr, _))| *ptr);
-            let (a, b) = (address(0).expect("a"), address(1).expect("b"));
-            let problem =
-                cublaslt::Problem::new(m, n, k, self.epilogue, address(2), &self.form, self.sm_count_target, None)?;
-            let addresses = cublaslt::Addresses {
-                a,
-                b,
-                c: address(3),
-                out: out_ptr,
-                workspace: if self.required == 0 { 0 } else { ws_ptr },
-            };
-            ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
-            // SAFETY: the stream is a live stream of the GEMM's context, current on this thread; the addresses are slices of that context made above
-            // with the sizes of the problem (the workspace with the entry's `workspace_bytes`, at least what the algorithm needs), alive until the
-            // copy back below has waited for the stream.
-            unsafe {
-                cublaslt::matmul(&self.handle, &problem, &self.algo, &addresses, self.required, stream.cu_stream())
-            }?;
-            // SAFETY: `out` holds `out_bytes / 4` words (zero-padded), `sums` two zeroed u64, both slices of this context alive until the copy back
-            // below has waited for the stream.
-            unsafe { kernels.digest(&stream, out_ptr, out_bytes / 4, sums_ptr) }?;
-        }
-        let host = stream.clone_dtoh(&sums).map_err(Error::driver("cuMemcpyDtoHAsync"))?;
-        drop((operands, out, workspace, sums));
-        Ok(format!("{:016x}{:016x}", host[0], host[1]))
+        let mut digests = crate::canary::run_batch(&self.context, self.canary_sizes(), 1, |batch| {
+            self.enqueue_canary_in_batch(batch, 0, seed, false)
+        })?;
+        Ok(digests.pop().expect("one digest"))
     }
 }
 
@@ -760,11 +1004,17 @@ impl Gemm {
         self.check_call(tensors).map(drop)
     }
 
+    /// Whether this GEMM and `other` share one cuBLASLt handle: every GEMM loaded in one CUDA context does, from any manifest.
+    pub fn shares_cublaslt_handle(&self, other: &Gemm) -> bool {
+        Arc::ptr_eq(&self.loaded.handle, &other.loaded.handle)
+    }
+
     /// The engine of a launch: what `ffi` calls cuBLASLt with.
     pub(crate) fn engine(&self) -> Engine<'_> {
         let loaded = &*self.loaded;
         Engine {
-            handle: &loaded.handle,
+            handle: &loaded.handle.handle,
+            static_problem: loaded.static_problem.as_deref(),
             algo: &loaded.algo,
             required: loaded.required,
             sizes: [loaded.m, loaded.n, loaded.k],
@@ -822,10 +1072,11 @@ impl Gemm {
     }
 }
 
-/// What a launch calls cuBLASLt with: the handle, the checked algorithm and the workspace it needs, and the problem.
+/// What a launch calls cuBLASLt with: the handle, optional pre-built immutable problem descriptors, the checked algorithm, and the workspace it needs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Engine<'a> {
     pub handle: &'a Handle,
+    pub static_problem: Option<&'a Problem>,
     pub algo: &'a Algo,
     pub required: usize,
     pub sizes: [u64; 3],
@@ -1865,5 +2116,142 @@ mod tests {
         assert_eq!(call.b_scale, Some(0x7000_0030_0000));
         assert_eq!(call.out, 0x7000_0040_0000);
         assert_eq!(call.workspace, 0x7000_0050_0000);
+    }
+
+    #[test]
+    fn vet_key_collides_across_stems_and_distinguishes_every_semantic_field() {
+        let manifest = matmul_manifest(GemmEpilogue::ReluBias, 1);
+        let base_entry = manifest.library_entry("mm", "sm_103").unwrap().clone();
+        let base = VetKey::from_entry(CONTEXT, &base_entry);
+
+        // Differing stem and workspace_bytes MUST collide (workspace_bytes is checked per entry).
+        let mut other_stem = base_entry.clone();
+        other_stem.stem = "layer17_proj.M32".to_owned();
+        other_stem.workspace_bytes = base_entry.workspace_bytes / 2;
+        assert_eq!(VetKey::from_entry(CONTEXT, &other_stem), base);
+
+        let mut set = HashSet::new();
+        assert!(set.insert(base.clone()));
+        assert!(!set.insert(VetKey::from_entry(CONTEXT, &other_stem)));
+
+        // Every semantic field MUST NOT collide.
+        let mut variants: Vec<(&str, VetKey)> = Vec::new();
+        variants.push(("cu_ctx", VetKey::from_entry(CONTEXT + 1, &base_entry)));
+        let mut e = base_entry.clone();
+        e.sm_count += 1;
+        variants.push(("sm_count", VetKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.cublaslt_version += 1;
+        variants.push(("cublaslt_version", VetKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.m += 16;
+        variants.push(("m", VetKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.n += 16;
+        variants.push(("n", VetKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.k += 16;
+        variants.push(("k", VetKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.dtype = DType::F16;
+        e.elem_format = DType::F16.format();
+        variants.push(("dtype", VetKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.out_dtype = DType::F32;
+        variants.push(("out_dtype", VetKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.layout = GemmLayout::Nn;
+        variants.push(("layout", VetKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.scale_mode = Some(ScaleMode::Scalar32f);
+        variants.push(("scale_mode", VetKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.epilogue = GemmEpilogue::Bias;
+        variants.push(("epilogue", VetKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.beta = 0;
+        variants.push(("has_c", VetKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.allow_bf16_reduction = true;
+        variants.push(("allow_output_reduction", VetKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.sm_count_target = Some(16);
+        variants.push(("sm_count_target", VetKey::from_entry(CONTEXT, &e)));
+        let mut e = base_entry.clone();
+        e.algo[0] ^= 0xff;
+        variants.push(("algo_bytes", VetKey::from_entry(CONTEXT, &e)));
+
+        for (label, key) in variants {
+            assert_ne!(key, base, "VetKey collided when {label} differed");
+            assert!(set.insert(key), "VetKey hash/eq collided in HashSet when {label} differed");
+        }
+    }
+
+    #[test]
+    fn gemm_canary_key_collides_across_stems_and_distinguishes_every_semantic_field() {
+        let manifest = matmul_manifest(GemmEpilogue::Bias, 1);
+        let base_entry = manifest.library_entry("mm", "sm_103").unwrap().clone();
+        let base_canary = base_entry.canary.clone().unwrap();
+        let base = GemmCanaryKey::from_entry(CONTEXT, &base_entry, &base_canary);
+
+        // Differing stem MUST collide.
+        let mut other_stem = base_entry.clone();
+        other_stem.stem = "layer9_ffn.M32".to_owned();
+        assert_eq!(GemmCanaryKey::from_entry(CONTEXT, &other_stem, &base_canary), base);
+
+        let mut set = HashSet::new();
+        assert!(set.insert(base.clone()));
+        assert!(!set.insert(GemmCanaryKey::from_entry(CONTEXT, &other_stem, &base_canary)));
+
+        let mut variants: Vec<(&str, GemmCanaryKey)> = Vec::new();
+        variants.push(("cu_ctx", GemmCanaryKey::from_entry(CONTEXT + 1, &base_entry, &base_canary)));
+        let mut e = base_entry.clone();
+        e.sm_count += 1;
+        variants.push(("sm_count", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.cublaslt_version += 1;
+        variants.push(("cublaslt_version", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.m += 16;
+        variants.push(("m", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.n += 16;
+        variants.push(("n", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.k += 16;
+        variants.push(("k", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.dtype = DType::F16;
+        e.elem_format = DType::F16.format();
+        variants.push(("dtype", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.out_dtype = DType::F32;
+        variants.push(("out_dtype", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.layout = GemmLayout::Nt;
+        variants.push(("layout", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.epilogue = GemmEpilogue::ReluBias;
+        variants.push(("epilogue", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.beta = 0;
+        variants.push(("has_c", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.sm_count_target = Some(8);
+        variants.push(("sm_count_target", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut e = base_entry.clone();
+        e.algo[63] ^= 1;
+        variants.push(("algo_bytes", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        let mut c = base_canary.clone();
+        c.seed += 1;
+        variants.push(("seed", GemmCanaryKey::from_entry(CONTEXT, &base_entry, &c)));
+        let mut c = base_canary.clone();
+        c.out_digest = "fedcba9876543210".repeat(2);
+        variants.push(("digest", GemmCanaryKey::from_entry(CONTEXT, &base_entry, &c)));
+
+        for (label, key) in variants {
+            assert_ne!(key, base, "GemmCanaryKey collided when {label} differed");
+            assert!(set.insert(key), "GemmCanaryKey hash/eq collided in HashSet when {label} differed");
+        }
     }
 }
