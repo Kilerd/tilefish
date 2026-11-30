@@ -1126,7 +1126,7 @@ def build(
     store = None
     cache_id = ""
     ptxas_path = _ptxas.resolve_ptxas(cap)
-    triton_version, ptxas = str(triton.__version__), ptxas_version(cap)
+    triton_version, ptxas = str(triton.__version__), _ptxas.call_with_arch(ptxas_version, cap)
     environment = _cache.codegen_environment()
     keyed = _cache.keyed_contents(files, environment)  # the content of every file the binary is identified by: hashed again after the compile
     if cache and instrument is None:  # (an instrumented variant is a diagnostic build: it is compiled every time, and never served for a production one)

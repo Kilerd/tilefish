@@ -2080,12 +2080,19 @@ def _region_verify_ir_digest(f: Fused, r: Region) -> bytes:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).digest()
 
 
-def _device_key(device: Any) -> Any:
-    if isinstance(device, str):
-        return ("str", device)
-    dev_type = getattr(device, "type", None)
+def _device_key(device: Any, torch: Any = None) -> Any:
+    dev_type = device if isinstance(device, str) else getattr(device, "type", None)
+    dev_index = None if isinstance(device, str) else getattr(device, "index", None)
+    if dev_type == "cuda" and dev_index is None and torch is not None:
+        cuda = getattr(torch, "cuda", None)
+        if cuda is not None:
+            try:
+                if cuda.is_available():
+                    dev_index = int(cuda.current_device())
+            except Exception:  # noqa: BLE001
+                pass
     if dev_type is not None:
-        return (dev_type, getattr(device, "index", None), str(device))
+        return (dev_type, dev_index)
     return ("str", str(device))
 
 
@@ -2169,7 +2176,7 @@ def _verify_hooked(
     sources_key = tuple(sorted(h.sources.items()))
     seen: "set[Any]" = set() if _verified is None else _verified
     seed_key = tuple(seeds)
-    dev_key = _device_key(device)
+    dev_key = _device_key(device, torch)
     results_of_call = set(call.outputs)
     call_out_idx = {o: i for i, o in enumerate(call.outputs[n_ret:])}
     r_in_idx = {v: i for i, v in enumerate(r.inputs)}
@@ -2387,7 +2394,7 @@ def verify(
         device = torch.device("cuda", torch.cuda.current_device())
     seen: "set[Any]" = set() if _verified is None else _verified
     seed_key = tuple(seeds)
-    dev_key = _device_key(device)
+    dev_key = _device_key(device, torch)
     results: "dict[int, Any]" = {}
     with _ir.frontend_scope():
         for r in f.fused_regions:

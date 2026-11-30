@@ -598,7 +598,8 @@ def _wheel_path() -> "str | None":
             continue
         for directory in spec.submodule_search_locations:
             candidates = sorted(
-                p for p in glob.glob(os.path.join(directory, "libcublasLt.so*")) if _LIB_NAME.match(os.path.basename(p))
+                (p for p in glob.glob(os.path.join(directory, "libcublasLt.so*")) if _LIB_NAME.match(os.path.basename(p))),
+                key=lambda p: (tuple(int(n) for n in re.findall(r"\d+", os.path.basename(p))), os.path.basename(p)),
             )
             if candidates:
                 return os.path.realpath(candidates[-1])

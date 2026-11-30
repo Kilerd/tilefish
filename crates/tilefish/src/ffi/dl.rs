@@ -16,7 +16,11 @@
 #[cfg(unix)]
 use std::ffi::{CStr, CString, c_void};
 #[cfg(unix)]
+use std::path::Path;
+#[cfg(unix)]
 use std::sync::OnceLock;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// An opaque dynamic-library handle (`dlopen` handle or `RTLD_DEFAULT`), never `dlclose`d once returned to callers.
 #[cfg(unix)]
@@ -36,6 +40,10 @@ unsafe impl Sync for LibHandle {}
 static PRELOADED_CUBLASLT: OnceLock<LibHandle> = OnceLock::new();
 #[cfg(unix)]
 static PRELOADED_CUDNN: OnceLock<LibHandle> = OnceLock::new();
+#[cfg(unix)]
+static CUBLASLT_BOUND: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static CUDNN_BOUND: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
 impl LibHandle {
@@ -75,11 +83,16 @@ impl LibHandle {
 /// Promote or open a shared library (such as PyTorch's bundled `libcublasLt.so.13` or `libcudnn.so.9`) on Unix and pin
 /// its handle for `tilefish`'s cuBLASLt / cuDNN dynamic loaders.
 ///
+/// Must be called **before** the first cuBLASLt / cuDNN lookup in this process (such as `cublaslt_version`,
+/// `cudnn_version`, or loading a manifest with library steps). Once `tilefish` has already bound a cuBLASLt or cuDNN
+/// handle, calling `preload_cuda_lib` for a different unmapped `libcublasLt*` / `libcudnn*` file returns `false`
+/// without `dlopen`ing a second conflicting copy.
+///
 /// On Unix, this first tries `dlopen(path, RTLD_NOW | RTLD_GLOBAL | RTLD_NOLOAD)` to reuse and promote an already-mapped
 /// library without loading a second copy, falling back to `dlopen(path, RTLD_NOW | RTLD_GLOBAL)`. When non-null, it probes
 /// `cublasLtGetVersion` and `cudnnGetVersion` via `dlsym` and registers the handle for the matching library if none has been
 /// registered yet. Returns `true` if `path` was opened/promoted, and `false` if opening failed, if `path` contains an
-/// interior NUL byte, or on non-Unix platforms.
+/// interior NUL byte, if a conflicting library is already bound, or on non-Unix platforms.
 #[allow(unsafe_code)]
 pub fn preload_cuda_lib(path: &str) -> bool {
     #[cfg(unix)]
@@ -92,6 +105,13 @@ pub fn preload_cuda_lib(path: &str) -> bool {
         let mut handle =
             unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL | libc::RTLD_NOLOAD) };
         if handle.is_null() {
+            // Avoid dual-loading a second conflicting cuBLASLt/cuDNN copy if one is already bound.
+            let file_name = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if (file_name.starts_with("libcublasLt") && CUBLASLT_BOUND.load(Ordering::Acquire))
+                || (file_name.starts_with("libcudnn") && CUDNN_BOUND.load(Ordering::Acquire))
+            {
+                return false;
+            }
             // Fallback: open it globally by explicit path.
             // SAFETY: as above.
             handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
@@ -209,13 +229,21 @@ const CUDNN_SONAMES: &[&CStr] = &[
 /// Resolve the dynamic library handle for `libcublasLt` without dual-loading.
 #[cfg(unix)]
 pub(crate) fn resolve_cublaslt_handle() -> Option<LibHandle> {
-    resolve_handle(&PRELOADED_CUBLASLT, c"cublasLtGetVersion", CUBLASLT_NOLOAD, CUBLASLT_FALLBACK)
+    let handle = resolve_handle(&PRELOADED_CUBLASLT, c"cublasLtGetVersion", CUBLASLT_NOLOAD, CUBLASLT_FALLBACK);
+    if handle.is_some() {
+        CUBLASLT_BOUND.store(true, Ordering::Release);
+    }
+    handle
 }
 
 /// Resolve the dynamic library handle for `libcudnn` without dual-loading.
 #[cfg(unix)]
 pub(crate) fn resolve_cudnn_handle() -> Option<LibHandle> {
-    resolve_handle(&PRELOADED_CUDNN, c"cudnnGetVersion", CUDNN_SONAMES, CUDNN_SONAMES)
+    let handle = resolve_handle(&PRELOADED_CUDNN, c"cudnnGetVersion", CUDNN_SONAMES, CUDNN_SONAMES);
+    if handle.is_some() {
+        CUDNN_BOUND.store(true, Ordering::Release);
+    }
+    handle
 }
 
 /// Resolve a C function pointer of type `$ty` from a [`LibHandle`], returning `None` from the enclosing function if missing.

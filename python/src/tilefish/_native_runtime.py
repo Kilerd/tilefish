@@ -97,6 +97,11 @@ def _mapped_paths(pattern: "re.Pattern[str]") -> "list[str]":
     return sorted(found)
 
 
+def _version_sort_key(path: str) -> "tuple[tuple[int, ...], str]":
+    base = os.path.basename(path)
+    return (tuple(int(n) for n in re.findall(r"\d+", base)), base)
+
+
 def _wheel_lib_path(pkg: str, glob_pat: str, name_re: "re.Pattern[str]") -> "str | None":
     try:
         spec = importlib.util.find_spec(pkg)
@@ -106,7 +111,8 @@ def _wheel_lib_path(pkg: str, glob_pat: str, name_re: "re.Pattern[str]") -> "str
         return None
     for directory in spec.submodule_search_locations:
         candidates = sorted(
-            p for p in glob.glob(os.path.join(directory, glob_pat)) if name_re.match(os.path.basename(p))
+            (p for p in glob.glob(os.path.join(directory, glob_pat)) if name_re.match(os.path.basename(p))),
+            key=_version_sort_key,
         )
         if candidates:
             return os.path.realpath(candidates[-1])

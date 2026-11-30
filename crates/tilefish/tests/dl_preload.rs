@@ -34,12 +34,18 @@ fn cc_available() -> bool {
     Command::new("cc").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
-fn compile_shared(src: &Path, out: &Path) {
+fn compile_shared(src: &Path, out: &Path, soname: Option<&str>) {
     let mut cmd = Command::new("cc");
     if cfg!(target_os = "macos") {
         cmd.arg("-dynamiclib");
+        if let Some(name) = soname {
+            cmd.arg(format!("-Wl,-install_name,@rpath/{name}"));
+        }
     } else {
         cmd.arg("-shared");
+        if let Some(name) = soname {
+            cmd.arg(format!("-Wl,-soname,{name}"));
+        }
     }
     let output = cmd.args(["-fPIC", "-O1", "-o"]).arg(out).arg(src).output().expect("spawn cc");
     assert!(
@@ -156,11 +162,63 @@ fn preload_pins_cu13_cublaslt_and_cudnn_without_loading_decoy() {
         return;
     }
 
+    // Subprocess worker mode: LD_LIBRARY_PATH / DYLD_LIBRARY_PATH already points to the decoy directory.
+    if let Ok(mode) = std::env::var("TILEFISH_DL_TEST_MODE") {
+        let lt13_lib = PathBuf::from(std::env::var("TILEFISH_DL_LT13").unwrap());
+        let lt_decoy_lib = PathBuf::from(std::env::var("TILEFISH_DL_LT_DECOY").unwrap());
+        let cudnn9_lib = PathBuf::from(std::env::var("TILEFISH_DL_CUDNN9").unwrap());
+        let cudnn_decoy_lib = PathBuf::from(std::env::var("TILEFISH_DL_CUDNN_DECOY").unwrap());
+
+        if mode == "preload" {
+            assert!(tilefish::preload_cuda_lib(lt13_lib.to_str().unwrap()));
+            assert_eq!(tilefish::cublaslt_version(), Some(130_100));
+            // Late preload of a different unmapped libcublasLt must refuse to dual-load.
+            assert!(!tilefish::preload_cuda_lib(lt_decoy_lib.to_str().unwrap()));
+
+            assert!(tilefish::preload_cuda_lib(cudnn9_lib.to_str().unwrap()));
+            assert_eq!(tilefish::cudnn_version(), Some(91_002));
+            assert!(!tilefish::preload_cuda_lib(cudnn_decoy_lib.to_str().unwrap()));
+        } else if mode == "noload_local" {
+            // Simulate PyTorch loading libcublasLt.so.13 / libcudnn.so.9 with RTLD_LOCAL (no preload_cuda_lib).
+            let lt_c = std::ffi::CString::new(lt13_lib.to_str().unwrap()).unwrap();
+            let cudnn_c = std::ffi::CString::new(cudnn9_lib.to_str().unwrap()).unwrap();
+            let h1 = unsafe { libc::dlopen(lt_c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+            let h2 = unsafe { libc::dlopen(cudnn_c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+            assert!(!h1.is_null(), "RTLD_LOCAL open of lt13 failed");
+            assert!(!h2.is_null(), "RTLD_LOCAL open of cudnn9 failed");
+
+            assert_eq!(tilefish::cublaslt_version(), Some(130_100));
+            assert_eq!(tilefish::cudnn_version(), Some(91_002));
+        } else {
+            panic!("unknown TILEFISH_DL_TEST_MODE={mode}");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let maps = fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+            let lt13_real = fs::canonicalize(&lt13_lib).unwrap();
+            let lt_decoy_real = fs::canonicalize(&lt_decoy_lib).unwrap();
+            let cudnn9_real = fs::canonicalize(&cudnn9_lib).unwrap();
+            let cudnn_decoy_real = fs::canonicalize(&cudnn_decoy_lib).unwrap();
+
+            assert!(maps.contains(lt13_real.to_str().unwrap()), "pinned libcublasLt.so.13 should be mapped");
+            assert!(!maps.contains(lt_decoy_real.to_str().unwrap()), "decoy libcublasLt.so must NOT be mapped");
+            assert!(maps.contains(cudnn9_real.to_str().unwrap()), "pinned libcudnn.so.9 should be mapped");
+            assert!(!maps.contains(cudnn_decoy_real.to_str().unwrap()), "decoy libcudnn.so must NOT be mapped");
+        }
+        return;
+    }
+
     let tmp = TempDir::new("tilefish_dl_preload");
-    let (lt13_name, lt_decoy_name, cudnn9_name, cudnn_decoy_name) = if cfg!(target_os = "macos") {
-        ("libcublasLt.13.dylib", "libcublasLt.dylib", "libcudnn.9.dylib", "libcudnn.dylib")
+    let wheel_dir = tmp.path().join("wheel");
+    let decoy_dir = tmp.path().join("sys_cuda");
+    fs::create_dir_all(&wheel_dir).unwrap();
+    fs::create_dir_all(&decoy_dir).unwrap();
+
+    let (lt13_name, lt12_name, lt_unver_name, cudnn9_name, cudnn_unver_name) = if cfg!(target_os = "macos") {
+        ("libcublasLt.13.dylib", "libcublasLt.12.dylib", "libcublasLt.dylib", "libcudnn.9.dylib", "libcudnn.dylib")
     } else {
-        ("libcublasLt.so.13", "libcublasLt.so", "libcudnn.so.9", "libcudnn.so")
+        ("libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so", "libcudnn.so.9", "libcudnn.so")
     };
 
     let lt13_src = tmp.path().join("lt13.c");
@@ -173,33 +231,40 @@ fn preload_pins_cu13_cublaslt_and_cudnn_without_loading_decoy() {
     fs::write(&cudnn9_src, cudnn_stub_source(91_002)).unwrap();
     fs::write(&cudnn_decoy_src, cudnn_stub_source(89_000)).unwrap();
 
-    let lt13_lib = tmp.path().join(lt13_name);
-    let lt_decoy_lib = tmp.path().join(lt_decoy_name);
-    let cudnn9_lib = tmp.path().join(cudnn9_name);
-    let cudnn_decoy_lib = tmp.path().join(cudnn_decoy_name);
+    let lt13_lib = wheel_dir.join(lt13_name);
+    let lt12_decoy = decoy_dir.join(lt12_name);
+    let lt_decoy_lib = decoy_dir.join(lt_unver_name);
+    let cudnn9_lib = wheel_dir.join(cudnn9_name);
+    let cudnn_decoy_lib = decoy_dir.join(cudnn_unver_name);
 
-    compile_shared(&lt13_src, &lt13_lib);
-    compile_shared(&lt_decoy_src, &lt_decoy_lib);
-    compile_shared(&cudnn9_src, &cudnn9_lib);
-    compile_shared(&cudnn_decoy_src, &cudnn_decoy_lib);
+    compile_shared(&lt13_src, &lt13_lib, Some(lt13_name));
+    compile_shared(&lt_decoy_src, &lt12_decoy, Some(lt12_name));
+    compile_shared(&lt_decoy_src, &lt_decoy_lib, Some(lt_unver_name));
+    compile_shared(&cudnn9_src, &cudnn9_lib, Some(cudnn9_name));
+    compile_shared(&cudnn_decoy_src, &cudnn_decoy_lib, Some(cudnn_unver_name));
 
-    assert!(tilefish::preload_cuda_lib(lt13_lib.to_str().unwrap()));
-    assert_eq!(tilefish::cublaslt_version(), Some(130_100));
+    let exe = std::env::current_exe().expect("current_exe");
+    let lib_path_var = if cfg!(target_os = "macos") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
 
-    assert!(tilefish::preload_cuda_lib(cudnn9_lib.to_str().unwrap()));
-    assert_eq!(tilefish::cudnn_version(), Some(91_002));
-
-    #[cfg(target_os = "linux")]
-    {
-        let maps = fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
-        let lt13_real = fs::canonicalize(&lt13_lib).unwrap();
-        let lt_decoy_real = fs::canonicalize(&lt_decoy_lib).unwrap();
-        let cudnn9_real = fs::canonicalize(&cudnn9_lib).unwrap();
-        let cudnn_decoy_real = fs::canonicalize(&cudnn_decoy_lib).unwrap();
-
-        assert!(maps.contains(lt13_real.to_str().unwrap()), "pinned libcublasLt.so.13 should be mapped");
-        assert!(!maps.contains(lt_decoy_real.to_str().unwrap()), "decoy libcublasLt.so must NOT be mapped");
-        assert!(maps.contains(cudnn9_real.to_str().unwrap()), "pinned libcudnn.so.9 should be mapped");
-        assert!(!maps.contains(cudnn_decoy_real.to_str().unwrap()), "decoy libcudnn.so must NOT be mapped");
+    // On macOS, RTLD_NOLOAD by bare SONAME requires the library to be loaded with a matching install_name/dyld lookup,
+    // whereas on Linux glibc matches DT_SONAME directly in the link map. Always run `preload`; also run `noload_local` on Linux.
+    let modes: &[&str] = if cfg!(target_os = "linux") { &["preload", "noload_local"] } else { &["preload"] };
+    for &mode in modes {
+        let out = Command::new(&exe)
+            .args(["--exact", "preload_pins_cu13_cublaslt_and_cudnn_without_loading_decoy", "--nocapture"])
+            .env(lib_path_var, &decoy_dir)
+            .env("TILEFISH_DL_TEST_MODE", mode)
+            .env("TILEFISH_DL_LT13", &lt13_lib)
+            .env("TILEFISH_DL_LT_DECOY", &lt_decoy_lib)
+            .env("TILEFISH_DL_CUDNN9", &cudnn9_lib)
+            .env("TILEFISH_DL_CUDNN_DECOY", &cudnn_decoy_lib)
+            .output()
+            .expect("spawn child test");
+        assert!(
+            out.status.success(),
+            "child test mode={mode} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

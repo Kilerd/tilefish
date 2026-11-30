@@ -700,7 +700,8 @@ def build_for_device(spec: CompileSpec, fn: Any, device_index: int, instrument: 
     with _probe.instrumenting(cfg):
         digest = _ir_digest_of(spec, fn, cap, extra)
     environment = repr(sorted(_cache.codegen_environment().items()))
-    key = (spec.stem, cap, spec._fingerprint(), digest, repr(sorted(extra.items())), tuple(sorted(files.items())), environment)
+    ptxas_env = (os.environ.get("TRITON_PTXAS_PATH", ""), os.environ.get("TRITON_PTXAS_BLACKWELL_PATH", ""))
+    key = (spec.stem, cap, spec._fingerprint(), digest, repr(sorted(extra.items())), tuple(sorted(files.items())), environment, ptxas_env)
     if cfg is not None:
         key += (repr(sorted(cfg.key().items())),)
     with _lock:

@@ -374,6 +374,16 @@ def test_build_overrides_triton_knobs_with_resolved_ptxas_during_compile(tmp_pat
     assert "TRITON_PTXAS_BLACKWELL_PATH" not in os.environ
 
 
+def test_explicit_suffixed_target_does_not_accept_base_sm(tmp_path, monkeypatch):
+    """Explicit suffixed targets like ``sm_100f`` require exact support and must not match CUDA 12.8's ``sm_100``."""
+    _install_fake_triton_pkg(tmp_path, monkeypatch, with_blackwell=True, blackwell_help=HELP_12_8)
+    torch_ptxas = _install_fake_torch_tree(tmp_path, monkeypatch, help_text=HELP_12_9)
+
+    assert _ptxas.resolve_ptxas("sm_100f") == str(torch_ptxas)
+    assert _ptxas.resolve_ptxas("sm_120f") == str(torch_ptxas)
+    assert _ptxas.resolve_ptxas("sm_103a") == str(torch_ptxas)
+
+
 @pytest.mark.gpu
 def test_blackwell_autodetect_compiles_without_triton_ptxas_path(monkeypatch):
     import torch

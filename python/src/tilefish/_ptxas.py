@@ -276,8 +276,10 @@ def _supported_targets(path: str) -> "frozenset[str] | None":
 
 def _supports_arch(targets: "frozenset[str]", cap: int, explicit_target: "str | None" = None) -> bool:
     if explicit_target is not None:
-        return explicit_target in targets or f"sm_{cap}" in targets
-    return f"sm_{cap}a" in targets or f"sm_{cap}" in targets
+        return explicit_target in targets
+    if cap >= 90:
+        return f"sm_{cap}a" in targets
+    return f"sm_{cap}" in targets or f"sm_{cap}a" in targets
 
 
 def resolve_ptxas(arch: "int | str | None" = None, *, include_tilefish_env: bool = False) -> "str | None":

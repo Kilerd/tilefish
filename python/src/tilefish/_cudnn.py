@@ -660,7 +660,10 @@ def _wheel_path() -> "str | None":
         if spec is None or not spec.submodule_search_locations:
             continue
         for directory in spec.submodule_search_locations:
-            candidates = sorted(p for p in glob.glob(os.path.join(directory, "libcudnn.so*")) if _LIB_NAME.match(os.path.basename(p)))
+            candidates = sorted(
+                (p for p in glob.glob(os.path.join(directory, "libcudnn.so*")) if _LIB_NAME.match(os.path.basename(p))),
+                key=lambda p: (tuple(int(n) for n in re.findall(r"\d+", os.path.basename(p))), os.path.basename(p)),
+            )
             if candidates:
                 return os.path.realpath(candidates[-1])
     return None
