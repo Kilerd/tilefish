@@ -5,7 +5,9 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
-## Unreleased
+## tilefish 0.0.21 (2026-12-01)
+
+Unified PyPI and crates.io release (`0.0.21`), verified end-to-end on real **NVIDIA B300 MIG (`sm_103`, Blackwell)** with PyTorch 2.10+cu130, cuBLASLt 13.1, cuDNN 9.15, and Triton 3.6.0. Manifest schema 3 and plan schema 1 (`tilefish.plan.v1`) remain backward-compatible; default line-info stripping bumps `COMPILER_RECIPE` to `2` (`tilefish.lock.v3`).
 
 ### Multi-Bucket Cold-Start & Capture Acceleration
 
