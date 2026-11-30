@@ -24,10 +24,8 @@ The result is a :class:`~tilefish._build.BuiltKernel` with no Triton in it (``tr
 from __future__ import annotations
 
 import hashlib
-import os
 import pathlib
 import re
-import shutil
 import subprocess
 import tempfile
 from typing import TYPE_CHECKING
@@ -66,21 +64,11 @@ def _launch_of(spec: "CompileSpec") -> LaunchAttributes:
 __all__ = ["BINARY_DIGEST_KIND", "build_binary", "find_ptxas", "ptx_gpu_name", "check_ptx_abi", "cubin_sm"]
 
 
-def find_ptxas() -> str:
-    """The ``ptxas`` that assembles prebuilt PTX (see the module docstring for where it comes from)."""
-    env = os.environ.get("TILEFISH_PTXAS_PATH")
-    if env:
-        return env
-    try:
-        import triton  # noqa: F401
-    except ImportError:
-        pass
-    else:
-        try:
-            return str(triton.knobs.nvidia.ptxas.path)
-        except Exception:  # noqa: BLE001 - a Triton without the knob: fall through to the environment
-            pass
-    return os.environ.get("TRITON_PTXAS_PATH") or shutil.which("ptxas") or _no_ptxas()
+def find_ptxas(arch: "int | str | None" = None) -> str:
+    """The ``ptxas`` that assembles prebuilt PTX for ``arch`` (see the module docstring for where it comes from)."""
+    from . import _ptxas
+
+    return _ptxas.resolve_ptxas(arch, include_tilefish_env=True) or _no_ptxas()
 
 
 def _no_ptxas() -> str:
@@ -191,7 +179,9 @@ def build_binary(spec: "CompileSpec", target: "BinaryTarget", *, arch: "int | st
         text = _text(f"the PTX of '{spec.stem}'", target.sources["ptx"])
         gpu = ptx_gpu_name(text, cap, f"the PTX of '{spec.stem}'")
         check_ptx_abi(spec, text, symbol)
-        ptxas = find_ptxas()
+        from . import _ptxas
+
+        ptxas = _ptxas.call_with_arch(find_ptxas, gpu)
         ptxas_version = _ptxas_version(ptxas)
         flags = [*PTX_FLAGS, f"--gpu-name={gpu}"]
         with tempfile.TemporaryDirectory(prefix="tilefish-ptx-") as tmp:

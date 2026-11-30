@@ -1,9 +1,7 @@
 import functools
 import itertools
-import os
 import pathlib
 import re
-import shutil
 import subprocess
 import types
 
@@ -60,15 +58,11 @@ def ptxas_release(version_text: str) -> str:
     return m.group(1) if m else (lines[-1] if lines else "of unknown version")
 
 
-def triton_ptxas() -> "str | None":
-    """The ptxas Triton compiles with: Triton's ``knobs.nvidia.ptxas`` (``TRITON_PTXAS_PATH`` when it is set, the ptxas bundled with Triton
-    otherwise); without Triton, ``TRITON_PTXAS_PATH`` or the ``ptxas`` on the PATH."""
-    try:
-        import triton
+def triton_ptxas(arch: "int | str | None" = None) -> "str | None":
+    """The ptxas Triton compiles with for ``arch`` (resolved via :func:`tilefish._ptxas.resolve_ptxas`)."""
+    from tilefish import _ptxas
 
-        return str(triton.knobs.nvidia.ptxas.path)
-    except Exception:  # noqa: BLE001 - no Triton, or one without the knob
-        return os.environ.get("TRITON_PTXAS_PATH") or shutil.which("ptxas")
+    return _ptxas.resolve_ptxas(arch)
 
 
 @functools.lru_cache(maxsize=None)
@@ -82,19 +76,37 @@ def _ptxas_facts(path: str) -> "tuple[str, frozenset[str]]":
 def ptxas_problem(*archs: "int | str") -> "str | None":
     """Why Triton cannot build for every one of ``archs`` (``103`` or ``"sm_103"``) here, or ``None`` when it can (or when its ptxas does not say
     which targets it takes: the build then shows what is wrong)."""
+    from tilefish import _ptxas
+
     caps = [int(str(a).removeprefix("sm_")) for a in archs]
-    path = triton_ptxas()
-    if path is None:
-        return "there is no ptxas to build with: install Triton, or set TRITON_PTXAS_PATH to a ptxas of CUDA 12.9 or newer"
-    try:
-        version, names = _ptxas_facts(path)
-    except (OSError, subprocess.SubprocessError) as e:
-        return f"the ptxas Triton compiles with ({path}) cannot be run: {e}; set TRITON_PTXAS_PATH to a ptxas of CUDA 12.9 or newer"
-    missing = [name for name in dict.fromkeys(map(triton_gpu_name, caps)) if name not in names]
-    if not names or not missing:
+    if not caps:
+        path = triton_ptxas()
+        if path is None:
+            return "there is no ptxas to build with: install Triton, or set TRITON_PTXAS_PATH to a ptxas of CUDA 12.9 or newer"
+        try:
+            _ptxas_facts(path)
+        except (OSError, subprocess.SubprocessError) as e:
+            return f"the ptxas Triton compiles with ({path}) cannot be run: {e}; set TRITON_PTXAS_PATH to a ptxas of CUDA 12.9 or newer"
         return None
+    by_path: "dict[str, list[str]]" = {}
+    versions: "dict[str, str]" = {}
+    for cap in dict.fromkeys(caps):
+        path = _ptxas.call_with_arch(triton_ptxas, cap)
+        if path is None:
+            return "there is no ptxas to build with: install Triton, or set TRITON_PTXAS_PATH to a ptxas of CUDA 12.9 or newer"
+        try:
+            version, names = _ptxas_facts(path)
+        except (OSError, subprocess.SubprocessError) as e:
+            return f"the ptxas Triton compiles with ({path}) cannot be run: {e}; set TRITON_PTXAS_PATH to a ptxas of CUDA 12.9 or newer"
+        target = triton_gpu_name(cap)
+        if names and target not in names:
+            versions[path] = version
+            by_path.setdefault(path, []).append(target)
+    if not by_path:
+        return None
+    first_path, missing = next(iter(by_path.items()))
     return (
-        f"the ptxas Triton compiles with ({path}, version {version}) cannot target {', '.join(missing)}: set TRITON_PTXAS_PATH to a ptxas of "
+        f"the ptxas Triton compiles with ({first_path}, version {versions[first_path]}) cannot target {', '.join(missing)}: set TRITON_PTXAS_PATH to a ptxas of "
         "CUDA 12.9 or newer"
     )
 

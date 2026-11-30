@@ -164,15 +164,11 @@ def _wheel_tool(name: str) -> "list[str]":
     return found
 
 
-def ptxas_path(target: "str | None" = None) -> str:
-    """The ``ptxas`` Triton compiles with (``TRITON_PTXAS_PATH`` or its bundled copy, preferring ``ptxas_blackwell`` on sm_100+)."""
-    if target is not None:
-        m = re.match(r"^sm_(\d+)", target)
-        if m and int(m.group(1)) >= 100:
-            bw = _triton_tool("ptxas_blackwell")
-            if bw is not None and os.path.isfile(bw):
-                return bw
-    path = _triton_tool("ptxas")
+def ptxas_path(target: "int | str | None" = None) -> str:
+    """The ``ptxas`` Triton compiles with for ``target`` (``TRITON_PTXAS_PATH``, auto-detected for Blackwell, or its bundled copy)."""
+    from . import _ptxas
+
+    path = _ptxas.resolve_ptxas(target)
     if path is None:
         raise TilefishBuildError("the contraction check needs the ptxas Triton compiles with, and Triton could not say where it is")
     return path

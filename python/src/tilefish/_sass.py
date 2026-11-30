@@ -1078,15 +1078,17 @@ def proxy_flags(options: "Mapping[str, Any]") -> "list[str]":
     return triton_ptxas_flags(options)
 
 
-def _assembler(prebuilt: bool, options: "Mapping[str, Any]") -> "tuple[str, list[str]]":
+def _assembler(prebuilt: bool, options: "Mapping[str, Any]", arch: "int | str | None" = None) -> "tuple[str, list[str]]":
     """The ``ptxas`` and the flags the binary was assembled with: a prebuilt PTX's (:func:`tilefish._binary.find_ptxas`, ``PTX_FLAGS``) or Triton's."""
+    from . import _ptxas
+
     if prebuilt:
         from ._binary import PTX_FLAGS, find_ptxas
 
-        return find_ptxas(), list(PTX_FLAGS)
+        return _ptxas.call_with_arch(find_ptxas, arch), list(PTX_FLAGS)
     from . import _fpcontract
 
-    return _fpcontract.ptxas_path(), triton_ptxas_flags(options)
+    return _ptxas.call_with_arch(_fpcontract.ptxas_path, arch), triton_ptxas_flags(options)
 
 
 def _assemble(ptxas: str, ptx: str, target: str, flags: "Sequence[str]") -> bytes:
@@ -1173,7 +1175,7 @@ def disassemble(cubin: bytes, *, ptx: "str | None" = None, options: "Mapping[str
             raise TilefishBuildError(f"no nvdisasm here decodes {target} ({list(candidates) or 'none found'}); {INSTALL}")
         if not ptx:
             raise TilefishBuildError(f"no nvdisasm here decodes {target}, and the binary has no PTX to assemble for {base}, the base of its family; {INSTALL}")
-        ptxas, flags = _assembler(prebuilt, options or {})
+        ptxas, flags = _assembler(prebuilt, options or {}, base)
         binary = _assemble(ptxas, retarget(ptx, base), base, flags)
         nvdisasm = _fpcontract.disassembler_for(base, binary)
         if nvdisasm is None:

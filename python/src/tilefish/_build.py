@@ -183,26 +183,28 @@ def _ptxas_version(path: str) -> str:
     return "; ".join(keep) if keep else (lines[-1] if lines else "unknown")
 
 
-def ptxas_version() -> str:
-    """The version string of the ptxas Triton compiles with (``TRITON_PTXAS_PATH`` or its bundled one)."""
-    triton = _import_triton()
-    try:
-        path = triton.knobs.nvidia.ptxas.path
-    except Exception as e:  # noqa: BLE001 - whatever Triton raises when it cannot find ptxas
-        raise TilefishBuildError(f"cannot locate the ptxas Triton compiles with: {e}") from e
+def ptxas_version(arch: "int | str | None" = None) -> str:
+    """The version string of the ptxas Triton compiles with for ``arch`` (``TRITON_PTXAS_PATH``, auto-detected for Blackwell, or its bundled one)."""
+    _import_triton()
+    from . import _ptxas
+
+    path = _ptxas.resolve_ptxas(arch)
+    if not path:
+        raise TilefishBuildError("cannot locate the ptxas Triton compiles with")
     return _ptxas_version(str(path))
 
 
-def _ptxas_target_hint(error: BaseException, triton: Any, version: str) -> str:
+def _ptxas_target_hint(error: BaseException, triton: Any, version: str, *, path: "str | None" = None) -> str:
     """What to do when a compile failed because the ptxas Triton compiles with does not know the target (``ptxas fatal : Value 'sm_103a' is not
     defined for option 'gpu-name'``: the ptxas bundled with Triton 3.5.1 is CUDA 12.8's, which has no sm_103a), or ``""`` for any other failure."""
     m = re.search(r"Value '([A-Za-z0-9_]+)' is not defined for option 'gpu-name'", str(error))
     if m is None:
         return ""
-    try:
-        path = str(triton.knobs.nvidia.ptxas.path)
-    except Exception:  # noqa: BLE001 - it was found for the version a moment ago; the hint does without it
-        path = "?"
+    if path is None:
+        try:
+            path = str(triton.knobs.nvidia.ptxas.path)
+        except Exception:  # noqa: BLE001 - it was found for the version a moment ago; the hint does without it
+            path = "?"
     return (
         f"the ptxas Triton compiles with ({path}: {version}) cannot target {m.group(1)}; set TRITON_PTXAS_PATH to a ptxas that can "
         "(for sm_103, the ptxas of CUDA 12.9 or newer). "
@@ -1119,9 +1121,12 @@ def build(
             f"the IR of {what} has digest {digest}, but {ir_digest} was expected: it is not the kernel the caller meant to build"
         )
 
+    from . import _ptxas
+
     store = None
     cache_id = ""
-    triton_version, ptxas = str(triton.__version__), ptxas_version()
+    ptxas_path = _ptxas.resolve_ptxas(cap)
+    triton_version, ptxas = str(triton.__version__), ptxas_version(cap)
     environment = _cache.codegen_environment()
     keyed = _cache.keyed_contents(files, environment)  # the content of every file the binary is identified by: hashed again after the compile
     if cache and instrument is None:  # (an instrumented variant is a diagnostic build: it is compiled every time, and never served for a production one)
@@ -1152,10 +1157,10 @@ def build(
     if instrument is not None:
         _probe.install_stage_hook()  # (the PTX stage of an instrumented build adds @begin, @calib and @end)
     try:
-        with _always_compile(triton), _ir.ptxas_in_an_empty_directory(), _probe.instrumenting(instrument):
+        with _always_compile(triton), _ptxas.triton_ptxas_override(triton, ptxas_path), _ir.ptxas_in_an_empty_directory(), _probe.instrumenting(instrument):
             compiled = triton.compile(src, target=GPUTarget("cuda", cap, 32), options=opts)
     except Exception as e:  # noqa: BLE001 - a compile failure of any kind is a build error, with Triton's message
-        hint = _ptxas_target_hint(e, triton, ptxas)
+        hint = _ptxas_target_hint(e, triton, ptxas, path=ptxas_path)
         raise TilefishBuildError(f"Triton could not compile '{spec.stem}' ({spec.triton}) for sm_{cap}: {hint}{type(e).__name__}: {e}") from e
     src.release()  # what the compile left of the module (its stages are in compiled.asm, read from Triton's files): Triton would keep it
     changed = _cache.changed_contents(keyed, opts)

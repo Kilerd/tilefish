@@ -788,10 +788,14 @@ def check_versions(lock: Lock) -> None:
                 f"compiles other binaries; install Triton {toolchain['triton']}, or {RELOCK_HERE}"
             )
     if "ptxas" in toolchain:
-        from . import _binary, _build
+        from . import _binary, _build, _ptxas
 
         try:
-            here = _build.ptxas_version() if "triton" in toolchain else _build._ptxas_version(_binary.find_ptxas())
+            here = (
+                _ptxas.call_with_arch(_build.ptxas_version, lock.cap)
+                if "triton" in toolchain
+                else _build._ptxas_version(_ptxas.call_with_arch(_binary.find_ptxas, lock.cap))
+            )
         except TilefishError as e:
             raise TilefishLockError(f"the lock {lock.path!r} has binaries assembled by ptxas ({toolchain['ptxas']}), and none is found here: {e}") from None
         if here != toolchain["ptxas"]:

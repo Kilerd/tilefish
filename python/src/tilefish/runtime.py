@@ -771,7 +771,15 @@ def build_binary_for_device(spec: CompileSpec, target: Any, device_index: int) -
 
     torch = _torch()
     cap = _capability(torch, device_index)
-    key = (spec.stem, cap, spec._fingerprint(), tuple(sorted(target.digests.items())), os.environ.get("TILEFISH_PTXAS_PATH", ""))
+    key = (
+        spec.stem,
+        cap,
+        spec._fingerprint(),
+        tuple(sorted(target.digests.items())),
+        os.environ.get("TILEFISH_PTXAS_PATH", ""),
+        os.environ.get("TRITON_PTXAS_PATH", ""),
+        os.environ.get("TRITON_PTXAS_BLACKWELL_PATH", ""),
+    )
     with _lock:
         built = _builds.get(key)
     if built is None:
