@@ -46,6 +46,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<context::NativeCudnnHandle>()?;
     m.add_class::<context::NativeGreenContext>()?;
     m.add_class::<manifest::NativeManifest>()?;
+    m.add_class::<manifest::NativePreloadedEntries>()?;
     m.add_class::<manifest::NativeKernel>()?;
     m.add_class::<manifest::NativeGemm>()?;
     m.add_class::<manifest::NativeConv>()?;

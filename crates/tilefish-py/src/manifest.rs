@@ -67,6 +67,19 @@ fn resolve_arch(py: Python<'_>, arch: Option<&str>, ctx: &Ctx) -> PyResult<Arch>
     }
 }
 
+/// RAII guard holding preloaded library entries alive so weak caches stay warm across subsequent loads.
+#[pyclass(name = "NativePreloadedEntries", module = "tilefish._native", frozen)]
+pub(crate) struct NativePreloadedEntries {
+    inner: tilefish::PreloadedEntries,
+}
+
+#[pymethods]
+impl NativePreloadedEntries {
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+}
+
 /// Verified schema-3 manifest backed by `tilefish::Manifest`.
 #[pyclass(name = "NativeManifest", module = "tilefish._native", frozen)]
 #[derive(Clone)]
@@ -157,6 +170,26 @@ impl NativeManifest {
 
     fn with_sm_partition(&self, sms: Option<u64>) -> Self {
         Self { inner: self.inner.with_sm_partition(sms) }
+    }
+
+    /// Batch-preload and batch-verify library entries (cuBLASLt GEMMs and cuDNN convolutions) in `ctx`.
+    /// Returns a guard keeping weak caches warm until dropped.
+    #[pyo3(signature = (ctx, arch, stems))]
+    fn preload_library_entries(
+        &self,
+        py: Python<'_>,
+        ctx: &NativeContext,
+        arch: &str,
+        stems: Vec<String>,
+    ) -> PyResult<NativePreloadedEntries> {
+        let _ = arch;
+        let _keep = KeepCurrent::new(py)?;
+        let refs: Vec<&str> = stems.iter().map(String::as_str).collect();
+        let inner = self
+            .inner
+            .preload_library_entries_retained(&ctx.inner.ctx, &refs)
+            .map_err(|e| to_py_err(py, e))?;
+        Ok(NativePreloadedEntries { inner })
     }
 
     /// Load a verified kernel binary in `ctx`.

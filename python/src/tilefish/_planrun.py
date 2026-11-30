@@ -1035,10 +1035,11 @@ class PlanRunner:
         selected = [dict(values) for values in (buckets if buckets is not None else self.plan.buckets())]
         with _gate.shared(), self._lock, _ir.frontend_scope():  # (the frontend runs once per distinct kernel input, not once per bucket)
             self._arena(index)
-            self._preload_library_entries(selected, index, _cuda.current_partition())
+            _preloaded = self._preload_library_entries(selected, index, _cuda.current_partition())
             for values in selected:
                 self._bucket(values, index)
             be.warm(index, self.has_library)
+            del _preloaded
 
     def _reset(self) -> None:
         """Forget the binaries this runner loaded (``clear_caches`` unloads every module)."""
@@ -1058,13 +1059,13 @@ class PlanRunner:
                 self._capture_streams[index] = cached
         return cached
 
-    def _preload_library_entries(self, bucket_values: "Sequence[Mapping[str, int]]", index: int, partition: Any) -> None:
-        """Batch-preload uncached library entries in Rust when available (hook for parallel Rust preloading)."""
+    def _preload_library_entries(self, bucket_values: "Sequence[Mapping[str, int]]", index: int, partition: Any) -> Any:
+        """Batch-preload uncached library entries in Rust when available (returns a guard keeping weak caches warm)."""
         be = self.backend
         if not (isinstance(self.provider, ReplayProvider) and isinstance(be, TorchBackend)):
-            return
+            return None
         if not self.has_library:
-            return
+            return None
         from . import _native_runtime
 
         callees = self.plan._callees
@@ -1093,7 +1094,8 @@ class PlanRunner:
                         has_gemm = True
         if wanted:
             arch = f"sm_{be.capability(index)}"
-            _native_runtime.preload_library_entries(self.provider.manifest, wanted, arch, index, has_gemm=has_gemm, has_conv=has_conv)
+            return _native_runtime.preload_library_entries(self.provider.manifest, wanted, arch, index, has_gemm=has_gemm, has_conv=has_conv)
+        return None
 
     def arena_of(self, index: int) -> "_Arena | None":
         """The arena of this runner on device ``index``, if it exists: the one of this plan's layout (shared by every runner of that layout), or the
@@ -1170,10 +1172,11 @@ class PlanRunner:
         probe_bytes = 0
         use_native = isinstance(self.provider, ReplayProvider) and isinstance(be, TorchBackend)
         arch = f"sm_{be.capability(index)}" if use_native else ""
+        _preloaded_bucket = None
         if use_native:
             from . import _native_runtime
 
-            self._preload_library_entries([values], index, partition)
+            _preloaded_bucket = self._preload_library_entries([values], index, partition)
         for i, st in enumerate(steps_doc):
             if st["kind"] == "copy":  # a device-to-device copy: no binary to build or load
                 steps.append(_StepRT(_CopyBound.of(st["args"], shapes), None, (), None, None))

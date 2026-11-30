@@ -300,16 +300,17 @@ def preload_library_entries(
     *,
     has_gemm: bool = True,
     has_conv: bool = False,
-) -> None:
+) -> Any:
     """Pre-warm / batch-vet library entries in Rust when `NativeManifest.preload_library_entries` is available."""
     if not stems:
-        return
+        return None
     preload_torch_cuda_libs(cublaslt=has_gemm, cudnn=has_conv)
     nm, _ = _native_manifest_for_partition(manifest)
     preload = getattr(nm, "preload_library_entries", None)
     if preload is not None:
         ctx = context_for(device_index)
-        preload(ctx, arch, list(stems))
+        return preload(ctx, arch, list(stems))
+    return None
 
 
 # -- zero-copy region dict builder (for raw device addresses / plan arenas) --------------------------------
