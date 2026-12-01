@@ -336,6 +336,108 @@ pub(crate) fn contexts_share_va(device_ordinal: i32, ctx_a: usize, ctx_b: usize)
     is_primary_va_context(device_ordinal, ctx_a) && is_primary_va_context(device_ordinal, ctx_b)
 }
 
+/// Cache sharing domain scoped to a physical GPU's primary/green virtual address space.
+///
+/// Context-independent artifacts (CUDA 12 `CUlibrary` modules and finalized cuDNN execution plans) can be
+/// safely shared across a device's primary context and all `tilefish::GreenContext` SM partitions on that
+/// same physical GPU, while legacy isolated `cuCtxCreate` contexts remain strictly separated.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum DeviceCacheDomain {
+    PrimaryVa { device_ordinal: i32 },
+    IsolatedContext(usize),
+}
+
+/// Cache sharing domain scoped to both a physical GPU's primary/green virtual address space and its
+/// effective SM partition count (`cuCtxGetDevResource(..., CU_DEV_RESOURCE_TYPE_SM)`).
+///
+/// Partition-sensitive caches (vetted cuBLASLt algorithms and semantic GEMM/convolution canaries) are
+/// shared across same-device contexts with identical effective SM counts, while different SM partition
+/// sizes (e.g. 32 SMs vs 48 SMs) and legacy isolated `cuCtxCreate` contexts remain strictly separated.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum PartitionCacheDomain {
+    PrimaryVa { device_ordinal: i32, effective_sm_count: u64 },
+    IsolatedContext(usize),
+}
+
+impl PartitionCacheDomain {
+    /// Downgrade this partition-scoped domain to its corresponding device-scoped domain.
+    pub(crate) fn device_domain(self) -> DeviceCacheDomain {
+        match self {
+            Self::PrimaryVa { device_ordinal, .. } => DeviceCacheDomain::PrimaryVa { device_ordinal },
+            Self::IsolatedContext(cu_ctx) => DeviceCacheDomain::IsolatedContext(cu_ctx),
+        }
+    }
+}
+
+/// Query the effective SM count available to `ctx`.
+///
+/// Uses `cuCtxGetDevResource(cu_ctx, &res, CU_DEV_RESOURCE_TYPE_SM)` on CUDA 12.4+ drivers (which returns
+/// exact partition SM counts for `GreenContext`s and the full device SM count for the primary context),
+/// falling back to `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT` if the driver does not support the query.
+#[allow(unsafe_code)]
+pub(crate) fn context_sm_count(ctx: &CudaContext) -> Result<u64> {
+    if crate::ffi::driver_version().is_ok_and(|v| crate::ffi::require_driver(v).is_ok()) {
+        // SAFETY: `CUdevResource` is a plain C struct; zero-initialization is valid before `cuCtxGetDevResource`.
+        let mut res: sys::CUdevResource = unsafe { std::mem::zeroed() };
+        // SAFETY: `ctx.cu_ctx()` is a live `CUcontext` owned by `ctx`; `res` is a live local; driver >= 12.4 checked above.
+        let status = unsafe {
+            sys::cuCtxGetDevResource(ctx.cu_ctx(), &mut res, sys::CUdevResourceType::CU_DEV_RESOURCE_TYPE_SM)
+        };
+        if status == sys::CUresult::CUDA_SUCCESS {
+            // SAFETY: `cuCtxGetDevResource` succeeded with `CU_DEV_RESOURCE_TYPE_SM`, populating the `sm` union member.
+            let sms = unsafe { res.__bindgen_anon_1.sm.smCount };
+            if sms > 0 {
+                return Ok(u64::from(sms));
+            }
+        }
+    }
+    let sms = ctx
+        .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+        .map_err(Error::driver("cuDeviceGetAttribute(MULTIPROCESSOR_COUNT)"))?;
+    Ok(u64::try_from(sms).unwrap_or(0))
+}
+
+pub(crate) fn device_cache_domain_for(device_ordinal: i32, cu_ctx: usize) -> DeviceCacheDomain {
+    if is_primary_va_context(device_ordinal, cu_ctx) {
+        DeviceCacheDomain::PrimaryVa { device_ordinal }
+    } else {
+        DeviceCacheDomain::IsolatedContext(cu_ctx)
+    }
+}
+
+/// Resolve the device-level cache sharing domain for `ctx`.
+pub(crate) fn device_cache_domain(ctx: &CudaContext) -> DeviceCacheDomain {
+    device_cache_domain_for(ctx.ordinal() as i32, ctx.cu_ctx() as usize)
+}
+
+pub(crate) fn partition_cache_domain_for(
+    device_ordinal: i32,
+    cu_ctx: usize,
+    effective_sm_count: impl FnOnce() -> Result<u64>,
+) -> Result<PartitionCacheDomain> {
+    if is_primary_va_context(device_ordinal, cu_ctx) {
+        Ok(PartitionCacheDomain::PrimaryVa { device_ordinal, effective_sm_count: effective_sm_count()? })
+    } else {
+        Ok(PartitionCacheDomain::IsolatedContext(cu_ctx))
+    }
+}
+
+/// Resolve the SM-partition-level cache sharing domain for `ctx`.
+pub(crate) fn partition_cache_domain(ctx: &CudaContext) -> Result<PartitionCacheDomain> {
+    partition_cache_domain_for(ctx.ordinal() as i32, ctx.cu_ctx() as usize, || context_sm_count(ctx))
+}
+
+/// Retain the CUDA primary context for `device_ordinal`.
+///
+/// Used to anchor context-independent shared cuDNN execution plans without coupling their lifetime to any
+/// transient [`crate::GreenContext`]. Note that `CudaContext::new` binds the retained primary context to the
+/// calling thread, so callers should guard their thread's current context with [`crate::ffi::SavedCurrent`].
+pub(crate) fn primary_context(device_ordinal: i32) -> Result<Arc<CudaContext>> {
+    let ordinal = usize::try_from(device_ordinal)
+        .map_err(|_| Error::Unsupported(format!("device ordinal {device_ordinal} is negative")))?;
+    CudaContext::new(ordinal).map_err(Error::driver("cuDevicePrimaryCtxRetain"))
+}
+
 #[cfg(test)]
 pub(crate) fn register_test_green_ctx(cu_ctx: usize, device_ordinal: i32) {
     register_green(cu_ctx, device_ordinal);
@@ -344,4 +446,105 @@ pub(crate) fn register_test_green_ctx(cu_ctx: usize, device_ordinal: i32) {
 #[cfg(test)]
 pub(crate) fn unregister_test_green_ctx(cu_ctx: usize) {
     unregister_green(cu_ctx);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn device_cache_domain_shares_same_device_green_contexts_and_isolates_others() {
+        let g0_a = 0xd000_0001usize;
+        let g0_b = 0xd000_0002usize;
+        let g1_a = 0xd000_0003usize;
+        let legacy_a = 0xd000_0004usize;
+        let legacy_b = 0xd000_0005usize;
+
+        register_test_green_ctx(g0_a, 0);
+        register_test_green_ctx(g0_b, 0);
+        register_test_green_ctx(g1_a, 1);
+
+        let d0_a = device_cache_domain_for(0, g0_a);
+        let d0_b = device_cache_domain_for(0, g0_b);
+        let d1_a = device_cache_domain_for(1, g1_a);
+        let iso_a = device_cache_domain_for(0, legacy_a);
+        let iso_b = device_cache_domain_for(0, legacy_b);
+
+        // Two GreenContexts on device 0 map to the same PrimaryVa domain.
+        assert_eq!(d0_a, DeviceCacheDomain::PrimaryVa { device_ordinal: 0 });
+        assert_eq!(d0_a, d0_b);
+        // Different device ordinal does NOT collide.
+        assert_eq!(d1_a, DeviceCacheDomain::PrimaryVa { device_ordinal: 1 });
+        assert_ne!(d0_a, d1_a);
+        // Unregistered legacy contexts stay IsolatedContext and never collide with each other or PrimaryVa.
+        assert_eq!(iso_a, DeviceCacheDomain::IsolatedContext(legacy_a));
+        assert_eq!(iso_b, DeviceCacheDomain::IsolatedContext(legacy_b));
+        assert_ne!(iso_a, iso_b);
+        assert_ne!(iso_a, d0_a);
+        assert_ne!(iso_b, d0_a);
+
+        let mut set = HashSet::new();
+        assert!(set.insert(d0_a));
+        assert!(!set.insert(d0_b));
+        assert!(set.insert(d1_a));
+        assert!(set.insert(iso_a));
+        assert!(set.insert(iso_b));
+
+        unregister_test_green_ctx(g0_a);
+        unregister_test_green_ctx(g0_b);
+        unregister_test_green_ctx(g1_a);
+        // Once unregistered, they fall back to isolated.
+        assert_eq!(device_cache_domain_for(0, g0_a), DeviceCacheDomain::IsolatedContext(g0_a));
+    }
+
+    #[test]
+    fn partition_cache_domain_shares_same_sm_count_and_separates_different_partitions() {
+        let g0_32_a = 0xe000_0001usize;
+        let g0_32_b = 0xe000_0002usize;
+        let g0_48 = 0xe000_0003usize;
+        let g1_32 = 0xe000_0004usize;
+        let legacy = 0xe000_0005usize;
+
+        register_test_green_ctx(g0_32_a, 0);
+        register_test_green_ctx(g0_32_b, 0);
+        register_test_green_ctx(g0_48, 0);
+        register_test_green_ctx(g1_32, 1);
+
+        let p0_32_a = partition_cache_domain_for(0, g0_32_a, || Ok(32)).unwrap();
+        let p0_32_b = partition_cache_domain_for(0, g0_32_b, || Ok(32)).unwrap();
+        let p0_48 = partition_cache_domain_for(0, g0_48, || Ok(48)).unwrap();
+        let p1_32 = partition_cache_domain_for(1, g1_32, || Ok(32)).unwrap();
+        // Isolated legacy context does not even invoke the SM count query closure.
+        let p_legacy = partition_cache_domain_for(0, legacy, || {
+            Err(Error::Unsupported("should not be called for isolated context".to_owned()))
+        })
+        .unwrap();
+
+        // Same device + same effective_sm_count collide.
+        assert_eq!(p0_32_a, PartitionCacheDomain::PrimaryVa { device_ordinal: 0, effective_sm_count: 32 });
+        assert_eq!(p0_32_a, p0_32_b);
+        // Different effective_sm_count on same device does NOT collide, but downgrades to the same DeviceCacheDomain.
+        assert_ne!(p0_32_a, p0_48);
+        assert_eq!(p0_32_a.device_domain(), p0_48.device_domain());
+        // Different device with same SM count does NOT collide.
+        assert_ne!(p0_32_a, p1_32);
+        // Legacy isolated context stays isolated.
+        assert_eq!(p_legacy, PartitionCacheDomain::IsolatedContext(legacy));
+        assert_ne!(p_legacy, p0_32_a);
+        assert_eq!(p_legacy.device_domain(), DeviceCacheDomain::IsolatedContext(legacy));
+
+        let mut set = HashSet::new();
+        assert!(set.insert(p0_32_a));
+        assert!(!set.insert(p0_32_b));
+        assert!(set.insert(p0_48));
+        assert!(set.insert(p1_32));
+        assert!(set.insert(p_legacy));
+
+        unregister_test_green_ctx(g0_32_a);
+        unregister_test_green_ctx(g0_32_b);
+        unregister_test_green_ctx(g0_48);
+        unregister_test_green_ctx(g1_32);
+    }
 }

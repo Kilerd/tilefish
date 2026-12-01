@@ -31,6 +31,7 @@ pub(crate) mod cublaslt;
 pub(crate) mod cudnn;
 pub(crate) mod dl;
 pub(crate) mod green;
+pub(crate) mod library;
 pub(crate) mod pinned;
 pub(crate) mod plan;
 
@@ -388,7 +389,8 @@ pub(crate) unsafe fn launch_prepared(
 /// What [`ordered`] adds to cudarc's tracking, which keeps one `read` and one `write` event per slice, is the same for a kernel and a GEMM.
 #[allow(unsafe_code)]
 pub(crate) fn enqueue(
-    function: &CudaFunction,
+    cuda_function: Option<&CudaFunction>,
+    raw_function: sys::CUfunction,
     stream: &CudaStream,
     prepared: &Prepared,
     block: [u32; 3],
@@ -399,11 +401,11 @@ pub(crate) fn enqueue(
     if prepared.maps.iter().any(|m| m.bytes.is_none()) {
         return Err(Error::Launch("a tensor map of the launch was not encoded".to_owned()));
     }
-    if prepared.cluster.is_some() || !prepared.passed.is_empty() {
+    if cuda_function.is_none() || prepared.cluster.is_some() || !prepared.passed.is_empty() {
         return ordered(stream, tensors, |tensors, want_end| {
             // cudarc's tracking of every slice through its guards (the wait for its earlier uses now, the record of this use when the guard is
-            // dropped, after the launch), as `enqueue_gemm` does: cudarc's launch builder has no cluster attribute (and no argument of bytes
-            // passed by value but of a type of a known size)
+            // dropped, after the launch), as `enqueue_gemm` does: used for `CUlibrary`-backed kernels (whose `CUfunction` is resolved via
+            // `cuKernelGetFunction`), cluster kernels (`cuLaunchKernelEx`), and CuTe DSL kernels with parameters passed by value.
             let mut guards = Vec::with_capacity(tensors.len());
             for tensor in tensors.iter_mut() {
                 match &mut tensor.backing {
@@ -415,10 +417,10 @@ pub(crate) fn enqueue(
                 }
             }
             stream.context().bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
-            // SAFETY: the function is the loaded kernel `prepared` was checked for (`Kernel::check_with`), the stream a cudarc stream of its
+            // SAFETY: `raw_function` is the loaded kernel `prepared` was checked for (`Kernel::check_with`), the stream a cudarc stream of its
             // context made current above, and the memory the tensors name is borrowed for the call and handed to cudarc's tracking on the stream
             // (the guards), or vouched for by the host (a region): what `enqueue` argues for a launch through the builder.
-            unsafe { launch_prepared(function.cu_function(), prepared, block, shared, stream.cu_stream()) }?;
+            unsafe { launch_prepared(raw_function, prepared, block, shared, stream.cu_stream()) }?;
             let end = if want_end {
                 Some(
                     stream
@@ -432,6 +434,7 @@ pub(crate) fn enqueue(
             Ok(end)
         });
     }
+    let function = cuda_function.expect("checked Some above");
     ordered(stream, tensors, |tensors, want_end| {
         // what the builder is given for each tensor: made before the builder, which holds pointers into it until the launch
         let mut holders: Vec<Holder<'_>> = Vec::with_capacity(tensors.len());
@@ -744,6 +747,29 @@ impl Drop for Current {
     }
 }
 
+/// Saves the calling thread's current CUDA context and restores it on drop if changed.
+pub(crate) struct SavedCurrent {
+    previous: Option<sys::CUcontext>,
+}
+
+impl SavedCurrent {
+    pub(crate) fn save() -> Result<Self> {
+        let previous = result::ctx::get_current().map_err(Error::driver("cuCtxGetCurrent"))?;
+        Ok(Self { previous })
+    }
+}
+
+impl Drop for SavedCurrent {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if result::ctx::get_current().ok().flatten() != self.previous {
+            // SAFETY: `previous` was this thread's current context when `SavedCurrent` was created (or null when none was
+            // current); restoring it puts back what the thread had. Failures are ignored in a destructor.
+            let _ = unsafe { result::ctx::set_current(self.previous.unwrap_or(std::ptr::null_mut())) };
+        }
+    }
+}
+
 /// Refuse a launch of tensors made of cudarc slices on the raw stream `stream` while it is capturing.
 #[allow(unsafe_code)]
 fn refuse_capture_raw(stream: sys::CUstream, tensors: &[TensorArg<'_>]) -> Result<()> {
@@ -806,7 +832,7 @@ impl Kernel {
         // the grid of blocks and, for a kernel of clusters, its cluster); its context is current (`_current`); the stream and the memory are the
         // caller's, as the contract above says.
         unsafe {
-            launch_prepared(self.function().cu_function(), &prepared, self.plan().block(), self.plan().shared(), stream)
+            launch_prepared(self.cu_function(), &prepared, self.plan().block(), self.plan().shared(), stream)
         }
     }
 }

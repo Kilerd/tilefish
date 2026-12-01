@@ -271,7 +271,7 @@
 //! a GEMM holds the context it was loaded in
 //! ([`Manifest::kernel`] and [`Manifest::gemm`] take an `&Arc<CudaContext>`), and so keeps it, its module (or its cuBLASLt handle) and its
 //! function alive. The host takes on obligations in exactly two places (and the items of `src/region.rs`, `src/ffi.rs`,
-//! `src/ffi/cublaslt.rs`, `src/ffi/dl.rs`, `src/ffi/green.rs`, `src/ffi/pinned.rs`, `src/ffi/plan.rs`, `src/ffi/cudnn.rs` and `src/canary.rs` (the launches of a canary's kernels), and
+//! `src/ffi/cublaslt.rs`, `src/ffi/dl.rs`, `src/ffi/green.rs`, `src/ffi/library.rs`, `src/ffi/pinned.rs`, `src/ffi/plan.rs`, `src/ffi/cudnn.rs` and `src/canary.rs` (the launches of a canary's kernels), and
 //! the runs of a canary in `src/conv.rs` and `src/gemm.rs`, the only ones with `unsafe`, each say why they are sound):
 //!
 //! * [`DevicePtr::from_raw`] (`unsafe`): the host vouches for a region of device memory, by address, byte length, device and lifetime:

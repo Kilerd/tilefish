@@ -3493,6 +3493,7 @@ impl Manifest {
         let arch_str = arch.to_string();
         let targets = self.resolve_preload_stems(stems, &arch_str)?;
         let cu_ctx = ctx.cu_ctx() as usize;
+        let partition_domain = crate::ffi::green::partition_cache_domain(ctx)?;
 
         let mut retained_gemms: Vec<Gemm> = Vec::new();
         let mut retained_convs: Vec<Conv> = Vec::new();
@@ -3516,7 +3517,7 @@ impl Manifest {
                     } else {
                         let entry = &self.library[index];
                         let plan = Plan::for_library(entry)?;
-                        let loaded = crate::gemm::load_without_canary(entry, ctx)?;
+                        let loaded = crate::gemm::load_without_canary_in_domain(entry, ctx, partition_domain)?;
                         uncached.push(Uncached::Gemm { index, loaded, plan });
                     }
                 }
@@ -3531,7 +3532,7 @@ impl Manifest {
                     } else {
                         let entry = &self.convs[index];
                         let plan = Plan::for_conv(entry)?;
-                        let loaded = crate::conv::load_without_canary(entry, ctx)?;
+                        let loaded = crate::conv::load_without_canary_in_domain(entry, ctx, partition_domain)?;
                         uncached.push(Uncached::Conv { index, loaded, plan });
                     }
                 }

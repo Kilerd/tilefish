@@ -8,10 +8,7 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaStream, LaunchConfig, PinnedHostSlice, PushKernelArg, result,
-    sys,
-};
+use cudarc::driver::{CudaContext, CudaEvent, CudaGraph, CudaStream, PinnedHostSlice, result, sys};
 
 use crate::error::{Error, Result};
 use crate::plan_run::Ready;
@@ -135,52 +132,21 @@ pub(crate) fn check_region<'a>(addr: u64, len: u64, device: i32) -> DevicePtr<'a
 pub(crate) fn enqueue_steps(stream: &CudaStream, steps: &[Ready<'_>]) -> Result<()> {
     for step in steps {
         match step {
-            Ready::Kernel(kernel, prepared) if prepared.cluster.is_some() || !prepared.passed.is_empty() => {
+            Ready::Kernel(kernel, prepared) => {
                 stream.context().bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
-                // SAFETY: a kernel of thread-block clusters, launched with `cuLaunchKernelEx` (cudarc's builder has no cluster attribute), or one
-                // with parameters passed by value from bytes of their own (a CuTe DSL kernel's descriptors and constant bytes, which the builder
-                // cannot push), with `cuLaunchKernel`: the `Prepared` that `Plan::prepare` made for this very kernel (its slots and those bytes, its
-                // grid of blocks, its cluster), on a cudarc stream of its context made current above, with the addresses the doc comment of this
-                // function says (a graph captured here holds the descriptors' bytes by value, of the addresses it holds).
+                // SAFETY: `kernel.cu_function()` is the loaded `CUfunction` (`CUlibrary` or `CUmodule`) for which
+                // `Plan::prepare` built `prepared` (its slots, encoded TMA descriptors, passed constant bytes, grid,
+                // and optional cluster), launched on a cudarc stream of its context made current above, with the
+                // addresses argued in the doc comment of this function.
                 unsafe {
                     crate::ffi::launch_prepared(
-                        kernel.function().cu_function(),
+                        kernel.cu_function(),
                         prepared,
                         kernel.plan().block(),
                         kernel.plan().shared(),
                         stream.cu_stream(),
                     )
                 }?;
-            }
-            Ready::Kernel(kernel, prepared) => {
-                let mut launch = stream.launch_builder(kernel.function());
-                for (slot, value) in prepared.params().iter().enumerate() {
-                    match prepared.map_at(slot) {
-                        // a TMA descriptor: the 128 bytes of the map `Kernel::check_with` encoded from the step's binding (a graph holds
-                        // them by value, of the addresses it holds)
-                        Some(map) => {
-                            let bytes = map
-                                .bytes
-                                .as_ref()
-                                .ok_or_else(|| Error::Launch("a tensor map was not encoded".to_owned()))?;
-                            launch.arg(bytes);
-                        }
-                        None => {
-                            launch.arg(value);
-                        }
-                    }
-                }
-                let (grid, block) = (prepared.grid, kernel.plan().block());
-                let config = LaunchConfig {
-                    grid_dim: (grid[0], grid[1], grid[2]),
-                    block_dim: (block[0], block[1], block[2]),
-                    shared_mem_bytes: kernel.plan().shared(),
-                };
-                // SAFETY: the arguments are the slots of a `Prepared` that `Plan::prepare` made from the manifest's ABI for this very kernel (a
-                // pointer, a scalar or a fixed value in the width of its type, then a Triton kernel's null scratch slots), whose loaded function
-                // was checked to take those parameter sizes; the grid was checked against the device and the shared memory when the kernel was
-                // loaded; the addresses are as the doc comment of this function says.
-                unsafe { launch.launch(config) }.map_err(Error::driver("cuLaunchKernel"))?;
             }
             Ready::Gemm(gemm, call) => {
                 stream.context().bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
@@ -245,14 +211,15 @@ pub(crate) fn launch_graph(graph: &SendGraph, captured_on: &CudaStream, stream: 
         .map_err(Error::driver("cuGraphLaunch"))
 }
 
-/// Load a function of a module now (`cuFuncLoad`), and not at its first launch: under lazy loading (`CUDA_MODULE_LOADING=LAZY`, the
-/// default) the first launch loads the function, which would be inside a CUDA graph capture, and would take device memory after the plan
-/// was instantiated. cudarc has no wrapper of `cuFuncLoad`.
+/// Load a function of a library or module now (`cuFuncLoad`), and not at its first launch: under lazy loading
+/// (`CUDA_MODULE_LOADING=LAZY`, the default) the first launch loads the function, which would be inside a CUDA graph
+/// capture, and would take device memory after the plan was instantiated. cudarc has no wrapper of `cuFuncLoad`.
 #[allow(unsafe_code)]
-pub(crate) fn load_function(function: &CudaFunction) -> Result<()> {
-    // SAFETY: `function` is a live function of a loaded module (the kernel that holds it keeps the module and its context alive); the call
-    // only loads its code. The function exists in every driver this crate runs on: `Manifest::kernel` has already called
-    // `cuFuncGetParamInfo`, which came with it (CUDA 12.4).
-    let status = unsafe { sys::cuFuncLoad(function.cu_function()) };
+pub(crate) fn load_function(function: sys::CUfunction) -> Result<()> {
+    // SAFETY: `function` is a live `CUfunction` of a loaded `CUlibrary` or `CUmodule` (the kernel that holds it keeps
+    // the library/module and its context alive), and its owning context is current on this thread; the call only loads
+    // its code. The function exists in every driver this crate runs on: `Manifest::kernel` has already called
+    // `cuKernelGetParamInfo` / `cuFuncGetParamInfo`, which came with it (CUDA 12.4).
+    let status = unsafe { sys::cuFuncLoad(function) };
     status.result().map_err(Error::driver("cuFuncLoad"))
 }

@@ -5,6 +5,15 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
+## Unreleased
+
+### Cross-`GreenContext` Same-Device Cache Sharing
+
+- **Safe multi-worker cache sharing across same-device `GreenContext` SM partitions (`crates/tilefish`)**:
+  - **Context-independent `CUlibrary` sharing (`src/ffi/library.rs`, `src/kernel.rs`)**: Kernels loaded in a device's primary context and same-device `GreenContext`s now share a single content-addressed CUDA 12 `CUlibrary` (`cuLibraryLoadData` → `cuLibraryGetKernel` → `cuKernelGetParamInfo` → `cuKernelSetAttribute` → `cuKernelGetFunction`) keyed by `(device_ordinal, cubin_sha256)`, while keeping per-context `CUfunction` handles and strict SM-partition isolation (`Kernel::shares_library`). Legacy isolated `cuCtxCreate` contexts continue to use per-context `CUmodule` handles.
+  - **Shared finalized cuDNN plans with per-context handle isolation (`src/conv.rs`)**: Decoupled finalized cuDNN `CompiledConv` plans (`CONV_PLANS`, keyed by `DeviceCacheDomain`) from per-context `cudnnHandle_t` handles (`Conv::shares_compiled_plan`, `Conv::shares_cudnn_handle`). Backend plans under a device's primary/green VA space are anchored to the device primary context's handle so they survive destroying any worker `GreenContext` while each worker executes concurrently on its own `cudnnHandle_t` with zero cross-worker handle lock contention.
+  - **SM-partition-scoped cuBLASLt vets & semantic canaries (`src/ffi/green.rs`, `src/gemm.rs`, `src/conv.rs`, `src/manifest.rs`)**: Keyed `VETTED_ALGOS`, `PASSED_GEMM_CANARIES`, and `PASSED_CONV_CANARIES` by `PartitionCacheDomain` using `cuCtxGetDevResource(..., CU_DEV_RESOURCE_TYPE_SM)` so same-device workers with identical SM counts skip redundant vetting and canary execution on cold start (zero canary streams, buffers, or syncs on subsequent workers), while distinct SM partition sizes and isolated contexts remain strictly separated.
+
 ## tilefish 0.0.21 (2026-12-01)
 
 Unified PyPI and crates.io release (`0.0.21`), verified end-to-end on real **NVIDIA B300 MIG (`sm_103`, Blackwell)** with PyTorch 2.10+cu130, cuBLASLt 13.1, cuDNN 9.15, and Triton 3.6.0. Manifest schema 3 and plan schema 1 (`tilefish.plan.v1`) remain backward-compatible; default line-info stripping bumps `COMPILER_RECIPE` to `2` (`tilefish.lock.v3`).

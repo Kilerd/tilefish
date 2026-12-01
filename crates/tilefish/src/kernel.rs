@@ -79,12 +79,20 @@ impl fmt::Display for Arch {
 }
 
 type ModuleCache = HashMap<(usize, String), Weak<CudaModule>>;
+type LibraryCache = HashMap<(i32, String), Weak<ffi::library::LoadedLibrary>>;
 
-/// Content-addressed loaded `CUmodule` cache shared across stems and separate `Manifest` loads on the same `CUcontext`.
+/// Content-addressed loaded `CUmodule` cache shared across stems and separate `Manifest` loads on an isolated `CUcontext`.
 ///
 /// Keyed by `(cu_ctx, cubin_sha256)`. Entries are held weakly; because each `CudaModule` keeps its `CudaContext`
 /// alive, a live entry's `CUcontext` address cannot be reused by another context while its `Weak` upgrades.
 static LOADED_MODULES: LazyLock<Mutex<ModuleCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Content-addressed context-independent CUDA 12 `CUlibrary` cache shared across a physical GPU's primary context
+/// and all same-device [`crate::GreenContext`] SM partitions (across stems and separate `Manifest` loads).
+///
+/// Keyed by `(device_ordinal, cubin_sha256)`. Entries are held weakly and unloaded via `cuLibraryUnload` once
+/// the last `Kernel` referencing them is dropped.
+static LOADED_LIBRARIES: LazyLock<Mutex<LibraryCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn load_module_cached(ctx: &Arc<CudaContext>, sha256: &str, cubin: &[u8]) -> Result<Arc<CudaModule>> {
     let key = (ctx.cu_ctx() as usize, sha256.to_owned());
@@ -114,9 +122,62 @@ fn load_module_cached(ctx: &Arc<CudaContext>, sha256: &str, cubin: &[u8]) -> Res
     }
 }
 
+fn load_library_cached(
+    device_ordinal: i32,
+    sha256: &str,
+    cubin: &[u8],
+) -> Result<Arc<ffi::library::LoadedLibrary>> {
+    let key = (device_ordinal, sha256.to_owned());
+    {
+        let mut libs = LOADED_LIBRARIES.lock().unwrap_or_else(|p| p.into_inner());
+        libs.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(found) = libs.get(&key).and_then(Weak::upgrade) {
+            return Ok(found);
+        }
+    }
+    let loaded = ffi::library::LoadedLibrary::load_cubin(cubin)?;
+    let existing = {
+        let mut libs = LOADED_LIBRARIES.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = libs.get(&key).and_then(Weak::upgrade) {
+            Some(prev)
+        } else {
+            libs.insert(key, Arc::downgrade(&loaded));
+            None
+        }
+    };
+    match existing {
+        Some(prev) => {
+            drop(loaded);
+            Ok(prev)
+        }
+        None => Ok(loaded),
+    }
+}
+
+enum KernelFunction {
+    Library(ffi::library::LibraryFunction),
+    Module { function: CudaFunction, module: Arc<CudaModule> },
+}
+
+impl KernelFunction {
+    fn cu_function(&self) -> cudarc::driver::sys::CUfunction {
+        match self {
+            Self::Library(f) => f.cu_function(),
+            Self::Module { function, .. } => function.cu_function(),
+        }
+    }
+
+    fn cuda_function(&self) -> Option<&CudaFunction> {
+        match self {
+            Self::Library(_) => None,
+            Self::Module { function, .. } => Some(function),
+        }
+    }
+}
+
 struct Loaded {
-    // the function first: it holds its module, which holds the context, and is gone before this struct's own handle on it
-    function: CudaFunction,
+    // the function first: it holds its library or module (and for a module, its context), and is gone before this struct's own handle on it
+    function: KernelFunction,
     /// Whether `cuFuncLoad` has already succeeded for this function (avoids redundant driver calls across plans/buckets).
     func_loaded: AtomicBool,
     context: Arc<CudaContext>,
@@ -189,8 +250,18 @@ impl Kernel {
         &self.plan
     }
 
-    pub(crate) fn function(&self) -> &CudaFunction {
-        &self.loaded.function
+    pub(crate) fn cu_function(&self) -> cudarc::driver::sys::CUfunction {
+        self.loaded.function.cu_function()
+    }
+
+    /// Whether this kernel and `other` share the same underlying loaded cubin (`CUlibrary` across same-device
+    /// primary/green contexts, or `CUmodule` in an isolated context).
+    pub fn shares_library(&self, other: &Kernel) -> bool {
+        match (&self.loaded.function, &other.loaded.function) {
+            (KernelFunction::Library(a), KernelFunction::Library(b)) => Arc::ptr_eq(a.library(), b.library()),
+            (KernelFunction::Module { module: a, .. }, KernelFunction::Module { module: b, .. }) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     /// Eagerly load this function's machine code (`cuFuncLoad`) at most once per loaded kernel.
@@ -199,7 +270,7 @@ impl Kernel {
             return Ok(());
         }
         self.loaded.context.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
-        ffi::plan::load_function(&self.loaded.function)?;
+        ffi::plan::load_function(self.loaded.function.cu_function())?;
         self.loaded.func_loaded.store(true, Ordering::Release);
         Ok(())
     }
@@ -309,7 +380,15 @@ impl Kernel {
             )));
         }
         let prepared = self.check_with(tensors, given)?;
-        ffi::enqueue(&self.loaded.function, stream, &prepared, self.plan.block(), self.plan.shared(), tensors)
+        ffi::enqueue(
+            self.loaded.function.cuda_function(),
+            self.loaded.function.cu_function(),
+            stream,
+            &prepared,
+            self.plan.block(),
+            self.plan.shared(),
+            tensors,
+        )
     }
 
     /// [`Kernel::launch`] of an **instrumented** binary (`docs/en/instrument.md`), which records its probes into `probes`: the buffer's address is the
@@ -386,7 +465,15 @@ impl Kernel {
                 u8::try_from(tensors.len()).map_err(|_| Error::Launch("too many tensors".to_owned()))?;
             let mut all: Vec<TensorArg<'_>> = tensors.iter_mut().map(TensorArg::reborrow).collect();
             all.push(arg);
-            ffi::enqueue(&self.loaded.function, stream, &prepared, self.plan.block(), self.plan.shared(), &mut all)?;
+            ffi::enqueue(
+                self.loaded.function.cuda_function(),
+                self.loaded.function.cu_function(),
+                stream,
+                &prepared,
+                self.plan.block(),
+                self.plan.shared(),
+                &mut all,
+            )?;
         }
         probes.pending = Some(meta);
         Ok(())
@@ -447,11 +534,13 @@ impl Manifest {
             }
         };
         let key = (index, ctx.cu_ctx() as usize, sm_count);
-        let mut cache = self.kernels.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.get(&key)
-            && let Some(loaded) = cached.loaded.upgrade()
         {
-            return Ok(Kernel { loaded, plan: Arc::clone(&cached.plan) });
+            let cache = self.kernels.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = cache.get(&key)
+                && let Some(loaded) = cached.loaded.upgrade()
+            {
+                return Ok(Kernel { loaded, plan: Arc::clone(&cached.plan) });
+            }
         }
         let plan = Plan::new(entry)?;
         let max_grid = max_grid(attribute)?;
@@ -462,34 +551,77 @@ impl Manifest {
         if entry.symbol.contains('\0') {
             return Err(Error::Unsupported(format!("the symbol {:?} has a NUL byte", entry.symbol)));
         }
-        let module = load_module_cached(ctx, &entry.sha256, &entry.cubin)?;
-        let function = module.load_function(&entry.symbol).map_err(Error::driver("cuModuleGetFunction"))?;
         let who = format!("'{}' ({})", entry.stem, entry.arch);
-        // the loaded function must take the parameters of the manifest's ABI, with the sizes it says (Python's `_check_params`): a prebuilt
-        // binary's ABI is declared by its author, and a function that read more than it was given would read what follows the array
-        let reported = ffi::param_sizes(&function)?;
         // (a TMA descriptor is its 128-byte map, then its shape and its strides, a slot each)
         let expected: Vec<usize> =
             entry.params.iter().flat_map(Param::slots).chain(std::iter::repeat_n(8, entry.scratch_slots)).collect();
-        if reported != expected {
-            return Err(Error::Manifest(format!(
-                "{who}: the loaded function '{}' takes parameters of {reported:?} bytes, but the ABI in the manifest says {expected:?}",
-                entry.symbol
-            )));
-        }
-        let static_shared =
-            i64::from(function.shared_size_bytes().map_err(Error::driver("cuFuncGetAttribute(SHARED_SIZE_BYTES)"))?);
-        if static_shared + i64::from(entry.shared) > shared_optin {
-            return Err(Error::Unsupported(format!(
-                "{who} needs {static_shared} bytes of static and {} bytes of dynamic shared memory, more than the {shared_optin} bytes a block may use on this device",
-                entry.shared
-            )));
-        }
-        if entry.shared > DEFAULT_SHARED_LIMIT {
-            let bytes = i32::try_from(entry.shared)
-                .map_err(|_| Error::Unsupported(format!("{who}: too much shared memory")))?;
-            set_max_dynamic_shared(ctx, &function, bytes)?;
-        }
+        let function = match ffi::green::device_cache_domain(ctx) {
+            ffi::green::DeviceCacheDomain::PrimaryVa { device_ordinal } => {
+                let library = load_library_cached(device_ordinal, &entry.sha256, &entry.cubin)?;
+                let cu_kernel = library.get_kernel(&entry.symbol)?;
+                // the loaded kernel must take the parameters of the manifest's ABI, with the sizes it says
+                let reported: Vec<usize> = ffi::library::LoadedLibrary::kernel_param_info(cu_kernel)?
+                    .into_iter()
+                    .map(|(_, size)| size)
+                    .collect();
+                if reported != expected {
+                    return Err(Error::Manifest(format!(
+                        "{who}: the loaded function '{}' takes parameters of {reported:?} bytes, but the ABI in the manifest says {expected:?}",
+                        entry.symbol
+                    )));
+                }
+                let static_shared = i64::from(ffi::library::LoadedLibrary::kernel_attribute(
+                    cu_kernel,
+                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+                    ctx.cu_device(),
+                )?);
+                if static_shared + i64::from(entry.shared) > shared_optin {
+                    return Err(Error::Unsupported(format!(
+                        "{who} needs {static_shared} bytes of static and {} bytes of dynamic shared memory, more than the {shared_optin} bytes a block may use on this device",
+                        entry.shared
+                    )));
+                }
+                if entry.shared > DEFAULT_SHARED_LIMIT {
+                    let bytes = i32::try_from(entry.shared)
+                        .map_err(|_| Error::Unsupported(format!("{who}: too much shared memory")))?;
+                    ffi::library::LoadedLibrary::set_kernel_attribute(
+                        cu_kernel,
+                        CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        bytes,
+                        ctx.cu_device(),
+                    )?;
+                }
+                KernelFunction::Library(library.kernel_function(ctx, cu_kernel)?)
+            }
+            ffi::green::DeviceCacheDomain::IsolatedContext(_) => {
+                let module = load_module_cached(ctx, &entry.sha256, &entry.cubin)?;
+                let function = module.load_function(&entry.symbol).map_err(Error::driver("cuModuleGetFunction"))?;
+                // the loaded function must take the parameters of the manifest's ABI, with the sizes it says (Python's `_check_params`): a prebuilt
+                // binary's ABI is declared by its author, and a function that read more than it was given would read what follows the array
+                let reported = ffi::param_sizes(&function)?;
+                if reported != expected {
+                    return Err(Error::Manifest(format!(
+                        "{who}: the loaded function '{}' takes parameters of {reported:?} bytes, but the ABI in the manifest says {expected:?}",
+                        entry.symbol
+                    )));
+                }
+                let static_shared = i64::from(
+                    function.shared_size_bytes().map_err(Error::driver("cuFuncGetAttribute(SHARED_SIZE_BYTES)"))?,
+                );
+                if static_shared + i64::from(entry.shared) > shared_optin {
+                    return Err(Error::Unsupported(format!(
+                        "{who} needs {static_shared} bytes of static and {} bytes of dynamic shared memory, more than the {shared_optin} bytes a block may use on this device",
+                        entry.shared
+                    )));
+                }
+                if entry.shared > DEFAULT_SHARED_LIMIT {
+                    let bytes = i32::try_from(entry.shared)
+                        .map_err(|_| Error::Unsupported(format!("{who}: too much shared memory")))?;
+                    set_max_dynamic_shared(ctx, &function, bytes)?;
+                }
+                KernelFunction::Module { function, module }
+            }
+        };
         let kernel = Kernel {
             loaded: Arc::new(Loaded {
                 function,
@@ -504,6 +636,12 @@ impl Manifest {
             }),
             plan: Arc::new(plan),
         };
+        let mut cache = self.kernels.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = cache.get(&key)
+            && let Some(loaded) = cached.loaded.upgrade()
+        {
+            return Ok(Kernel { loaded, plan: Arc::clone(&cached.plan) });
+        }
         cache.insert(key, Cached { loaded: Arc::downgrade(&kernel.loaded), plan: Arc::clone(&kernel.plan) });
         Ok(kernel)
     }
