@@ -5,7 +5,9 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
-## Unreleased
+## tilefish 0.0.23 (2026-12-01)
+
+Unified PyPI and crates.io bug-fix release (`0.0.23`), verified across **NVIDIA B300 MIG `1g.67gb` (`sm_103`)**, **NVIDIA GeForce RTX 5090 (`sm_120`)**, and **NVIDIA H200 (`sm_90`)** with CUDA 13.0 and cuDNN 9.13. Manifest schema 3, plan schema 1 (`tilefish.plan.v1`), and lock schema (`tilefish.lock.v3`, `COMPILER_RECIPE = 2`) remain 100% backward-compatible.
 
 ### Fixes
 
