@@ -29,7 +29,7 @@ use crate::canary::{CanaryBatchContext, CanarySizes, MAX_CANARY_SEED, canary_byt
 use crate::error::{Error, PreconditionKind, Result};
 use crate::expr::Symbols;
 use crate::ffi::cudnn::{self, Desc, Graph, Handle, Legacy};
-use crate::ffi::green::{DeviceCacheDomain, PartitionCacheDomain};
+use crate::ffi::green::PartitionCacheDomain;
 use crate::json::Members;
 use crate::kernel::Arch;
 use crate::library::{eval_static, present};
@@ -939,11 +939,16 @@ pub fn canary_operands(problem: &ConvProblem, seed: u64) -> (Vec<u8>, Vec<u8>) {
 // -- loading ------------------------------------------------------------------------------------------------------------------
 
 /// Semantic key for sharing finalized cuDNN execution plans (and legacy descriptors) across isomorphic stems, plans,
-/// manifests, and same-device primary/green contexts.
+/// and manifests **within the same `CUcontext`**.
+///
+/// cuDNN backend execution plans (`CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR`) are **not** thread-safe for concurrent
+/// `cudnnBackendExecute` calls across distinct `cudnnHandle_t`s (which can silently produce all-zero outputs while
+/// returning `CUDNN_STATUS_SUCCESS`). Keeping `CONV_PLANS` strictly per-`CUcontext` ensures every execution of a
+/// compiled plan is serialized by that context's single [`SharedHandle`] mutex and bound to its owning context.
 /// Intentionally omits `stem` and `workspace_bytes` (each entry independently checks `min_workspace <= entry.workspace_bytes`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ConvPlanKey {
-    pub domain: DeviceCacheDomain,
+    pub cu_ctx: usize,
     pub sm_count: u64,
     pub cudnn_version: u64,
     pub problem: ConvProblem,
@@ -952,9 +957,9 @@ pub(crate) struct ConvPlanKey {
 }
 
 impl ConvPlanKey {
-    pub(crate) fn from_entry(domain: DeviceCacheDomain, entry: &ConvEntry) -> Self {
+    pub(crate) fn from_entry(cu_ctx: usize, entry: &ConvEntry) -> Self {
         Self {
-            domain,
+            cu_ctx,
             sm_count: entry.sm_count,
             cudnn_version: entry.cudnn_version,
             problem: entry.problem.clone(),
@@ -963,6 +968,22 @@ impl ConvPlanKey {
         }
     }
 }
+
+/// Pure-metadata key for caching legacy cuDNN algorithm vetting (`cudnnGetConvolutionForwardAlgorithm_v7` +
+/// `cudnnGetConvolutionForwardWorkspaceSize`) across isomorphic stems and same-partition contexts without sharing
+/// any cuDNN handles or descriptors.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct LegacyVetKey {
+    pub domain: PartitionCacheDomain,
+    pub sm_count: u64,
+    pub cudnn_version: u64,
+    pub problem: ConvProblem,
+    pub algo: u32,
+}
+
+/// Process-global cache of vetted legacy cuDNN convolution algorithms -> minimum required workspace size in bytes.
+static VETTED_LEGACY_CONVS: LazyLock<Mutex<HashMap<LegacyVetKey, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Semantic key for deduplicating verified cuDNN convolution canaries across isomorphic stems and same-partition contexts.
 /// Intentionally omits `stem`; includes `workspace_bytes` (passed to cuDNN by legacy calls) and the expected `digest`.
@@ -1031,21 +1052,19 @@ enum Engine {
     Backend { plan: Desc, _graph: Graph },
 }
 
-/// A finalized cuDNN engine (legacy descriptors or backend execution plan), decoupled from per-worker handles.
+/// A finalized cuDNN engine (legacy descriptors or backend execution plan) owned strictly by one `CUcontext`.
 ///
-/// Shared weakly across stems, plans, manifests, and same-device primary/green contexts in [`CONV_PLANS`].
-/// Backend plans finalized under [`DeviceCacheDomain::PrimaryVa`] are anchored to the device's primary-context
-/// [`SharedHandle`] (`_anchor`) so they survive destroying any worker [`crate::GreenContext`] and tear down under
-/// `_anchor.lock()` without ever locking a worker handle. Legacy descriptors require no anchor handle.
+/// Shared weakly across stems, plans, and manifests within the same `CUcontext` in [`CONV_PLANS`]. Every execution
+/// and destruction happens under the context's [`SharedHandle`] lock (`_anchor`), ensuring concurrent workers on
+/// separate `GreenContext`s never share mutable cuDNN execution-plan state.
 #[derive(Debug)]
 struct CompiledConv {
     /// `None` only during `Drop`.
     engine: Option<Engine>,
     /// Minimum workspace size required by cuDNN (`cudnnGetConvolutionForwardWorkspaceSize` or `EXECUTION_PLAN_WORKSPACE_SIZE`).
     min_workspace: u64,
-    /// Anchor handle that finalized a backend plan (primary context's handle for `PrimaryVa`, caller's handle for
-    /// `IsolatedContext`, `None` for legacy descriptors).
-    _anchor: Option<Arc<SharedHandle>>,
+    /// Owning context's handle that finalized this engine (destroyed under `_anchor.lock()`).
+    _anchor: Arc<SharedHandle>,
 }
 
 impl CompiledConv {
@@ -1056,19 +1075,14 @@ impl CompiledConv {
 
 impl Drop for CompiledConv {
     fn drop(&mut self) {
-        if let Some(ref anchor) = self._anchor {
-            // Destroy the finalized backend plan while no other operation uses the anchor handle.
-            let _guard = anchor.lock();
-            drop(self.engine.take());
-        } else {
-            drop(self.engine.take());
-        }
+        let _guard = self._anchor.lock();
+        drop(self.engine.take());
     }
 }
 
-/// Process-global weak cache of finalized cuDNN engines/plans across manifests, stems, and same-device primary/green contexts.
-/// Every live `LoadedConv` keeps its `CudaContext` alive, so an `IsolatedContext(cu_ctx)` key's address cannot be reused
-/// while its `Weak` upgrades.
+/// Process-global weak cache of finalized cuDNN engines/plans across manifests and stems within the same `CUcontext`.
+/// Every live `LoadedConv` keeps its `CudaContext` alive, so a live `cu_ctx` key's address cannot be reused while its
+/// `Weak` upgrades.
 static CONV_PLANS: LazyLock<Mutex<HashMap<ConvPlanKey, Weak<CompiledConv>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -1297,13 +1311,12 @@ pub(crate) fn load_without_canary_in_domain(
         )));
     }
     let cu_ctx = ctx.cu_ctx() as usize;
-    let device_domain = partition_domain.device_domain();
     let problem = &entry.problem;
     let head = format!("{who}: the pinned cuDNN {} is not valid for {}", entry.pin.what(), problem.what());
     let refuse = |why: String| Error::Manifest(format!("{head}: {why}"));
-    // Strictly per-CUcontext cuDNN handle for execution/canaries (independent mutex & stream affinity per worker).
+    // Strictly per-CUcontext cuDNN handle for plan compilation, execution, and canaries.
     let worker_handle = shared_handle(ctx)?;
-    let plan_key = ConvPlanKey::from_entry(device_domain, entry);
+    let plan_key = ConvPlanKey::from_entry(cu_ctx, entry);
     let cached_compiled = {
         let mut plans = CONV_PLANS.lock().unwrap_or_else(|p| p.into_inner());
         plans.retain(|_, weak| weak.strong_count() > 0);
@@ -1312,57 +1325,57 @@ pub(crate) fn load_without_canary_in_domain(
     let compiled = if let Some(found) = cached_compiled {
         found
     } else {
-        // Never hold `worker_handle.lock()` while acquiring `primary_handle.lock()`.
-        let (engine, min_workspace, anchor) = match &entry.pin {
+        let (engine, min_workspace) = match &entry.pin {
             ConvPin::Legacy { algo } => {
+                let vet_key = LegacyVetKey {
+                    domain: partition_domain,
+                    sm_count: entry.sm_count,
+                    cudnn_version: entry.cudnn_version,
+                    problem: problem.clone(),
+                    algo: *algo,
+                };
+                let cached_ws = VETTED_LEGACY_CONVS.lock().unwrap_or_else(|p| p.into_inner()).get(&vet_key).copied();
                 ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
                 let handle = worker_handle.lock();
                 let legacy = Legacy::new(problem)?;
-                let found = legacy.candidates(&handle)?.into_iter().find(|c| c.algo == *algo as i32);
-                match found {
-                    Some(c) if c.status == cudnn::STATUS_SUCCESS && c.determinism == cudnn::DETERMINISTIC => {}
-                    Some(c) if c.status == cudnn::STATUS_SUCCESS => {
-                        return Err(refuse(
-                            "cudnnGetConvolutionForwardAlgorithm_v7 says it is not deterministic".to_owned(),
-                        ));
+                let need = if let Some(ws) = cached_ws {
+                    ws
+                } else {
+                    let found = legacy.candidates(&handle)?.into_iter().find(|c| c.algo == *algo as i32);
+                    match found {
+                        Some(c) if c.status == cudnn::STATUS_SUCCESS && c.determinism == cudnn::DETERMINISTIC => {}
+                        Some(c) if c.status == cudnn::STATUS_SUCCESS => {
+                            return Err(refuse(
+                                "cudnnGetConvolutionForwardAlgorithm_v7 says it is not deterministic".to_owned(),
+                            ));
+                        }
+                        _ => {
+                            return Err(refuse(
+                                "cudnnGetConvolutionForwardAlgorithm_v7 does not answer it with CUDNN_STATUS_SUCCESS"
+                                    .to_owned(),
+                            ));
+                        }
                     }
-                    _ => {
-                        return Err(refuse(
-                            "cudnnGetConvolutionForwardAlgorithm_v7 does not answer it with CUDNN_STATUS_SUCCESS"
-                                .to_owned(),
-                        ));
-                    }
-                }
-                let need = legacy
-                    .workspace(&handle, *algo)?
-                    .ok_or_else(|| refuse("cudnnGetConvolutionForwardWorkspaceSize refuses it".to_owned()))?;
-                (Engine::Legacy { legacy, algo: *algo }, need as u64, None)
+                    let need = legacy
+                        .workspace(&handle, *algo)?
+                        .ok_or_else(|| refuse("cudnnGetConvolutionForwardWorkspaceSize refuses it".to_owned()))?
+                        as u64;
+                    VETTED_LEGACY_CONVS.lock().unwrap_or_else(|p| p.into_inner()).insert(vet_key, need);
+                    need
+                };
+                (Engine::Legacy { legacy, algo: *algo }, need)
             }
-            ConvPin::Backend { engine, knobs } => match device_domain {
-                DeviceCacheDomain::PrimaryVa { device_ordinal } => {
-                    let _saved = crate::ffi::SavedCurrent::save()?;
-                    let primary_ctx = crate::ffi::green::primary_context(device_ordinal)?;
-                    let anchor = if primary_ctx.cu_ctx() == ctx.cu_ctx() {
-                        Arc::clone(&worker_handle)
-                    } else {
-                        shared_handle(&primary_ctx)?
-                    };
-                    let handle = anchor.lock();
-                    let (built, need) = compile_backend(&handle, problem, entry, *engine, knobs, &refuse)?;
-                    drop(handle);
-                    (built, need, Some(anchor))
-                }
-                DeviceCacheDomain::IsolatedContext(_) => {
-                    ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
-                    let handle = worker_handle.lock();
-                    let (built, need) = compile_backend(&handle, problem, entry, *engine, knobs, &refuse)?;
-                    drop(handle);
-                    (built, need, Some(Arc::clone(&worker_handle)))
-                }
-            },
+            ConvPin::Backend { engine, knobs } => {
+                ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
+                let handle = worker_handle.lock();
+                let (built, need) = compile_backend(&handle, problem, entry, *engine, knobs, &refuse)?;
+                drop(handle);
+                (built, need)
+            }
         };
-        let made = Arc::new(CompiledConv { engine: Some(engine), min_workspace, _anchor: anchor });
-        // Drop any duplicate outside CONV_PLANS lock so CompiledConv::drop never acquires anchor.lock() under CONV_PLANS.
+        let made =
+            Arc::new(CompiledConv { engine: Some(engine), min_workspace, _anchor: Arc::clone(&worker_handle) });
+        // Drop any duplicate outside CONV_PLANS lock so CompiledConv::drop never acquires worker_handle.lock() under CONV_PLANS.
         let existing = {
             let mut plans = CONV_PLANS.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(prev) = plans.get(&plan_key).and_then(Weak::upgrade) {
@@ -1655,8 +1668,10 @@ impl Conv {
 
     /// Whether this convolution and `other` share the same finalized cuDNN execution plan (or legacy descriptors).
     ///
-    /// Isomorphic convolutions across a device's primary context and all same-device [`crate::GreenContext`] SM partitions
-    /// share one compiled plan while keeping per-context cuDNN handles strictly isolated.
+    /// Isomorphic convolutions loaded in the **same** `CUcontext` (across stems, plans, and manifests) share one
+    /// compiled plan under that context's serialized cuDNN handle; convolutions loaded in different contexts
+    /// (including separate [`crate::GreenContext`] SM partitions) always hold strictly independent compiled plans
+    /// so concurrent `cudnnBackendExecute` calls never race on shared cuDNN plan state.
     pub fn shares_compiled_plan(&self, other: &Conv) -> bool {
         Arc::ptr_eq(&self.loaded.compiled, &other.loaded.compiled)
     }
@@ -1970,68 +1985,88 @@ mod tests {
     fn conv_plan_key_collides_across_stems_and_distinguishes_every_semantic_field() {
         let manifest = manifest_of("k7_dil.T646");
         let base_entry = manifest.conv_entry("k7_dil.T646", "sm_103").unwrap().clone();
-        let dev0 = DeviceCacheDomain::PrimaryVa { device_ordinal: 0 };
-        let base = ConvPlanKey::from_entry(dev0, &base_entry);
+        let base = ConvPlanKey::from_entry(CONTEXT, &base_entry);
 
-        // Differing stem and workspace_bytes MUST collide (workspace_bytes is checked per entry).
+        // Differing stem and workspace_bytes MUST collide within the same CUcontext (workspace_bytes is checked per entry).
         let mut other_stem = base_entry.clone();
         other_stem.stem = "block4_conv.T646".to_owned();
         other_stem.workspace_bytes = base_entry.workspace_bytes / 2;
-        assert_eq!(ConvPlanKey::from_entry(dev0, &other_stem), base);
+        assert_eq!(ConvPlanKey::from_entry(CONTEXT, &other_stem), base);
 
         let mut set = HashSet::new();
         assert!(set.insert(base.clone()));
-        assert!(!set.insert(ConvPlanKey::from_entry(dev0, &other_stem)));
+        assert!(!set.insert(ConvPlanKey::from_entry(CONTEXT, &other_stem)));
 
+        // Distinct CUcontexts (including separate GreenContexts on the same device) MUST NEVER collide.
         let mut variants: Vec<(&str, ConvPlanKey)> = vec![
-            (
-                "device_ordinal",
-                ConvPlanKey::from_entry(DeviceCacheDomain::PrimaryVa { device_ordinal: 1 }, &base_entry),
-            ),
-            ("isolated_ctx_a", ConvPlanKey::from_entry(DeviceCacheDomain::IsolatedContext(CONTEXT), &base_entry)),
-            ("isolated_ctx_b", ConvPlanKey::from_entry(DeviceCacheDomain::IsolatedContext(CONTEXT + 1), &base_entry)),
+            ("other_ctx_a", ConvPlanKey::from_entry(CONTEXT + 1, &base_entry)),
+            ("other_ctx_b", ConvPlanKey::from_entry(CONTEXT + 2, &base_entry)),
         ];
         let mut e = base_entry.clone();
         e.sm_count += 1;
-        variants.push(("sm_count", ConvPlanKey::from_entry(dev0, &e)));
+        variants.push(("sm_count", ConvPlanKey::from_entry(CONTEXT, &e)));
         let mut e = base_entry.clone();
         e.cudnn_version += 1;
-        variants.push(("cudnn_version", ConvPlanKey::from_entry(dev0, &e)));
+        variants.push(("cudnn_version", ConvPlanKey::from_entry(CONTEXT, &e)));
         let mut e = base_entry.clone();
         e.problem.dtype = DType::Bf16;
-        variants.push(("dtype", ConvPlanKey::from_entry(dev0, &e)));
+        variants.push(("dtype", ConvPlanKey::from_entry(CONTEXT, &e)));
         let mut e = base_entry.clone();
         e.problem.layout = ConvLayout::Nchw;
-        variants.push(("layout", ConvPlanKey::from_entry(dev0, &e)));
+        variants.push(("layout", ConvPlanKey::from_entry(CONTEXT, &e)));
         let mut e = base_entry.clone();
         e.problem.input[0] += 8;
-        variants.push(("input_shape", ConvPlanKey::from_entry(dev0, &e)));
+        variants.push(("input_shape", ConvPlanKey::from_entry(CONTEXT, &e)));
         let mut e = base_entry.clone();
         e.problem.k *= 2;
-        variants.push(("channels_k", ConvPlanKey::from_entry(dev0, &e)));
+        variants.push(("channels_k", ConvPlanKey::from_entry(CONTEXT, &e)));
         let mut e = base_entry.clone();
         e.problem.dilation[0] = 1;
-        variants.push(("dilation", ConvPlanKey::from_entry(dev0, &e)));
+        variants.push(("dilation", ConvPlanKey::from_entry(CONTEXT, &e)));
         let mut e = base_entry.clone();
         e.problem.math = ConvMath::Fma;
-        variants.push(("math", ConvPlanKey::from_entry(dev0, &e)));
+        variants.push(("math", ConvPlanKey::from_entry(CONTEXT, &e)));
         let mut e = base_entry.clone();
         e.pin = ConvPin::Legacy { algo: 0 };
-        variants.push(("pin_legacy_algo", ConvPlanKey::from_entry(dev0, &e)));
+        variants.push(("pin_legacy_algo", ConvPlanKey::from_entry(CONTEXT, &e)));
         let mut e = base_entry.clone();
         e.pin = ConvPin::Backend { engine: 0, knobs: vec![(2, 4)] };
-        variants.push(("pin_backend", ConvPlanKey::from_entry(dev0, &e)));
+        variants.push(("pin_backend", ConvPlanKey::from_entry(CONTEXT, &e)));
         let mut e = base_entry.clone();
         e.pin = ConvPin::Backend { engine: 0, knobs: vec![(2, 8)] };
-        variants.push(("pin_backend_knobs", ConvPlanKey::from_entry(dev0, &e)));
+        variants.push(("pin_backend_knobs", ConvPlanKey::from_entry(CONTEXT, &e)));
         let mut e = base_entry.clone();
         e.sm_count_target = Some(16);
-        variants.push(("sm_count_target", ConvPlanKey::from_entry(dev0, &e)));
+        variants.push(("sm_count_target", ConvPlanKey::from_entry(CONTEXT, &e)));
 
         for (label, key) in variants {
             assert_ne!(key, base, "ConvPlanKey collided when {label} differed");
             assert!(set.insert(key), "ConvPlanKey hash/eq collided in HashSet when {label} differed");
         }
+    }
+
+    #[test]
+    fn legacy_vet_key_shares_within_partition_and_separates_asymmetric_partitions() {
+        let manifest = manifest_of("k7_dil.T646");
+        let entry = manifest.conv_entry("k7_dil.T646", "sm_103").unwrap().clone();
+        let p16 = PartitionCacheDomain::PrimaryVa { device_ordinal: 0, effective_sm_count: 16 };
+        let p30 = PartitionCacheDomain::PrimaryVa { device_ordinal: 0, effective_sm_count: 30 };
+        let p14 = PartitionCacheDomain::PrimaryVa { device_ordinal: 0, effective_sm_count: 14 };
+        let iso = PartitionCacheDomain::IsolatedContext(CONTEXT);
+
+        let k_base = LegacyVetKey {
+            domain: p16,
+            sm_count: entry.sm_count,
+            cudnn_version: entry.cudnn_version,
+            problem: entry.problem.clone(),
+            algo: 1,
+        };
+        let k_same = LegacyVetKey { domain: p16, ..k_base.clone() };
+        assert_eq!(k_base, k_same);
+        assert_ne!(k_base, LegacyVetKey { domain: p30, ..k_base.clone() });
+        assert_ne!(k_base, LegacyVetKey { domain: p14, ..k_base.clone() });
+        assert_ne!(k_base, LegacyVetKey { domain: iso, ..k_base.clone() });
+        assert_ne!(k_base, LegacyVetKey { algo: 0, ..k_base.clone() });
     }
 
     #[test]

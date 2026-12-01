@@ -747,29 +747,6 @@ impl Drop for Current {
     }
 }
 
-/// Saves the calling thread's current CUDA context and restores it on drop if changed.
-pub(crate) struct SavedCurrent {
-    previous: Option<sys::CUcontext>,
-}
-
-impl SavedCurrent {
-    pub(crate) fn save() -> Result<Self> {
-        let previous = result::ctx::get_current().map_err(Error::driver("cuCtxGetCurrent"))?;
-        Ok(Self { previous })
-    }
-}
-
-impl Drop for SavedCurrent {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        if result::ctx::get_current().ok().flatten() != self.previous {
-            // SAFETY: `previous` was this thread's current context when `SavedCurrent` was created (or null when none was
-            // current); restoring it puts back what the thread had. Failures are ignored in a destructor.
-            let _ = unsafe { result::ctx::set_current(self.previous.unwrap_or(std::ptr::null_mut())) };
-        }
-    }
-}
-
 /// Refuse a launch of tensors made of cudarc slices on the raw stream `stream` while it is capturing.
 #[allow(unsafe_code)]
 fn refuse_capture_raw(stream: sys::CUstream, tensors: &[TensorArg<'_>]) -> Result<()> {

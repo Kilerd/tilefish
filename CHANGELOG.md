@@ -5,6 +5,13 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
+## Unreleased
+
+### Fixes
+
+- **Isolate cuDNN execution plans per `CUcontext` (`crates/tilefish/src/conv.rs`)**: Reverted `CONV_PLANS` from device-wide (`DeviceCacheDomain`) back to strictly per-`CUcontext` (`cu_ctx`) so each `GreenContext` / `CUcontext` finalizes and owns its own cuDNN execution plan (`CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR`) and legacy descriptors under its own `cudnnHandle_t`. Sharing a single finalized backend execution plan across multiple `cudnnHandle_t`s triggers a silent data race inside cuDNN 9.x `cudnnBackendExecute` under concurrent multi-worker execution (producing all-zero outputs while still returning `CUDNN_STATUS_SUCCESS`). Safe pure-metadata cross-`GreenContext` caching remains active for CUDA 12 `CUlibrary` modules, cuBLASLt `VETTED_ALGOS`, legacy cuDNN vetting (`VETTED_LEGACY_CONVS`), and SM-partition-scoped GEMM/convolution canary results.
+- **Conservative fallback on unknown SM partition (`crates/tilefish/src/ffi/green.rs`)**: `partition_cache_domain` now falls back to `PartitionCacheDomain::IsolatedContext` whenever `cuCtxGetDevResource(..., CU_DEV_RESOURCE_TYPE_SM)` is unavailable or returns an error/zero SM count, rather than falling back to `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`, preventing asymmetric SM partitions from ever sharing partition-scoped caches.
+
 ## tilefish 0.0.22 (2026-12-01)
 
 Unified PyPI and crates.io release (`0.0.22`), verified end-to-end on real **NVIDIA H200 (`sm_90`, 132 SMs)** across multiple disjoint `GreenContext`s with CUDA 13.0 and cuDNN 9.15. Manifest schema 3, plan schema 1 (`tilefish.plan.v1`), and lock schema (`tilefish.lock.v3`, `COMPILER_RECIPE = 2`) remain 100% backward-compatible.
