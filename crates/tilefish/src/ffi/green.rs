@@ -361,6 +361,7 @@ pub(crate) enum PartitionCacheDomain {
 
 impl PartitionCacheDomain {
     /// Downgrade this partition-scoped domain to its corresponding device-scoped domain.
+    #[cfg(test)]
     pub(crate) fn device_domain(self) -> DeviceCacheDomain {
         match self {
             Self::PrimaryVa { device_ordinal, .. } => DeviceCacheDomain::PrimaryVa { device_ordinal },
@@ -369,13 +370,14 @@ impl PartitionCacheDomain {
     }
 }
 
-/// Query the effective SM count available to `ctx`.
+/// Query the effective SM count available to `ctx` via `cuCtxGetDevResource(..., CU_DEV_RESOURCE_TYPE_SM)`.
 ///
-/// Uses `cuCtxGetDevResource(cu_ctx, &res, CU_DEV_RESOURCE_TYPE_SM)` on CUDA 12.4+ drivers (which returns
-/// exact partition SM counts for `GreenContext`s and the full device SM count for the primary context),
-/// falling back to `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT` if the driver does not support the query.
+/// Returns `Some(sms)` only when CUDA 12.4+ reports an explicit non-zero SM count for `ctx` (exact partition
+/// SM counts for `GreenContext`s and the full device SM count for the primary context). Returns `None` when the
+/// driver does not support the query or the call fails, so callers conservatively fall back to per-context
+/// isolation rather than risking conflating an SM partition with the whole device.
 #[allow(unsafe_code)]
-pub(crate) fn context_sm_count(ctx: &CudaContext) -> Result<u64> {
+pub(crate) fn context_sm_count(ctx: &CudaContext) -> Option<u64> {
     if crate::ffi::driver_version().is_ok_and(|v| crate::ffi::require_driver(v).is_ok()) {
         // SAFETY: `CUdevResource` is a plain C struct; zero-initialization is valid before `cuCtxGetDevResource`.
         let mut res: sys::CUdevResource = unsafe { std::mem::zeroed() };
@@ -387,14 +389,11 @@ pub(crate) fn context_sm_count(ctx: &CudaContext) -> Result<u64> {
             // SAFETY: `cuCtxGetDevResource` succeeded with `CU_DEV_RESOURCE_TYPE_SM`, populating the `sm` union member.
             let sms = unsafe { res.__bindgen_anon_1.sm.smCount };
             if sms > 0 {
-                return Ok(u64::from(sms));
+                return Some(u64::from(sms));
             }
         }
     }
-    let sms = ctx
-        .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
-        .map_err(Error::driver("cuDeviceGetAttribute(MULTIPROCESSOR_COUNT)"))?;
-    Ok(u64::try_from(sms).unwrap_or(0))
+    None
 }
 
 pub(crate) fn device_cache_domain_for(device_ordinal: i32, cu_ctx: usize) -> DeviceCacheDomain {
@@ -413,29 +412,23 @@ pub(crate) fn device_cache_domain(ctx: &CudaContext) -> DeviceCacheDomain {
 pub(crate) fn partition_cache_domain_for(
     device_ordinal: i32,
     cu_ctx: usize,
-    effective_sm_count: impl FnOnce() -> Result<u64>,
-) -> Result<PartitionCacheDomain> {
-    if is_primary_va_context(device_ordinal, cu_ctx) {
-        Ok(PartitionCacheDomain::PrimaryVa { device_ordinal, effective_sm_count: effective_sm_count()? })
+    effective_sm_count: impl FnOnce() -> Option<u64>,
+) -> PartitionCacheDomain {
+    if is_primary_va_context(device_ordinal, cu_ctx)
+        && let Some(sms) = effective_sm_count().filter(|&n| n > 0)
+    {
+        PartitionCacheDomain::PrimaryVa { device_ordinal, effective_sm_count: sms }
     } else {
-        Ok(PartitionCacheDomain::IsolatedContext(cu_ctx))
+        PartitionCacheDomain::IsolatedContext(cu_ctx)
     }
 }
 
 /// Resolve the SM-partition-level cache sharing domain for `ctx`.
-pub(crate) fn partition_cache_domain(ctx: &CudaContext) -> Result<PartitionCacheDomain> {
-    partition_cache_domain_for(ctx.ordinal() as i32, ctx.cu_ctx() as usize, || context_sm_count(ctx))
-}
-
-/// Retain the CUDA primary context for `device_ordinal`.
 ///
-/// Used to anchor context-independent shared cuDNN execution plans without coupling their lifetime to any
-/// transient [`crate::GreenContext`]. Note that `CudaContext::new` binds the retained primary context to the
-/// calling thread, so callers should guard their thread's current context with [`crate::ffi::SavedCurrent`].
-pub(crate) fn primary_context(device_ordinal: i32) -> Result<Arc<CudaContext>> {
-    let ordinal = usize::try_from(device_ordinal)
-        .map_err(|_| Error::Unsupported(format!("device ordinal {device_ordinal} is negative")))?;
-    CudaContext::new(ordinal).map_err(Error::driver("cuDevicePrimaryCtxRetain"))
+/// Falls back to [`PartitionCacheDomain::IsolatedContext`] whenever `ctx` is not in the device's primary/green
+/// virtual address space or its effective SM count cannot be determined via `cuCtxGetDevResource`.
+pub(crate) fn partition_cache_domain(ctx: &CudaContext) -> Result<PartitionCacheDomain> {
+    Ok(partition_cache_domain_for(ctx.ordinal() as i32, ctx.cu_ctx() as usize, || context_sm_count(ctx)))
 }
 
 #[cfg(test)]
@@ -512,15 +505,22 @@ mod tests {
         register_test_green_ctx(g0_48, 0);
         register_test_green_ctx(g1_32, 1);
 
-        let p0_32_a = partition_cache_domain_for(0, g0_32_a, || Ok(32)).unwrap();
-        let p0_32_b = partition_cache_domain_for(0, g0_32_b, || Ok(32)).unwrap();
-        let p0_48 = partition_cache_domain_for(0, g0_48, || Ok(48)).unwrap();
-        let p1_32 = partition_cache_domain_for(1, g1_32, || Ok(32)).unwrap();
+        let p0_32_a = partition_cache_domain_for(0, g0_32_a, || Some(32));
+        let p0_32_b = partition_cache_domain_for(0, g0_32_b, || Some(32));
+        let p0_48 = partition_cache_domain_for(0, g0_48, || Some(48));
+        let p1_32 = partition_cache_domain_for(1, g1_32, || Some(32));
+        // When effective SM count cannot be queried (None or 0), conservatively isolate the context so
+        // asymmetric SM partitions can never collide with each other or with the full device.
+        let p0_unknown_a = partition_cache_domain_for(0, g0_32_a, || None);
+        let p0_unknown_b = partition_cache_domain_for(0, g0_32_b, || Some(0));
+        assert_eq!(p0_unknown_a, PartitionCacheDomain::IsolatedContext(g0_32_a));
+        assert_eq!(p0_unknown_b, PartitionCacheDomain::IsolatedContext(g0_32_b));
+        assert_ne!(p0_unknown_a, p0_unknown_b);
+        assert_ne!(p0_unknown_a, p0_32_a);
         // Isolated legacy context does not even invoke the SM count query closure.
         let p_legacy = partition_cache_domain_for(0, legacy, || {
-            Err(Error::Unsupported("should not be called for isolated context".to_owned()))
-        })
-        .unwrap();
+            panic!("should not be called for isolated context")
+        });
 
         // Same device + same effective_sm_count collide.
         assert_eq!(p0_32_a, PartitionCacheDomain::PrimaryVa { device_ordinal: 0, effective_sm_count: 32 });
