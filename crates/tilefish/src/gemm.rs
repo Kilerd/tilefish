@@ -35,6 +35,7 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use crate::canary::{CanaryBatchContext, CanarySizes};
 use crate::error::{Error, PreconditionKind, Result};
 use crate::ffi::cublaslt::{self, Algo, AlgoConfig, Handle, Problem, ScalePointers};
+use crate::ffi::green::PartitionCacheDomain;
 use crate::kernel::Arch;
 use crate::library::{
     GemmEpilogue, GemmForm, GemmLayout, LibraryEntry, LibraryImpl, MatmulCanary, MatmulContract, ScaleMode,
@@ -108,11 +109,12 @@ fn shared_handle(ctx: &Arc<CudaContext>) -> Result<Arc<SharedCublasLtHandle>> {
     Ok(shared)
 }
 
-/// Semantic key for caching `vet()` + `cublasLtMatmulAlgoCheck()` workspace results across isomorphic GEMM stems.
+/// Semantic key for caching `vet()` + `cublasLtMatmulAlgoCheck()` workspace results across isomorphic GEMM stems
+/// and same-partition primary/green contexts.
 /// Intentionally omits `stem` and `workspace_bytes` (each entry independently checks `required <= entry.workspace_bytes`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct VetKey {
-    pub cu_ctx: usize,
+    pub domain: PartitionCacheDomain,
     pub sm_count: u64,
     pub cublaslt_version: u64,
     pub m: u64,
@@ -127,9 +129,9 @@ pub(crate) struct VetKey {
 }
 
 impl VetKey {
-    pub(crate) fn from_entry(cu_ctx: usize, entry: &LibraryEntry) -> Self {
+    pub(crate) fn from_entry(domain: PartitionCacheDomain, entry: &LibraryEntry) -> Self {
         Self {
-            cu_ctx,
+            domain,
             sm_count: entry.sm_count,
             cublaslt_version: entry.cublaslt_version,
             m: entry.m,
@@ -185,11 +187,11 @@ fn intern_static_problem(key: StaticProblemKey, created: Option<Problem>) -> Res
     Ok(arc)
 }
 
-/// Semantic key for deduplicating verified cuBLASLt matmul canaries across isomorphic stems.
+/// Semantic key for deduplicating verified cuBLASLt matmul canaries across isomorphic stems and same-partition contexts.
 /// Intentionally omits `stem`; includes the expected `digest` so a tampered digest always misses and fails.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct GemmCanaryKey {
-    pub cu_ctx: usize,
+    pub domain: PartitionCacheDomain,
     pub sm_count: u64,
     pub cublaslt_version: u64,
     pub m: u64,
@@ -206,9 +208,9 @@ pub(crate) struct GemmCanaryKey {
 
 impl GemmCanaryKey {
     #[cfg(test)]
-    pub(crate) fn from_entry(cu_ctx: usize, entry: &LibraryEntry, canary: &MatmulCanary) -> Self {
+    pub(crate) fn from_entry(domain: PartitionCacheDomain, entry: &LibraryEntry, canary: &MatmulCanary) -> Self {
         Self {
-            cu_ctx,
+            domain,
             sm_count: entry.sm_count,
             cublaslt_version: entry.cublaslt_version,
             m: entry.m,
@@ -260,6 +262,7 @@ pub(crate) struct LoadedGemm {
     static_problem: Option<Arc<Problem>>,
     handle: Arc<SharedCublasLtHandle>,
     context: Arc<CudaContext>,
+    partition_domain: PartitionCacheDomain,
     device: DeviceInfo,
     algo: Algo,
     /// What the library says the algorithm needs for the problem.
@@ -541,13 +544,19 @@ impl Manifest {
             )));
         }
         let key = (index, ctx.cu_ctx() as usize);
-        let mut cache = self.gemms.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(gemm) = cache.get(&key).and_then(CachedGemm::upgrade) {
-            return Ok(gemm);
+        {
+            let cache = self.gemms.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(gemm) = cache.get(&key).and_then(CachedGemm::upgrade) {
+                return Ok(gemm);
+            }
         }
         let plan = Plan::for_library(entry)?;
         let loaded = load(entry, ctx)?;
         let gemm = Gemm { loaded: Arc::new(loaded), plan: Arc::new(plan) };
+        let mut cache = self.gemms.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = cache.get(&key).and_then(CachedGemm::upgrade) {
+            return Ok(existing);
+        }
         cache.insert(key, CachedGemm::of(&gemm));
         Ok(gemm)
     }
@@ -614,6 +623,15 @@ fn sm_count_matches(stem: &str, arch: &str, pinned: u64, device: u64) -> Result<
 }
 
 pub(crate) fn load_without_canary(entry: &LibraryEntry, ctx: &Arc<CudaContext>) -> Result<LoadedGemm> {
+    let partition_domain = crate::ffi::green::partition_cache_domain(ctx)?;
+    load_without_canary_in_domain(entry, ctx, partition_domain)
+}
+
+pub(crate) fn load_without_canary_in_domain(
+    entry: &LibraryEntry,
+    ctx: &Arc<CudaContext>,
+    partition_domain: PartitionCacheDomain,
+) -> Result<LoadedGemm> {
     let who = format!("'{}' ({})", entry.stem, entry.arch);
     let sm_count = ctx
         .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
@@ -639,7 +657,7 @@ pub(crate) fn load_without_canary(entry: &LibraryEntry, ctx: &Arc<CudaContext>) 
     let form = entry.form();
     let cu_ctx = ctx.cu_ctx() as usize;
     let is_static_problem = !entry.has_bias() && entry.scale_mode.is_none();
-    let vet_key = VetKey::from_entry(cu_ctx, entry);
+    let vet_key = VetKey::from_entry(partition_domain, entry);
     let cached_workspace = VETTED_ALGOS.lock().unwrap_or_else(|p| p.into_inner()).get(&vet_key).copied();
     let (required, created_static_problem) = if let Some(ws) = cached_workspace {
         (ws, None)
@@ -688,6 +706,7 @@ pub(crate) fn load_without_canary(entry: &LibraryEntry, ctx: &Arc<CudaContext>) 
         static_problem,
         handle,
         context: Arc::clone(ctx),
+        partition_domain,
         device: DeviceInfo {
             ordinal: ctx.ordinal() as i32,
             context: Some(cu_ctx),
@@ -743,7 +762,7 @@ impl LoadedGemm {
 
     pub(crate) fn canary_key(&self, canary: &MatmulCanary) -> GemmCanaryKey {
         GemmCanaryKey {
-            cu_ctx: self.context.cu_ctx() as usize,
+            domain: self.partition_domain,
             sm_count: self.sm_count,
             cublaslt_version: self.cublaslt_version,
             m: self.m,
@@ -2122,64 +2141,81 @@ mod tests {
     fn vet_key_collides_across_stems_and_distinguishes_every_semantic_field() {
         let manifest = matmul_manifest(GemmEpilogue::ReluBias, 1);
         let base_entry = manifest.library_entry("mm", "sm_103").unwrap().clone();
-        let base = VetKey::from_entry(CONTEXT, &base_entry);
+        let part0_32 = PartitionCacheDomain::PrimaryVa { device_ordinal: 0, effective_sm_count: 32 };
+        let base = VetKey::from_entry(part0_32, &base_entry);
 
         // Differing stem and workspace_bytes MUST collide (workspace_bytes is checked per entry).
         let mut other_stem = base_entry.clone();
         other_stem.stem = "layer17_proj.M32".to_owned();
         other_stem.workspace_bytes = base_entry.workspace_bytes / 2;
-        assert_eq!(VetKey::from_entry(CONTEXT, &other_stem), base);
+        assert_eq!(VetKey::from_entry(part0_32, &other_stem), base);
 
         let mut set = HashSet::new();
         assert!(set.insert(base.clone()));
-        assert!(!set.insert(VetKey::from_entry(CONTEXT, &other_stem)));
+        assert!(!set.insert(VetKey::from_entry(part0_32, &other_stem)));
 
         // Every semantic field MUST NOT collide.
-        let mut variants: Vec<(&str, VetKey)> = Vec::new();
-        variants.push(("cu_ctx", VetKey::from_entry(CONTEXT + 1, &base_entry)));
+        let mut variants: Vec<(&str, VetKey)> = vec![
+            (
+                "effective_sm_count",
+                VetKey::from_entry(
+                    PartitionCacheDomain::PrimaryVa { device_ordinal: 0, effective_sm_count: 48 },
+                    &base_entry,
+                ),
+            ),
+            (
+                "device_ordinal",
+                VetKey::from_entry(
+                    PartitionCacheDomain::PrimaryVa { device_ordinal: 1, effective_sm_count: 32 },
+                    &base_entry,
+                ),
+            ),
+            ("isolated_ctx_a", VetKey::from_entry(PartitionCacheDomain::IsolatedContext(CONTEXT), &base_entry)),
+            ("isolated_ctx_b", VetKey::from_entry(PartitionCacheDomain::IsolatedContext(CONTEXT + 1), &base_entry)),
+        ];
         let mut e = base_entry.clone();
         e.sm_count += 1;
-        variants.push(("sm_count", VetKey::from_entry(CONTEXT, &e)));
+        variants.push(("sm_count", VetKey::from_entry(part0_32, &e)));
         let mut e = base_entry.clone();
         e.cublaslt_version += 1;
-        variants.push(("cublaslt_version", VetKey::from_entry(CONTEXT, &e)));
+        variants.push(("cublaslt_version", VetKey::from_entry(part0_32, &e)));
         let mut e = base_entry.clone();
         e.m += 16;
-        variants.push(("m", VetKey::from_entry(CONTEXT, &e)));
+        variants.push(("m", VetKey::from_entry(part0_32, &e)));
         let mut e = base_entry.clone();
         e.n += 16;
-        variants.push(("n", VetKey::from_entry(CONTEXT, &e)));
+        variants.push(("n", VetKey::from_entry(part0_32, &e)));
         let mut e = base_entry.clone();
         e.k += 16;
-        variants.push(("k", VetKey::from_entry(CONTEXT, &e)));
+        variants.push(("k", VetKey::from_entry(part0_32, &e)));
         let mut e = base_entry.clone();
         e.dtype = DType::F16;
         e.elem_format = DType::F16.format();
-        variants.push(("dtype", VetKey::from_entry(CONTEXT, &e)));
+        variants.push(("dtype", VetKey::from_entry(part0_32, &e)));
         let mut e = base_entry.clone();
         e.out_dtype = DType::F32;
-        variants.push(("out_dtype", VetKey::from_entry(CONTEXT, &e)));
+        variants.push(("out_dtype", VetKey::from_entry(part0_32, &e)));
         let mut e = base_entry.clone();
         e.layout = GemmLayout::Nn;
-        variants.push(("layout", VetKey::from_entry(CONTEXT, &e)));
+        variants.push(("layout", VetKey::from_entry(part0_32, &e)));
         let mut e = base_entry.clone();
         e.scale_mode = Some(ScaleMode::Scalar32f);
-        variants.push(("scale_mode", VetKey::from_entry(CONTEXT, &e)));
+        variants.push(("scale_mode", VetKey::from_entry(part0_32, &e)));
         let mut e = base_entry.clone();
         e.epilogue = GemmEpilogue::Bias;
-        variants.push(("epilogue", VetKey::from_entry(CONTEXT, &e)));
+        variants.push(("epilogue", VetKey::from_entry(part0_32, &e)));
         let mut e = base_entry.clone();
         e.beta = 0;
-        variants.push(("has_c", VetKey::from_entry(CONTEXT, &e)));
+        variants.push(("has_c", VetKey::from_entry(part0_32, &e)));
         let mut e = base_entry.clone();
         e.allow_bf16_reduction = true;
-        variants.push(("allow_output_reduction", VetKey::from_entry(CONTEXT, &e)));
+        variants.push(("allow_output_reduction", VetKey::from_entry(part0_32, &e)));
         let mut e = base_entry.clone();
         e.sm_count_target = Some(16);
-        variants.push(("sm_count_target", VetKey::from_entry(CONTEXT, &e)));
+        variants.push(("sm_count_target", VetKey::from_entry(part0_32, &e)));
         let mut e = base_entry.clone();
         e.algo[0] ^= 0xff;
-        variants.push(("algo_bytes", VetKey::from_entry(CONTEXT, &e)));
+        variants.push(("algo_bytes", VetKey::from_entry(part0_32, &e)));
 
         for (label, key) in variants {
             assert_ne!(key, base, "VetKey collided when {label} differed");
@@ -2192,62 +2228,91 @@ mod tests {
         let manifest = matmul_manifest(GemmEpilogue::Bias, 1);
         let base_entry = manifest.library_entry("mm", "sm_103").unwrap().clone();
         let base_canary = base_entry.canary.clone().unwrap();
-        let base = GemmCanaryKey::from_entry(CONTEXT, &base_entry, &base_canary);
+        let part0_32 = PartitionCacheDomain::PrimaryVa { device_ordinal: 0, effective_sm_count: 32 };
+        let base = GemmCanaryKey::from_entry(part0_32, &base_entry, &base_canary);
 
-        // Differing stem MUST collide.
+        // Differing stem MUST collide within the same partition domain.
         let mut other_stem = base_entry.clone();
         other_stem.stem = "layer9_ffn.M32".to_owned();
-        assert_eq!(GemmCanaryKey::from_entry(CONTEXT, &other_stem, &base_canary), base);
+        assert_eq!(GemmCanaryKey::from_entry(part0_32, &other_stem, &base_canary), base);
 
         let mut set = HashSet::new();
         assert!(set.insert(base.clone()));
-        assert!(!set.insert(GemmCanaryKey::from_entry(CONTEXT, &other_stem, &base_canary)));
+        assert!(!set.insert(GemmCanaryKey::from_entry(part0_32, &other_stem, &base_canary)));
 
-        let mut variants: Vec<(&str, GemmCanaryKey)> = Vec::new();
-        variants.push(("cu_ctx", GemmCanaryKey::from_entry(CONTEXT + 1, &base_entry, &base_canary)));
+        let mut variants: Vec<(&str, GemmCanaryKey)> = vec![
+            (
+                "effective_sm_count",
+                GemmCanaryKey::from_entry(
+                    PartitionCacheDomain::PrimaryVa { device_ordinal: 0, effective_sm_count: 48 },
+                    &base_entry,
+                    &base_canary,
+                ),
+            ),
+            (
+                "device_ordinal",
+                GemmCanaryKey::from_entry(
+                    PartitionCacheDomain::PrimaryVa { device_ordinal: 1, effective_sm_count: 32 },
+                    &base_entry,
+                    &base_canary,
+                ),
+            ),
+            (
+                "isolated_ctx_a",
+                GemmCanaryKey::from_entry(PartitionCacheDomain::IsolatedContext(CONTEXT), &base_entry, &base_canary),
+            ),
+            (
+                "isolated_ctx_b",
+                GemmCanaryKey::from_entry(
+                    PartitionCacheDomain::IsolatedContext(CONTEXT + 1),
+                    &base_entry,
+                    &base_canary,
+                ),
+            ),
+        ];
         let mut e = base_entry.clone();
         e.sm_count += 1;
-        variants.push(("sm_count", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        variants.push(("sm_count", GemmCanaryKey::from_entry(part0_32, &e, &base_canary)));
         let mut e = base_entry.clone();
         e.cublaslt_version += 1;
-        variants.push(("cublaslt_version", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        variants.push(("cublaslt_version", GemmCanaryKey::from_entry(part0_32, &e, &base_canary)));
         let mut e = base_entry.clone();
         e.m += 16;
-        variants.push(("m", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        variants.push(("m", GemmCanaryKey::from_entry(part0_32, &e, &base_canary)));
         let mut e = base_entry.clone();
         e.n += 16;
-        variants.push(("n", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        variants.push(("n", GemmCanaryKey::from_entry(part0_32, &e, &base_canary)));
         let mut e = base_entry.clone();
         e.k += 16;
-        variants.push(("k", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        variants.push(("k", GemmCanaryKey::from_entry(part0_32, &e, &base_canary)));
         let mut e = base_entry.clone();
         e.dtype = DType::F16;
         e.elem_format = DType::F16.format();
-        variants.push(("dtype", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        variants.push(("dtype", GemmCanaryKey::from_entry(part0_32, &e, &base_canary)));
         let mut e = base_entry.clone();
         e.out_dtype = DType::F32;
-        variants.push(("out_dtype", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        variants.push(("out_dtype", GemmCanaryKey::from_entry(part0_32, &e, &base_canary)));
         let mut e = base_entry.clone();
         e.layout = GemmLayout::Nt;
-        variants.push(("layout", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        variants.push(("layout", GemmCanaryKey::from_entry(part0_32, &e, &base_canary)));
         let mut e = base_entry.clone();
         e.epilogue = GemmEpilogue::ReluBias;
-        variants.push(("epilogue", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        variants.push(("epilogue", GemmCanaryKey::from_entry(part0_32, &e, &base_canary)));
         let mut e = base_entry.clone();
         e.beta = 0;
-        variants.push(("has_c", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        variants.push(("has_c", GemmCanaryKey::from_entry(part0_32, &e, &base_canary)));
         let mut e = base_entry.clone();
         e.sm_count_target = Some(8);
-        variants.push(("sm_count_target", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        variants.push(("sm_count_target", GemmCanaryKey::from_entry(part0_32, &e, &base_canary)));
         let mut e = base_entry.clone();
         e.algo[63] ^= 1;
-        variants.push(("algo_bytes", GemmCanaryKey::from_entry(CONTEXT, &e, &base_canary)));
+        variants.push(("algo_bytes", GemmCanaryKey::from_entry(part0_32, &e, &base_canary)));
         let mut c = base_canary.clone();
         c.seed += 1;
-        variants.push(("seed", GemmCanaryKey::from_entry(CONTEXT, &base_entry, &c)));
+        variants.push(("seed", GemmCanaryKey::from_entry(part0_32, &base_entry, &c)));
         let mut c = base_canary.clone();
         c.out_digest = "fedcba9876543210".repeat(2);
-        variants.push(("digest", GemmCanaryKey::from_entry(CONTEXT, &base_entry, &c)));
+        variants.push(("digest", GemmCanaryKey::from_entry(part0_32, &base_entry, &c)));
 
         for (label, key) in variants {
             assert_ne!(key, base, "GemmCanaryKey collided when {label} differed");
