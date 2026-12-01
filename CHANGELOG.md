@@ -5,7 +5,9 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
-## Unreleased
+## tilefish 0.0.22 (2026-12-01)
+
+Unified PyPI and crates.io release (`0.0.22`), verified end-to-end on real **NVIDIA H200 (`sm_90`, 132 SMs)** across multiple disjoint `GreenContext`s with CUDA 13.0 and cuDNN 9.15. Manifest schema 3, plan schema 1 (`tilefish.plan.v1`), and lock schema (`tilefish.lock.v3`, `COMPILER_RECIPE = 2`) remain 100% backward-compatible.
 
 ### Cross-`GreenContext` Same-Device Cache Sharing
 
