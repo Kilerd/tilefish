@@ -62,6 +62,7 @@ _kernels: "dict[tuple[Any, ...], Any]" = {}
 _gemms: "dict[tuple[Any, ...], Any]" = {}
 _convs: "dict[tuple[Any, ...], Any]" = {}
 _workspaces: "dict[tuple[int, str], Any]" = {}
+_workspace_streams: "dict[tuple[int, str], int]" = {}
 
 
 def clear_caches() -> None:
@@ -71,6 +72,7 @@ def clear_caches() -> None:
         _gemms.clear()
         _convs.clear()
         _workspaces.clear()
+        _workspace_streams.clear()
         _contexts.clear()
 
 
@@ -215,16 +217,48 @@ def context_for(device_index: int) -> Any:
     return ctx
 
 
-def _workspace_tensor(torch: Any, device_index: int, kind: str, nbytes: int) -> Any:
-    """Cached 256-byte-aligned `uint8` CUDA tensor of at least ``max(nbytes, 1)`` bytes."""
+def _workspace_tensor(
+    torch: Any,
+    device_index: int,
+    kind: str,
+    nbytes: int,
+    *,
+    launch_stream: Any = None,
+) -> Any:
+    """Cached 256-byte-aligned `uint8` CUDA tensor of at least ``max(nbytes, 1)`` bytes.
+
+    New or grown buffers are allocated on the launching stream so PyTorch's caching allocator cannot hand
+    out a freed block that is still in flight on another stream. Whenever a launch uses a stream other than
+    the cached buffer's allocation stream (or the per-thread default stream handle ``0x2``), ``record_stream``
+    is called so the allocator defers block reuse until that stream finishes.
+    """
     want = max(int(nbytes), 1)
     key = (device_index, kind)
-    with _lock:
-        buf = _workspaces.get(key)
-    if buf is None or int(buf.numel()) < want:
-        buf = torch.empty(want, dtype=torch.uint8, device=f"cuda:{device_index}")
+    with torch.cuda.device(device_index):
+        cur_stream = torch.cuda.current_stream(device_index)
+        eff_stream = launch_stream if launch_stream is not None else cur_stream
+        eff_stream_id = int(eff_stream.cuda_stream)
         with _lock:
-            _workspaces[key] = buf
+            buf = _workspaces.get(key)
+            alloc_stream = _workspace_streams.get(key)
+        if buf is None or int(buf.numel()) < want:
+            if eff_stream_id != int(cur_stream.cuda_stream):
+                with torch.cuda.stream(eff_stream):
+                    new_buf = torch.empty(want, dtype=torch.uint8, device=f"cuda:{device_index}")
+            else:
+                new_buf = torch.empty(want, dtype=torch.uint8, device=f"cuda:{device_index}")
+            with _lock:
+                cur = _workspaces.get(key)
+                if cur is None or int(cur.numel()) < want:
+                    _workspaces[key] = new_buf
+                    _workspace_streams[key] = eff_stream_id
+                    buf = new_buf
+                    alloc_stream = eff_stream_id
+                else:
+                    buf = cur
+                    alloc_stream = _workspace_streams.get(key)
+        if eff_stream_id != alloc_stream or eff_stream_id == 2:
+            buf.record_stream(eff_stream)
     return buf
 
 
@@ -424,19 +458,19 @@ def replay_kernel(
     arch = built.arch
     nk = load_kernel(manifest, prep.spec.op, prep.spec.buckets, arch, device_index)
     names = nk.tensor_names
-    tensors: "list[Any]" = []
-    for name in names:
-        if name == "global_scratch":
-            need = _scratch_bytes_for_kernel(torch, built, prep.grid, device_index)
-            tensors.append(_workspace_tensor(torch, device_index, "kernel_scratch", need))
-        else:
-            tensors.append(prep.tensors[name])
-
     given_dict = {a.name: int(prep.scalars[a.name]) for a in prep.spec.args if a.kind == "given"}
     given = given_dict if given_dict else None
 
     with torch.cuda.device(device_index):
-        stream = int(torch.cuda.current_stream(device_index).cuda_stream)
+        cur_stream = torch.cuda.current_stream(device_index)
+        stream = int(cur_stream.cuda_stream)
+        tensors: "list[Any]" = []
+        for name in names:
+            if name == "global_scratch":
+                need = _scratch_bytes_for_kernel(torch, built, prep.grid, device_index)
+                tensors.append(_workspace_tensor(torch, device_index, "kernel_scratch", need, launch_stream=cur_stream))
+            else:
+                tensors.append(prep.tensors[name])
         if probes is not None and built.instrument is not None:
             ctx = context_for(device_index)
             nbytes = nk.probe_bytes(tensors, given=given)
@@ -469,13 +503,14 @@ def replay_gemm(
     arch = f"sm_{cap[0] * 10 + cap[1]}"
     ng = load_gemm(manifest, spec.op, spec.buckets, arch, device_index)
     ws_bytes = max(int(ng.workspace_required), int(ng.workspace_bytes), 1)
-    ws = _workspace_tensor(torch, device_index, "gemm", ws_bytes)
     tensors = [call_tensors[p.name] for p in spec.op_params] if hasattr(spec, "op_params") else _gemm_tensor_list(spec, call_tensors, out)
     if tensors[-1] is not out:
         tensors.append(out)
-    tensors.append(ws)
     with torch.cuda.device(device_index):
-        stream = int(torch.cuda.current_stream(device_index).cuda_stream)
+        cur_stream = torch.cuda.current_stream(device_index)
+        ws = _workspace_tensor(torch, device_index, "gemm", ws_bytes, launch_stream=cur_stream)
+        tensors.append(ws)
+        stream = int(cur_stream.cuda_stream)
         ng.launch(stream, tensors)
 
 
@@ -509,10 +544,11 @@ def replay_conv(
     arch = f"sm_{cap[0] * 10 + cap[1]}"
     nc = load_conv(manifest, spec.op, spec.buckets, arch, device_index)
     ws_bytes = max(int(nc.workspace_required), int(nc.workspace_bytes), 1)
-    ws = _workspace_tensor(torch, device_index, "conv", ws_bytes)
-    tensors = [call_tensors["x"], call_tensors["w"], out, ws]
     with torch.cuda.device(device_index):
-        stream = int(torch.cuda.current_stream(device_index).cuda_stream)
+        cur_stream = torch.cuda.current_stream(device_index)
+        ws = _workspace_tensor(torch, device_index, "conv", ws_bytes, launch_stream=cur_stream)
+        tensors = [call_tensors["x"], call_tensors["w"], out, ws]
+        stream = int(cur_stream.cuda_stream)
         nc.launch(stream, tensors)
 
 

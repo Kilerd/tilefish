@@ -186,10 +186,6 @@ impl NativeManifest {
         let _ = arch;
         require_driver(py)?;
         let _keep = KeepCurrent::new(py)?;
-        ctx.inner
-            .ctx
-            .bind_to_thread()
-            .map_err(|e| to_py_err(py, tilefish::Error::Driver { call: "cuCtxSetCurrent", source: e }))?;
         let refs: Vec<&str> = stems.iter().map(String::as_str).collect();
         let inner = self.inner.preload_library_entries_retained(&ctx.inner.ctx, &refs).map_err(|e| to_py_err(py, e))?;
         Ok(NativePreloadedEntries { inner })
@@ -207,10 +203,6 @@ impl NativeManifest {
     ) -> PyResult<NativeKernel> {
         require_driver(py)?;
         let _keep = KeepCurrent::new(py)?;
-        ctx.inner
-            .ctx
-            .bind_to_thread()
-            .map_err(|e| to_py_err(py, tilefish::Error::Driver { call: "cuCtxSetCurrent", source: e }))?;
         let b = extract_buckets(buckets)?;
         let b_refs: Vec<(&str, u64)> = b.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         let arch = resolve_arch(py, arch, &ctx.inner)?;
@@ -230,10 +222,6 @@ impl NativeManifest {
     ) -> PyResult<NativeGemm> {
         require_driver(py)?;
         let _keep = KeepCurrent::new(py)?;
-        ctx.inner
-            .ctx
-            .bind_to_thread()
-            .map_err(|e| to_py_err(py, tilefish::Error::Driver { call: "cuCtxSetCurrent", source: e }))?;
         let b = extract_buckets(buckets)?;
         let b_refs: Vec<(&str, u64)> = b.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         let arch = resolve_arch(py, arch, &ctx.inner)?;
@@ -253,10 +241,6 @@ impl NativeManifest {
     ) -> PyResult<NativeConv> {
         require_driver(py)?;
         let _keep = KeepCurrent::new(py)?;
-        ctx.inner
-            .ctx
-            .bind_to_thread()
-            .map_err(|e| to_py_err(py, tilefish::Error::Driver { call: "cuCtxSetCurrent", source: e }))?;
         let b = extract_buckets(buckets)?;
         let b_refs: Vec<(&str, u64)> = b.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         let arch = resolve_arch(py, arch, &ctx.inner)?;
