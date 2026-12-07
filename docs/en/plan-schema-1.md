@@ -463,6 +463,11 @@ whoever holds it, with no lock of the host: item 7 says what its event nodes ord
    captured.
    (A host-owned graph has no event node: Python's `CapturedPlan.replay` and Rust's `CapturedPlan::replay` order a replay exactly as an execution, step 1 of section 9, so replays and
    executions of one plan, or of one Rust instantiation, are ordered the same way, whatever thread issues them.)
+   **Single-stream opt-in (`ordering="stream"`).** In a multi-layer outer `torch.cuda.graph` that executes plans sequentially on one dedicated CUDA stream, each plan's external event wait/record pair adds driver synchronization overhead inside the graph (`CU_EVENT_WAIT_EXTERNAL` / `CU_EVENT_RECORD_EXTERNAL`) and prevents cross-boundary programmatic dependent launch (PDL) overlap. Passing `ordering="stream"` to `tilefish.runtime.share_arena(..., ordering="stream")` or `tilefish.runtime.prepare(..., ordering="stream")` (default: `ordering="event"`, unchanged) opts into strict single-stream FIFO ordering on a dedicated arena: no external event nodes are emitted under `torch.cuda.graph` and no per-run `cuEventRecord` is called in eager mode. The arena records the CUDA stream and host thread of its first execution and immediately raises `TilefishRuntimeError` if any later execution is called on another stream or from another thread. Soundness conditions required of the caller:
+   - **Single stream and single thread**: every eager execution and every `torch.cuda.graph` capture using the arena must run on that same CUDA stream from that same host thread.
+   - **Cross-replay same stream**: every replay (`graph.replay()`) of a captured CUDA graph holding the arena must be launched on that same stream, and never concurrently with any other stream or thread touching the arena.
+   - **Multi-plan shared arena**: when multiple plans share one arena via `share_arena([g1, g2, ...], ordering="stream")`, all of them must execute sequentially on that single stream and thread; nothing in the plans' own arena regions outlives a single plan execution (only returned caller outputs and declared `carried` buffers persist across plans).
+   - **PDL across adjacent plans on a shared arena**: when an upstream kernel uses programmatic dependent launch (`launch_dependents`) and an adjacent downstream plan runs on the same `ordering="stream"` arena, the upstream kernel must not read or write any arena region that the downstream plan writes after `launch_dependents` (because PDL overlaps the upstream kernel's tail with the downstream plan's prologue, including `memset` or intermediate writes at shared offsets).
 8. Not a plan's doing, but a reason a capture can fail: a binary that is not capturable by itself (both hosts refuse cooperative launches, PDL and profile scratch, so none
    of those is in a plan; a kernel of clusters is captured with its cluster, and a global scratch is the arena's workspace, at the address the graph holds), and the
    capture mode of the framework (torch's `global` mode refuses an unsafe call from another thread while it captures).
@@ -482,12 +487,12 @@ tilefish.run(graph, *inputs, taps={"t3": t, ("t5", 4): u})                 # cop
 plan.shape_of("t3", M=64)                                                   # the shape of a buffer at a bucket (what a tap is given)
 w = tilefish.runtime.bind_weights(graph, {"w_o": w_o, ...}, mode="replay", plan="build/", pin=p.digest)  # a plan with declared roles (section 6)
 w.run(x, n); w.capture(x, devscalars={"n": 5})                              # the inputs only: the weights are bound (section 9)
-tilefish.runtime.prepare(graph, mode="replay", plan="build/", pin=p.digest) # arena, binaries, handle: before a CUDA graph capture
+tilefish.runtime.prepare(graph, mode="replay", plan="build/", pin=p.digest, ordering="event") # arena, binaries, handle: returns callable runner; ordering="stream" skips external events
 tilefish.runtime.run_step(graph, 3, {"t2": a, "w_o": w, "t3": o}, mode="replay", plan="build/", pin=p.digest)  # one step alone (section 9)
 cap = tilefish.capture(graph, *externals, devscalars={"n": 5}, outputs=out) # a CapturedPlan: the plan in a CUDA graph of its own (mode=, plan=, pin= as for run)
 cap.replay(stream=None)                                                     # ordered with every run and replay of the plan, from any thread
 cap.set_devscalar("n", 7)                                                   # the value the next replays write (nothing is enqueued now)
-s = tilefish.runtime.share_arena([g1, g2], mode="replay", plan="build/", pin=planset.digest)  # plans of a set on one arena they share (section 15.1)
+s = tilefish.runtime.share_arena([g1, g2], mode="replay", plan="build/", pin=planset.digest, ordering="event")  # plans of a set on one arena they share (section 15.1); ordering="stream" for single-stream graphs
 a = s.run(g1, x); y = s.run(g2, a); s.capture(g2, a)                        # one at a time: every run and replay on the arena is ordered with the others
 lane1 = tilefish.runtime.share_arena([g1, g2], name="lane1", ...)          # another arena of the same plans: its executions run concurrently with s's
 s.run(stage_a, x); z = s.run(stage_b)                                       # carried buffers (section 15.2): stage_a leaves h in the arena, stage_b reads it

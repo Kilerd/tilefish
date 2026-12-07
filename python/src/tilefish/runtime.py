@@ -2007,8 +2007,8 @@ def prepare_op(
 def prepare(op: GraphOp, **options: Any) -> Any:
     """Do ahead of time what a run of a graph's plan does for itself the first time (allocate its arena, build or load every binary, create the cuBLASLt
     handle), none of which can happen while a CUDA graph is being captured, and return the reusable callable :class:`~tilefish._planrun.PlanRunner`.
-    ``runner = prepare(graph, mode="jit" | "replay", plan=..., pin=..., device=..., buckets=...)``, then call ``runner(*args, outputs=...)``;
-    see :func:`tilefish._planrun.prepare`."""
+    ``runner = prepare(graph, mode="jit" | "replay", plan=..., pin=..., device=..., buckets=..., ordering="event" | "stream")``, then call
+    ``runner(*args, outputs=...)``; see :func:`tilefish._planrun.prepare`."""
     from ._planrun import prepare as _prepare_plan
 
     return _prepare_plan(op, **options)
@@ -2040,12 +2040,14 @@ def run_step(op: GraphOp, step: int, buffers: Any, **options: Any) -> None:
 
 def share_arena(graphs: Any, **options: Any) -> Any:
     """The plans of several graphs (the plans of a set) on **one arena** they share and run **one at a time**: a
-    :class:`~tilefish._planrun.SharedArena`, ``s = share_arena([g1, g2, g3], mode="replay", plan="build/", pin=planset.digest)``, then ``s.run(g1, x)``,
-    ``s.capture(g2, ...)``, ``s.bind_weights(g3, {...})``, ``s.run_step(...)``, ``s.prepare()``. The arena has the bytes of the largest arena of the plans,
-    each plan's buffers at their own offsets in it, then the carried buffers the plans declare; every execution on it, of any of the plans, is ordered with
-    every other (one lock, one order event). What a later plan reads is a returned value of an earlier one, or a carried buffer (``@tilefish.graph(carried=
-    ("h",))``), which the arena holds between executions. ``name=`` makes another arena of the same plans (one per stream: executions on two arenas run
-    concurrently). See :func:`tilefish._planrun.share_arena` and ``docs/en/plan-schema-1.md``, sections 15.1 and 15.2."""
+    :class:`~tilefish._planrun.SharedArena`, ``s = share_arena([g1, g2, g3], mode="replay", plan="build/", pin=planset.digest, ordering="event")``,
+    then ``s.run(g1, x)``, ``s.capture(g2, ...)``, ``s.bind_weights(g3, {...})``, ``s.run_step(...)``, ``s.prepare()``. The arena has the bytes of
+    the largest arena of the plans, each plan's buffers at their own offsets in it, then the carried buffers the plans declare; with default
+    ``ordering="event"`` every execution on it is ordered across streams and threads (one lock, one order event), while ``ordering="stream"`` opts
+    into strict single-stream, single-thread FIFO ordering with zero external event nodes under ``torch.cuda.graph``. What a later plan reads is a
+    returned value of an earlier one, or a carried buffer (``@tilefish.graph(carried=("h",))``), which the arena holds between executions.
+    ``name=`` makes another arena of the same plans (one per stream: executions on two arenas run concurrently). See
+    :func:`tilefish._planrun.share_arena` and ``docs/en/plan-schema-1.md``, sections 10, 15.1, and 15.2."""
     from ._planrun import share_arena as _share_arena
 
     return _share_arena(graphs, **options)
