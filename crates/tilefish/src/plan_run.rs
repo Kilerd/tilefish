@@ -73,6 +73,7 @@ use crate::par;
 use crate::plan::Prepared;
 use crate::probes::{ProbeLaunch, ProbeMeta};
 use crate::tensor::{Backing, DType, ReadTensorArg, TensorArg};
+use crate::zero::{ZERO_KERNEL_MAX_BYTES, ZeroKernels};
 
 /// The value of a device scalar (a buffer of role `devscalar`), which a launch writes into its slot of the arena.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -184,9 +185,12 @@ pub(crate) enum Ready<'r> {
         bytes: usize,
     },
     /// A memset step: `bytes` bytes at `dst` set to zero, checked to be inside its buffer.
+    /// When `zero` is `Some` and `bytes <= ZERO_KERNEL_MAX_BYTES`, `enqueue_steps` launches the embedded zeroing kernel
+    /// instead of `cuMemsetD8Async`.
     Memset {
         dst: u64,
         bytes: usize,
+        zero: Option<&'r ZeroKernels>,
     },
 }
 
@@ -206,8 +210,9 @@ enum Op {
     Conv(Conv),
     /// A copy step: no binary.
     Copy,
-    /// A memset step: no binary.
-    Memset,
+    /// A memset step: holds the eagerly loaded context zeroing kernels when the step is small enough
+    /// (`0 < bytes <= ZERO_KERNEL_MAX_BYTES`), or `None` when it always uses `cuMemsetD8Async`.
+    Memset(Option<Arc<ZeroKernels>>),
 }
 
 /// One pointer argument of a step at one bucket: the buffer, the shape, and the view (none: the whole buffer, dense).
@@ -989,6 +994,7 @@ impl PlanRun {
 
         // -- every entry of the chosen buckets, loaded once (and its function loaded now, not inside a capture)
         let mut ops: HashMap<(bool, String), Op> = HashMap::new();
+        let mut zero_kernels: Option<Option<Arc<ZeroKernels>>> = None;
         let mut runs = Vec::with_capacity(buckets.len());
         for &index in buckets {
             let bucket = &plan.buckets()[index];
@@ -997,7 +1003,27 @@ impl PlanRun {
                 let key = (st.kind == StepKind::Library, st.entry.clone());
                 let op = match ops.get(&key) {
                     _ if st.kind == StepKind::Copy => Op::Copy, // a device-to-device copy: nothing to load
-                    _ if st.kind == StepKind::Memset => Op::Memset, // bytes set to zero: nothing to load either
+                    _ if st.kind == StepKind::Memset => {
+                        let dst_arg = &st.args[0];
+                        let dst_shape = match &dst_arg.view {
+                            Some(v) => v.shape.as_slice(),
+                            None => bucket.shapes[dst_arg.buffer].as_slice(),
+                        };
+                        let bytes = dst_shape.iter().product::<usize>() * buffers[dst_arg.buffer].dtype.size();
+                        if bytes > 0 && bytes <= ZERO_KERNEL_MAX_BYTES {
+                            let zk = match &zero_kernels {
+                                Some(cached) => cached.clone(),
+                                None => {
+                                    let loaded = ZeroKernels::try_load(&ctx)?;
+                                    zero_kernels = Some(loaded.clone());
+                                    loaded
+                                }
+                            };
+                            Op::Memset(zk)
+                        } else {
+                            Op::Memset(None)
+                        }
+                    }
                     Some(op) => op.clone(),
                     None => {
                         let op = match st.kind {
@@ -1736,7 +1762,7 @@ impl PlanRun {
             let step = &bucket.steps[si];
             let stem = match step.op {
                 Op::Copy => "copy",
-                Op::Memset => "memset",
+                Op::Memset(_) => "memset",
                 _ => step.stem.as_str(),
             };
             let what = || format!("step #{si} ({stem}) at {}", describe_values(&combo.values));
@@ -1798,10 +1824,10 @@ impl PlanRun {
                     }
                     Ready::Copy { src, dst, bytes }
                 }
-                Op::Memset => {
+                Op::Memset(zero) => {
                     // the dense bytes of dst set to zero: made a tensor of its region above (so it lies inside its buffer), dense by the reader
                     let bytes = args[0].shape.iter().product::<usize>() * args[0].dtype.size();
-                    Ready::Memset { dst: args[0].ptr, bytes }
+                    Ready::Memset { dst: args[0].ptr, bytes, zero: zero.as_deref() }
                 }
             })
         }

@@ -26,7 +26,7 @@ cap.set_devscalar("n", 17); cap.replay()                                      # 
 
 **拷贝步骤。** graph 中的 `r = tilefish.copy(x)` 是一个 `copy` 类型的步骤：用 `cuMemcpyDtoDAsync` 把 `x`（一个张量，或像 `x[1]` 这样的稠密视图）的稠密字节拷贝进一个独立的缓冲区，在 CUDA graph 中是一个 memcpy 节点。这份拷贝是一个原地调用可以更新的中间值，而调用方的 `x` 从不会被写入。对 `InOut` 参数的 `state[...] = r` 是一个拷贝进调用方张量的拷贝步骤。非稠密视图的拷贝则在生成 plan 时改为一次 `tilefish.contiguous` 启动（把秩为 1 到 4 的带步长的视图拷成一个稠密张量），对非稠密视图的写入也是如此：`state[...] = t.permute(1, 0)` 把转置写入调用方的张量（`docs/zh-CN/plan-schema-1.md` 第 7.5 节）。
 
-**Memset 步骤。** graph 中的 `acc = tilefish.zeros_like(x)`（或 `zeros_like(x, dtype=i32)`）是一个 `memset` 类型的步骤：一个独立的缓冲区，其字节用 `cuMemsetD8Async` 置零（在 CUDA graph 中是一个 memset 节点），之后原地调用可以向它累加，或者由 graph 返回它（memset 直接写你的输出）。`state[...] = tilefish.zeros_like(state)` 是对你的 `InOut` 张量的一次 memset。不再需要任何 kernel 来清零缓冲区（`docs/zh-CN/plan-schema-1.md` 第 7.6 节）。
+**Memset 步骤。** graph 中的 `acc = tilefish.zeros_like(x)`（或 `zeros_like(x, dtype=i32)`）是一个 `memset` 类型的步骤：一个独立的缓冲区，其字节在 plan 的 stream 上置零（不超过 1 MiB 时，Python 和 Rust 两个 host 均通过不带 PDL 的内嵌 PTX 清零 kernel 执行，在 CUDA graph 中为 kernel 节点；超过 1 MiB 或该 context 下 PTX JIT 不可用时则回退走 `cuMemsetD8Async`），之后原地调用可以向它累加，或者由 graph 返回它（memset 直接写你的输出）。`state[...] = tilefish.zeros_like(state)` 是对你的 `InOut` 张量的一次 memset。不再需要用户手写 kernel 来清零缓冲区（`docs/zh-CN/plan-schema-1.md` 第 7.6 节）。
 
 **返回视图。** graph 可以零成本地返回一个结果的 reshape（对扁平的 `y` 做 `return y.reshape(M, N)`：调用方的输出就是 `y` 的缓冲区，形状为返回的形状，写它的步骤通过一个扁平视图绑定它），也可以返回其他任何稠密视图、一个参数，或者把一个值返回两次，这些由最后一次调用之后的一个拷贝步骤放进调用方的输出。非稠密视图（转置、列块）则在那里由一次 `tilefish.contiguous` 启动来物化。
 

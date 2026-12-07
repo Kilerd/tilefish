@@ -107,6 +107,35 @@ impl LoadedLibrary {
         Ok(Arc::new(Self { raw }))
     }
 
+    /// Load a PTX source image into a context-independent `CUlibrary` via `cuLibraryLoadData`.
+    #[allow(unsafe_code)]
+    pub(crate) fn load_ptx(ptx: &str) -> Result<Arc<Self>> {
+        crate::ffi::require_driver(crate::ffi::driver_version()?)?;
+        if ptx.is_empty() {
+            return Err(Error::Manifest("cannot load empty PTX into a CUlibrary".to_owned()));
+        }
+        let c_ptx = CString::new(ptx).map_err(|_| Error::Unsupported("embedded PTX contains a NUL byte".to_owned()))?;
+        let mut raw: sys::CUlibrary = std::ptr::null_mut();
+        // SAFETY: `raw` is a live local; `c_ptx.as_ptr()` is a valid NUL-terminated PTX string for the duration of
+        // `cuLibraryLoadData` (which compiles/copies before returning); zero options are passed with null pointers;
+        // driver >= 12.4 was verified above.
+        unsafe {
+            sys::cuLibraryLoadData(
+                &mut raw,
+                c_ptx.as_ptr().cast::<c_void>(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        }
+        .result()
+        .map_err(Error::driver("cuLibraryLoadData(PTX)"))?;
+        Ok(Arc::new(Self { raw }))
+    }
+
     /// Look up the context-independent `CUkernel` for `symbol` inside this library.
     #[allow(unsafe_code)]
     pub(crate) fn get_kernel(&self, symbol: &str) -> Result<sys::CUkernel> {

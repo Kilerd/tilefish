@@ -388,8 +388,12 @@ class Backend:
         raise NotImplementedError
 
     def memset(self, dst: int, nbytes: int, stream: int) -> None:
-        """Set ``nbytes`` bytes of device memory at ``dst`` to zero on ``stream`` (a memset step of the plan; captured as a memset node)."""
+        """Set ``nbytes`` bytes of device memory at ``dst`` to zero on ``stream`` (a memset step of the plan: embedded zeroing kernel up to 1 MiB,
+        else ``cuMemsetD8Async``)."""
         raise NotImplementedError
+
+    def warm_memset(self, index: int) -> None:
+        """Eagerly load the small-buffer zeroing kernels on device ``index`` outside any CUDA graph capture."""
 
     def gemm(self, spec: Any, algo: str, a: int, b: int, bias: "int | None", out: int, workspace: int, stream: int, index: int) -> None:
         """Run a pinned cuBLASLt GEMM on device addresses, the workspace in the arena (a ``cublaslt.matmul`` with ``beta=1`` is given its ``c`` as the
@@ -639,6 +643,15 @@ class TorchBackend(Backend):
         from . import _cuda
 
         _cuda.memset_async(dst, nbytes, stream)
+
+    def warm_memset(self, index: int) -> None:
+        from . import _cuda
+
+        if not self.torch.cuda.is_initialized():
+            self.torch.cuda.init()
+        with self.torch.cuda.device(index):
+            self.torch.cuda.current_stream(index)
+            _cuda.warm_zero()
 
     def gemm(
         self, spec: Any, algo: str, a: int, b: int, bias: "int | None", out: int, workspace: int, stream: int, index: int, c: "int | None" = None
@@ -1411,8 +1424,13 @@ class PlanRunner:
             if st["kind"] == "copy":  # a device-to-device copy: no binary to build or load
                 steps.append(_StepRT(_CopyBound.of(st["args"], shapes), None, (), None, None))
                 continue
-            if st["kind"] == "memset":  # bytes set to zero: no binary either
-                steps.append(_StepRT(_MemsetBound.of(st["args"], shapes), None, (), None, None))
+            if st["kind"] == "memset":  # small buffers use the embedded zeroing kernel; warm it outside any capture
+                from . import _zero
+
+                bound_memset = _MemsetBound.of(st["args"], shapes)
+                if 0 < bound_memset.nbytes <= _zero.ZERO_KERNEL_MAX_BYTES:
+                    be.warm_memset(index)
+                steps.append(_StepRT(bound_memset, None, (), None, None))
                 continue
             entry_stem = st["entry"]
             callee = callees.get(entry_stem)

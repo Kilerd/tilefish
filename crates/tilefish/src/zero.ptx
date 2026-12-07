@@ -1,0 +1,96 @@
+// Zeroing kernels for small plan memset steps (docs/en/plan-schema-1.md, section 7.6).
+// The same text is in the Python package (tilefish/_zero.py, ZERO_PTX) and in the crate (src/zero.ptx, include_str!): a test holds them
+// equal. The driver compiles it for the device it is loaded on (PTX for sm_70 and later), so neither host needs a compiler.
+//
+// tilefish_zero_v4(dst, nvecs): zeroes nvecs 16-byte vectors starting at 16-byte-aligned dst via st.global.v4.u32 in a grid-stride loop.
+// tilefish_zero_bytes(dst, nbytes): zeroes nbytes bytes at arbitrary byte-aligned dst (byte head up to 16-byte alignment, aligned v4.u32
+// bulk, and trailing <16-byte tail). Requires blockDim.x >= 32 (always satisfied by the host launch geometry) so threads 0..15 cover head/tail.
+
+.version 7.0
+.target sm_70
+.address_size 64
+
+.visible .entry tilefish_zero_v4(
+	.param .u64 tilefish_zero_v4_dst,
+	.param .u64 tilefish_zero_v4_nvecs
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<5>;
+	.reg .b64 	%rd<7>;
+
+	ld.param.u64 	%rd1, [tilefish_zero_v4_dst];
+	ld.param.u64 	%rd2, [tilefish_zero_v4_nvecs];
+	cvta.to.global.u64 	%rd1, %rd1;
+	mov.u32 	%r1, %ctaid.x;
+	mov.u32 	%r2, %ntid.x;
+	mov.u32 	%r3, %tid.x;
+	mov.u32 	%r4, %nctaid.x;
+	mul.wide.u32 	%rd3, %r1, %r2;
+	cvt.u64.u32 	%rd4, %r3;
+	add.u64 	%rd3, %rd3, %rd4;
+	mul.wide.u32 	%rd5, %r4, %r2;
+$V4_LOOP:
+	setp.ge.u64 	%p1, %rd3, %rd2;
+	@%p1 bra 	$V4_DONE;
+	shl.b64 	%rd6, %rd3, 4;
+	add.u64 	%rd6, %rd1, %rd6;
+	st.global.v4.u32 	[%rd6], {0, 0, 0, 0};
+	add.u64 	%rd3, %rd3, %rd5;
+	bra.uni 	$V4_LOOP;
+$V4_DONE:
+	ret;
+}
+
+.visible .entry tilefish_zero_bytes(
+	.param .u64 tilefish_zero_bytes_dst,
+	.param .u64 tilefish_zero_bytes_nbytes
+)
+{
+	.reg .pred 	%p<4>;
+	.reg .b32 	%r<5>;
+	.reg .b64 	%rd<14>;
+
+	ld.param.u64 	%rd1, [tilefish_zero_bytes_dst];
+	ld.param.u64 	%rd2, [tilefish_zero_bytes_nbytes];
+	cvta.to.global.u64 	%rd1, %rd1;
+	mov.u32 	%r1, %ctaid.x;
+	mov.u32 	%r2, %ntid.x;
+	mov.u32 	%r3, %tid.x;
+	mov.u32 	%r4, %nctaid.x;
+	mul.wide.u32 	%rd3, %r1, %r2;
+	cvt.u64.u32 	%rd4, %r3;
+	add.u64 	%rd3, %rd3, %rd4;
+	mul.wide.u32 	%rd5, %r4, %r2;
+	and.b64 	%rd6, %rd1, 15;
+	sub.u64 	%rd7, 16, %rd6;
+	and.b64 	%rd7, %rd7, 15;
+	min.u64 	%rd7, %rd7, %rd2;
+	setp.ge.u64 	%p1, %rd3, %rd7;
+	@%p1 bra 	$BYTES_BULK_PREP;
+	add.u64 	%rd8, %rd1, %rd3;
+	st.global.u8 	[%rd8], 0;
+$BYTES_BULK_PREP:
+	add.u64 	%rd9, %rd1, %rd7;
+	sub.u64 	%rd10, %rd2, %rd7;
+	shr.u64 	%rd11, %rd10, 4;
+	mov.u64 	%rd12, %rd3;
+$BYTES_BULK:
+	setp.ge.u64 	%p2, %rd12, %rd11;
+	@%p2 bra 	$BYTES_TAIL_PREP;
+	shl.b64 	%rd8, %rd12, 4;
+	add.u64 	%rd8, %rd9, %rd8;
+	st.global.v4.u32 	[%rd8], {0, 0, 0, 0};
+	add.u64 	%rd12, %rd12, %rd5;
+	bra.uni 	$BYTES_BULK;
+$BYTES_TAIL_PREP:
+	and.b64 	%rd13, %rd10, 15;
+	setp.ge.u64 	%p3, %rd3, %rd13;
+	@%p3 bra 	$BYTES_DONE;
+	shl.b64 	%rd8, %rd11, 4;
+	add.u64 	%rd8, %rd9, %rd8;
+	add.u64 	%rd8, %rd8, %rd3;
+	st.global.u8 	[%rd8], 0;
+$BYTES_DONE:
+	ret;
+}

@@ -271,7 +271,8 @@
 //! a GEMM holds the context it was loaded in
 //! ([`Manifest::kernel`] and [`Manifest::gemm`] take an `&Arc<CudaContext>`), and so keeps it, its module (or its cuBLASLt handle) and its
 //! function alive. The host takes on obligations in exactly two places (and the items of `src/region.rs`, `src/ffi.rs`,
-//! `src/ffi/cublaslt.rs`, `src/ffi/dl.rs`, `src/ffi/green.rs`, `src/ffi/library.rs`, `src/ffi/pinned.rs`, `src/ffi/plan.rs`, `src/ffi/cudnn.rs` and `src/canary.rs` (the launches of a canary's kernels), and
+//! `src/ffi/cublaslt.rs`, `src/ffi/dl.rs`, `src/ffi/green.rs`, `src/ffi/library.rs`, `src/ffi/pinned.rs`, `src/ffi/plan.rs`, `src/ffi/cudnn.rs`,
+//! `src/canary.rs` (the launches of a canary's kernels), `src/zero.rs` (the launches of the small-buffer zeroing kernels), and
 //! the runs of a canary in `src/conv.rs` and `src/gemm.rs`, the only ones with `unsafe`, each say why they are sound):
 //!
 //! * [`DevicePtr::from_raw`] (`unsafe`): the host vouches for a region of device memory, by address, byte length, device and lifetime:
@@ -317,6 +318,7 @@ mod quant;
 mod region;
 mod tensor;
 mod weight_arena;
+mod zero;
 
 pub use canary::{canary_bytes, canary_digest};
 pub use conv::{
@@ -362,6 +364,7 @@ pub use quant::{
 pub use region::DevicePtr;
 pub use tensor::{Bf16, DType, E4m3, E5m2, Element, F16, F32, I32, I64, Readable, TensorArg, TensorMut, TensorRef, U8};
 pub use weight_arena::{WEIGHT_ALIGNMENT, WeightArena, WeightArenaBuilder, WeightEntry, WeightedSetRun};
+pub use zero::{ZERO_KERNEL_MAX_BYTES, ZeroDispatch, ZeroKernels, is_ptx_jit_fallback_code, plan_zero};
 
 /// What the compiler refuses, as tests (`cargo test --doc`): each `compile_fail` block is paired with a `no_run` block that is the
 /// same program without the one line that must not compile, so a failure of the first is about that line.
@@ -771,5 +774,6 @@ mod send_sync_tests {
         assert_send_sync::<GreenContext>();
         assert_send_sync::<PinnedHostBuffer<u8>>();
         assert_send_sync::<PinnedHostBuffer<f32>>();
+        assert_send_sync::<ZeroKernels>();
     }
 }

@@ -179,7 +179,7 @@ instantiation is an arena of its own, so lanes that run concurrently take one ea
 the caller's memory (a tensor in the arena is refused), or a **carried buffer** (`BufferRole::Carried`, a parameter the graphs declare
 `carried=("h",)`), which the arena holds after the plans' regions (`CarriedLayout`, `SharedArena::carried`): a stage writes it, the next reads it
 without being given it, and a launch or a replay that reads it before any launch on the arena wrote it, or in another shape, is refused. Memset steps
-(`StepKind::Memset`, `tilefish.zeros_like` in a graph) zero a buffer with `cuMemsetD8Async`, a memset node in a graph. `PlanRun::launch_tapped` is a launch with debug
+(`StepKind::Memset`, `tilefish.zeros_like` in a graph) zero a buffer on the plan's stream (using an embedded PTX zeroing kernel without PDL up to 1 MiB, falling back to `cuMemsetD8Async` above 1 MiB or when PTX JIT is unavailable). `PlanRun::launch_tapped` is a launch with debug
 taps: each `Tap` copies a buffer of the plan into a `TensorMut` right after a step, with the plan and its digest unchanged (`PlanRun::capture_tapped`
 captures them as memcpy nodes, copied again at every replay). `PlanRun::launch_step` launches one step of a bucket on the caller's tensors, with the
 binary and the binding of the pinned plan (not on a capturing stream).

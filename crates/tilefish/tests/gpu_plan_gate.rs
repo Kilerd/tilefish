@@ -1899,3 +1899,576 @@ fn two_lanes_of_the_carried_set_each_on_its_own_arena_from_two_threads_give_pyth
         rounds * calls.len()
     );
 }
+
+#[test]
+fn zero_kernels_handle_unaligned_sentinels_graph_nodes_and_green_context_sharing() {
+    use cudarc::driver::DevicePtrMut;
+    use tilefish::{GreenContext, ZERO_KERNEL_MAX_BYTES, ZeroKernels};
+
+    let gpu = Gpu::new();
+    let zk = ZeroKernels::load(&gpu.ctx).expect("load zero kernels");
+
+    // 1. Sentinel sweep across aligned v4, arbitrary-alignment byte path, 1 MiB ceiling, and > 1 MiB fallback.
+    let sentinel = 0xA5u8;
+    let total = ZERO_KERNEL_MAX_BYTES + 4096;
+    let mut buf = gpu.stream.alloc_zeros::<u8>(total).unwrap();
+    let cases: &[(usize, usize)] = &[
+        (0, 0),
+        (0, 1),
+        (1, 1),
+        (3, 17),
+        (7, 33),
+        (0, 512),
+        (4, 512),
+        (15, 4097),
+        (0, ZERO_KERNEL_MAX_BYTES),
+        (1, ZERO_KERNEL_MAX_BYTES - 1),
+        (0, ZERO_KERNEL_MAX_BYTES + 16),
+    ];
+    for &(off, n) in cases {
+        let guard_lo = 64 + off;
+        let span = guard_lo + n + 64;
+        let fill = vec![sentinel; span];
+        gpu.stream.memcpy_htod(&fill, &mut buf.slice_mut(..span)).unwrap();
+        {
+            let (base, _g) = buf.device_ptr_mut(&gpu.stream);
+            // SAFETY: `[base + guard_lo, base + guard_lo + n)` lies within `buf`, owned on `gpu.stream`.
+            unsafe { zk.launch_raw(gpu.stream.cu_stream(), base + guard_lo as u64, n) }.unwrap();
+        }
+        let host = gpu.stream.clone_dtoh(&buf.slice(..span)).unwrap();
+        assert!(host[..guard_lo].iter().all(|&b| b == sentinel), "underflow off={off} n={n}");
+        assert!(host[guard_lo..guard_lo + n].iter().all(|&b| b == 0), "unzeroed off={off} n={n}");
+        assert!(host[guard_lo + n..].iter().all(|&b| b == sentinel), "overflow off={off} n={n}");
+    }
+
+    // 2. CUDA graph node type: KERNEL for <= 1 MiB, MEMSET for > 1 MiB.
+    for &(n, expect_type) in &[
+        (512usize, sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL),
+        (ZERO_KERNEL_MAX_BYTES, sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL),
+        (ZERO_KERNEL_MAX_BYTES + 16, sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEMSET),
+    ] {
+        let cap_stream = gpu.ctx.new_stream().unwrap();
+        let (base, _g) = buf.device_ptr_mut(&cap_stream);
+        gpu.ctx.bind_to_thread().unwrap();
+        let raw_s = cap_stream.cu_stream();
+        // SAFETY: capturing one zero launch on a dedicated non-blocking stream of `gpu.ctx`.
+        unsafe {
+            sys::cuStreamBeginCapture_v2(raw_s, sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                .result()
+                .unwrap();
+            zk.launch_raw(raw_s, base, n).unwrap();
+            let mut graph: sys::CUgraph = std::ptr::null_mut();
+            sys::cuStreamEndCapture(raw_s, &mut graph).result().unwrap();
+            let mut count: usize = 0;
+            sys::cuGraphGetNodes(graph, std::ptr::null_mut(), &mut count).result().unwrap();
+            assert_eq!(count, 1, "expected 1 captured node for n={n}");
+            let mut nodes = vec![std::ptr::null_mut(); count];
+            sys::cuGraphGetNodes(graph, nodes.as_mut_ptr(), &mut count).result().unwrap();
+            let mut ntype = sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
+            sys::cuGraphNodeGetType(nodes[0], &mut ntype).result().unwrap();
+            sys::cuGraphDestroy(graph).result().unwrap();
+            assert_eq!(ntype, expect_type, "node type mismatch for n={n}");
+        }
+    }
+
+    // 3. Same-device GreenContext shares the underlying CUlibrary with the primary context.
+    if let Ok((gctx, _rem)) = GreenContext::split_with_remainder(0, 8) {
+        {
+            let zk_green = ZeroKernels::load(gctx.context()).expect("load zero kernels in green context");
+            assert!(zk.shares_library(&zk_green), "primary and green contexts must share one CUlibrary");
+            let gstream = gctx.new_stream().unwrap();
+            let mut gbuf = gstream.alloc_zeros::<u8>(1024).unwrap();
+            let fill = vec![sentinel; 1024];
+            gstream.memcpy_htod(&fill, &mut gbuf).unwrap();
+            {
+                let (base, _g) = gbuf.device_ptr_mut(&gstream);
+                // SAFETY: `[base + 3, base + 512)` lies inside `gbuf`, owned on `gstream`.
+                unsafe { zk_green.launch_raw(gstream.cu_stream(), base + 3, 509) }.unwrap();
+            }
+            let host = gstream.clone_dtoh(&gbuf).unwrap();
+            assert!(host[..3].iter().all(|&b| b == sentinel));
+            assert!(host[3..512].iter().all(|&b| b == 0));
+            assert!(host[512..].iter().all(|&b| b == sentinel));
+        }
+        // Dropping `zk_green`, `gstream`, and `gbuf` must release all refs so `try_destroy` succeeds cleanly.
+        gctx.try_destroy().expect("zero kernels released green context refs").expect("cuGreenCtxDestroy");
+    }
+
+    // 4. On sm_90+: upstream PDL -> ZeroKernels keeps a DEFAULT edge, while ZeroKernels (<= 1 MiB) -> downstream PDL
+    //    forms a PROGRAMMATIC edge, and large (> 1 MiB) cuMemsetD8Async -> downstream PDL stays DEFAULT.
+    let major = gpu
+        .ctx
+        .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+        .unwrap();
+    if major >= 9 {
+        const PDL_PTX: &str = "\
+.version 8.0
+.target sm_90
+.address_size 64
+.visible .entry tilefish_test_pdl_add7(.param .u64 p_in, .param .u64 p_out) {
+    .reg .b32 %r<3>;
+    .reg .b64 %rd<5>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    cvta.to.global.u64 %rd1, %rd1;
+    cvta.to.global.u64 %rd2, %rd2;
+    griddepcontrol.wait;
+    mov.u32 %r1, %tid.x;
+    cvt.u64.u32 %rd3, %r1;
+    shl.b64 %rd3, %rd3, 2;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.u32 %r2, [%rd4];
+    add.u32 %r2, %r2, 7;
+    add.u64 %rd4, %rd2, %rd3;
+    st.global.u32 [%rd4], %r2;
+    ret;
+}
+";
+        let pdl_mod = gpu.ctx.load_module(cudarc::nvrtc::Ptx::from_src(PDL_PTX)).unwrap();
+        let pdl_fn = pdl_mod.load_function("tilefish_test_pdl_add7").unwrap();
+        gpu.ctx.bind_to_thread().unwrap();
+        // SAFETY: eager `cuFuncLoad` outside capture so LAZY loading does not fire during stream capture.
+        unsafe { sys::cuFuncLoad(pdl_fn.cu_function()).result().unwrap() };
+
+        let launch_pdl = |raw_s: sys::CUstream, p_in: u64, p_out: u64| {
+            let mut a0 = p_in;
+            let mut a1 = p_out;
+            let mut params: [*mut std::ffi::c_void; 2] = [(&raw mut a0).cast(), (&raw mut a1).cast()];
+            let mut attr = sys::CUlaunchAttribute {
+                id: sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+                pad: [0; 4],
+                value: sys::CUlaunchAttributeValue { programmaticStreamSerializationAllowed: 1 },
+            };
+            let cfg = sys::CUlaunchConfig {
+                gridDimX: 1,
+                gridDimY: 1,
+                gridDimZ: 1,
+                blockDimX: 32,
+                blockDimY: 1,
+                blockDimZ: 1,
+                sharedMemBytes: 0,
+                hStream: raw_s,
+                attrs: &raw mut attr,
+                numAttrs: 1,
+            };
+            // SAFETY: `pdl_fn` is loaded in `gpu.ctx`, `raw_s` belongs to `gpu.ctx`, and `[p_in, p_out]` are valid buffers.
+            unsafe { sys::cuLaunchKernelEx(&raw const cfg, pdl_fn.cu_function(), params.as_mut_ptr(), std::ptr::null_mut()) }
+                .result()
+                .unwrap();
+        };
+
+        let capture_single_edge = |f: &dyn Fn(sys::CUstream)| -> sys::CUgraphEdgeData {
+            let cap_stream = gpu.ctx.new_stream().unwrap();
+            gpu.ctx.bind_to_thread().unwrap();
+            let raw_s = cap_stream.cu_stream();
+            // SAFETY: thread-local stream capture on a dedicated stream of `gpu.ctx`.
+            unsafe {
+                sys::cuStreamBeginCapture_v2(raw_s, sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                    .result()
+                    .unwrap();
+                f(raw_s);
+                let mut graph: sys::CUgraph = std::ptr::null_mut();
+                sys::cuStreamEndCapture(raw_s, &mut graph).result().unwrap();
+                let mut num_edges: usize = 0;
+                sys::cuGraphGetEdges_v2(
+                    graph,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut num_edges,
+                )
+                .result()
+                .unwrap();
+                assert_eq!(num_edges, 1, "expected 1 edge between two sequential launches");
+                let mut from = vec![std::ptr::null_mut(); num_edges];
+                let mut to = vec![std::ptr::null_mut(); num_edges];
+                let mut edata = vec![
+                    sys::CUgraphEdgeData { from_port: 0, to_port: 0, type_: 0, reserved: [0; 5] };
+                    num_edges
+                ];
+                sys::cuGraphGetEdges_v2(graph, from.as_mut_ptr(), to.as_mut_ptr(), edata.as_mut_ptr(), &mut num_edges)
+                    .result()
+                    .unwrap();
+                sys::cuGraphDestroy(graph).result().unwrap();
+                edata[0]
+            }
+        };
+
+        let mut pdl_out = gpu.stream.alloc_zeros::<u8>(512).unwrap();
+        let (base_in, _g1) = buf.device_ptr_mut(&gpu.stream);
+        let (base_out, _g2) = pdl_out.device_ptr_mut(&gpu.stream);
+
+        let e_up = capture_single_edge(&|s| {
+            launch_pdl(s, base_in, base_out);
+            // SAFETY: `[base_in, base_in + 512)` lies in `buf`.
+            unsafe { zk.launch_raw(s, base_in, 512) }.unwrap();
+        });
+        assert_eq!(e_up.type_, sys::CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_DEFAULT as u8);
+        assert_eq!(e_up.from_port, sys::CU_GRAPH_KERNEL_NODE_PORT_DEFAULT as u8);
+        assert_eq!(e_up.to_port, sys::CU_GRAPH_KERNEL_NODE_PORT_DEFAULT as u8);
+
+        let e_down_small = capture_single_edge(&|s| {
+            // SAFETY: `[base_in, base_in + 512)` lies in `buf`.
+            unsafe { zk.launch_raw(s, base_in, 512) }.unwrap();
+            launch_pdl(s, base_in, base_out);
+        });
+        assert_eq!(e_down_small.type_, sys::CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC as u8);
+        assert_eq!(e_down_small.from_port, sys::CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC as u8);
+        assert_eq!(e_down_small.to_port, sys::CU_GRAPH_KERNEL_NODE_PORT_DEFAULT as u8);
+
+        let e_down_large = capture_single_edge(&|s| {
+            // SAFETY: `[base_in, base_in + ZERO_KERNEL_MAX_BYTES + 16)` lies in `buf`.
+            unsafe { zk.launch_raw(s, base_in, ZERO_KERNEL_MAX_BYTES + 16) }.unwrap();
+            launch_pdl(s, base_in, base_out);
+        });
+        assert_eq!(e_down_large.type_, sys::CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_DEFAULT as u8);
+    }
+}
+
+/// With `CUDA_DISABLE_PTX_JIT=1` and a cold JIT cache, Rust's `ZeroKernels::try_load` and `PlanRun::instantiate`
+/// fall back cleanly to `cuMemsetD8Async` (remembering the fallback per context) and zero small buffers in both
+/// eager launch and `CapturedPlan::replay`, without breaking plans that previously worked on `main`.
+#[test]
+fn small_memset_falls_back_to_cu_memset_when_ptx_jit_disabled() {
+    use std::process::Command;
+    use tilefish::{Arch, Manifest, ZeroKernels};
+
+    const CHILD_ENV: &str = "TILEFISH_TEST_NO_JIT_CHILD";
+    if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
+        // Check whether device 0 is in Exclusive_Process compute mode without activating a CUDA context.
+        // SAFETY: `cuInit` + `cuDeviceGet` + `cuDeviceGetAttribute` do not create a CUDA context.
+        let exclusive = unsafe {
+            let mut mode = 0i32;
+            let mut dev = 0i32;
+            sys::cuInit(0) == sys::CUresult::CUDA_SUCCESS
+                && sys::cuDeviceGet(&mut dev, 0) == sys::CUresult::CUDA_SUCCESS
+                && sys::cuDeviceGetAttribute(&mut mode, sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_MODE, dev)
+                    == sys::CUresult::CUDA_SUCCESS
+                && mode == sys::CUcomputemode::CU_COMPUTEMODE_EXCLUSIVE_PROCESS as i32
+        };
+        if exclusive {
+            // Only skip if this parent test process already holds an active primary context.
+            // SAFETY: checking primary ctx state does not activate it.
+            let active = unsafe {
+                let mut dev = 0i32;
+                let mut flags = 0u32;
+                let mut act = 0i32;
+                sys::cuDeviceGet(&mut dev, 0) == sys::CUresult::CUDA_SUCCESS
+                    && sys::cuDevicePrimaryCtxGetState(dev, &mut flags, &mut act) == sys::CUresult::CUDA_SUCCESS
+                    && act != 0
+            };
+            if active {
+                eprintln!("skipping subprocess no-JIT test: GPU is in Exclusive_Process mode with active parent ctx");
+                return;
+            }
+        }
+        let cache_dir = std::env::temp_dir().join(format!("tilefish-nojit-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = Command::new(exe)
+            .args(["--exact", "small_memset_falls_back_to_cu_memset_when_ptx_jit_disabled", "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .env("CUDA_DISABLE_PTX_JIT", "1")
+            .env("CUDA_CACHE_DISABLE", "1")
+            .env("CUDA_CACHE_PATH", &cache_dir)
+            .output()
+            .expect("spawn no-JIT child");
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        assert!(
+            output.status.success(),
+            "no-JIT child failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let gpu = Gpu::new();
+    // 1. Confirm PTX JIT is genuinely disabled in this child process: direct `load()` fails with JIT disabled.
+    let err = ZeroKernels::load(&gpu.ctx).expect_err("direct ZeroKernels::load must fail under CUDA_DISABLE_PTX_JIT=1");
+    assert!(
+        matches!(err, Error::Driver { source, .. } if source.0 == sys::CUresult::CUDA_ERROR_JIT_COMPILATION_DISABLED),
+        "expected CUDA_ERROR_JIT_COMPILATION_DISABLED, got {err:?}",
+    );
+
+    // 2. `try_load()` falls back cleanly (`Ok(None)`) and caches the fallback for this context.
+    assert!(ZeroKernels::try_load(&gpu.ctx).expect("try_load first call").is_none());
+    assert!(ZeroKernels::try_load(&gpu.ctx).expect("try_load cached fallback").is_none());
+
+    // 3. A real LaunchPlan with a 2048-byte (<= 1 MiB) memset step instantiates, launches, and captures/replays cleanly.
+    let arch = Arch::of_context(&gpu.ctx).unwrap().to_string();
+    let work = std::env::temp_dir().join(format!("tilefish-nojit-plan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+
+    let manifest_json = serde_json::json!({
+        "schema": 3,
+        "tilefish": "0.0.23",
+        "kernels": [],
+        "library": [],
+    });
+    std::fs::write(work.join("manifest.json"), serde_json::to_string_pretty(&manifest_json).unwrap()).unwrap();
+    let manifest = Manifest::load(&work, Pin::TrustDirectory).expect("load empty manifest");
+
+    let mut plan_doc = serde_json::json!({
+        "schema": "tilefish.plan.v1",
+        "tilefish": "0.0.23",
+        "graph": "zero_only",
+        "arch": arch,
+        "manifest_digest": manifest.digest(),
+        "dims": {},
+        "reuse": false,
+        "arena_alignment": 256,
+        "arena_bytes": 0,
+        "buffers": [
+            {"name": "x", "role": "weight", "dtype": "f32", "shape": [512], "offset": null, "bytes": 2048},
+            {"name": "out0", "role": "output", "dtype": "f32", "shape": [512], "offset": null, "bytes": 2048}
+        ],
+        "outputs": ["out0"],
+        "buckets": [
+            {
+                "values": {},
+                "steps": [
+                    {"kind": "memset", "args": [{"name": "dst", "binding": "out0"}]}
+                ]
+            }
+        ]
+    });
+    let digest = plan_digest(&plan_doc);
+    plan_doc["plan_digest"] = Value::String(digest.clone());
+    std::fs::write(work.join("plan.json"), serde_json::to_string_pretty(&plan_doc).unwrap()).unwrap();
+
+    let plan = LaunchPlan::load(&work, Pin::Digest(&digest)).expect("load small-memset plan");
+    let run = plan.instantiate_all(&gpu.stream).expect("instantiate small-memset plan under CUDA_DISABLE_PTX_JIT=1");
+
+    let x_slice = gpu.stream.alloc_zeros::<u8>(2048).unwrap();
+    let mut out_slice = gpu.stream.alloc_zeros::<u8>(2048).unwrap();
+    let shape = [512usize];
+
+    // Eager launch zeroes a 0x5A-filled buffer.
+    let fill = vec![0x5Au8; 2048];
+    gpu.stream.memcpy_htod(&fill, &mut out_slice).unwrap();
+    let x_ref = TensorRef::<F32>::from_cuda(&x_slice, &shape).unwrap();
+    let out_mut = TensorMut::<F32>::from_cuda(&mut out_slice, &shape).unwrap();
+    run.launch(&gpu.stream, &mut [("x", x_ref.into_arg()), ("out0", out_mut.into_arg())], &[])
+        .expect("launch small-memset plan with cuMemsetD8Async fallback");
+    let got = gpu.stream.clone_dtoh(&out_slice).unwrap();
+    assert!(got.iter().all(|&b| b == 0), "eager fallback launch did not zero output");
+
+    // Capture and replay also zeroes after refilling with 0x5A.
+    let x_ref2 = TensorRef::<F32>::from_cuda(&x_slice, &shape).unwrap();
+    let out_mut2 = TensorMut::<F32>::from_cuda(&mut out_slice, &shape).unwrap();
+    let mut cap = run
+        .capture(&gpu.stream, vec![("x", x_ref2.into_arg()), ("out0", out_mut2.into_arg())], &[])
+        .expect("capture small-memset plan with cuMemsetD8Async fallback");
+    gpu.stream.memcpy_htod(&fill, &mut cap.external_mut("out0").unwrap()).unwrap();
+    cap.replay(&gpu.stream).expect("replay small-memset plan with cuMemsetD8Async fallback");
+    let got_cap = gpu.stream.clone_dtoh(&cap.external("out0").unwrap()).unwrap();
+    assert!(got_cap.iter().all(|&b| b == 0), "captured fallback replay did not zero output");
+    drop(cap);
+    drop(run);
+    assert!(ZeroKernels::unload_deferred() >= 1, "expected deferred partial zero library to unload cleanly");
+    assert_eq!(ZeroKernels::deferred_unload_count(), 0);
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// With `CUDA_DISABLE_PTX_JIT=1` and a cold JIT cache, if stream A is actively capturing a CUDA graph
+/// (`thread_local` or `global`) on this thread and an unwarmed shared-arena `instantiate_all_in` + eager launch on
+/// another non-capturing stream B triggers the first PTX JIT fallback, unloading the partially loaded `CUlibrary`
+/// must be deferred so stream A's capture is never invalidated.
+#[test]
+fn small_memset_fallback_on_capturing_thread_does_not_invalidate_capture() {
+    use std::process::Command;
+    use tilefish::{Arch, Manifest, SharedArena, ZeroKernels};
+
+    const MODE_ENV: &str = "TILEFISH_TEST_NO_JIT_CAPTURE_MODE";
+    let Some(mode_name) = std::env::var(MODE_ENV).ok() else {
+        // Check whether device 0 is in Exclusive_Process compute mode without activating a CUDA context.
+        // SAFETY: `cuInit` + `cuDeviceGet` + `cuDeviceGetAttribute` do not create a CUDA context.
+        let exclusive = unsafe {
+            let mut mode = 0i32;
+            let mut dev = 0i32;
+            sys::cuInit(0) == sys::CUresult::CUDA_SUCCESS
+                && sys::cuDeviceGet(&mut dev, 0) == sys::CUresult::CUDA_SUCCESS
+                && sys::cuDeviceGetAttribute(&mut mode, sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_MODE, dev)
+                    == sys::CUresult::CUDA_SUCCESS
+                && mode == sys::CUcomputemode::CU_COMPUTEMODE_EXCLUSIVE_PROCESS as i32
+        };
+        if exclusive {
+            // SAFETY: checking primary ctx state does not activate it.
+            let active = unsafe {
+                let mut dev = 0i32;
+                let mut flags = 0u32;
+                let mut act = 0i32;
+                sys::cuDeviceGet(&mut dev, 0) == sys::CUresult::CUDA_SUCCESS
+                    && sys::cuDevicePrimaryCtxGetState(dev, &mut flags, &mut act) == sys::CUresult::CUDA_SUCCESS
+                    && act != 0
+            };
+            if active {
+                eprintln!(
+                    "skipping subprocess no-JIT capture test: GPU is in Exclusive_Process mode with active parent ctx"
+                );
+                return;
+            }
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        for cap_mode in ["thread_local", "global"] {
+            let cache_dir =
+                std::env::temp_dir().join(format!("tilefish-nojit-cap-cache-{}-{cap_mode}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            std::fs::create_dir_all(&cache_dir).unwrap();
+            let output = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "small_memset_fallback_on_capturing_thread_does_not_invalidate_capture",
+                    "--nocapture",
+                ])
+                .env(MODE_ENV, cap_mode)
+                .env("CUDA_DISABLE_PTX_JIT", "1")
+                .env("CUDA_CACHE_DISABLE", "1")
+                .env("CUDA_CACHE_PATH", &cache_dir)
+                .output()
+                .expect("spawn no-JIT capture child");
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            assert!(
+                output.status.success(),
+                "no-JIT capture child ({cap_mode}) failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+        return;
+    };
+
+    let capture_mode = match mode_name.as_str() {
+        "thread_local" => sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+        "global" => sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_GLOBAL,
+        other => panic!("unexpected capture mode {other:?}"),
+    };
+
+    let gpu = Gpu::new();
+    let cap_stream = gpu.ctx.new_stream().unwrap();
+    let other_stream = gpu.ctx.new_stream().unwrap();
+
+    // Build a minimal 2048-byte (<= 1 MiB) small-memset plan and a SharedArena BEFORE capture starts.
+    let arch = Arch::of_context(&gpu.ctx).unwrap().to_string();
+    let work = std::env::temp_dir().join(format!("tilefish-nojit-cap-plan-{}-{mode_name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+
+    let manifest_json = serde_json::json!({
+        "schema": 3,
+        "tilefish": "0.0.23",
+        "kernels": [],
+        "library": [],
+    });
+    std::fs::write(work.join("manifest.json"), serde_json::to_string_pretty(&manifest_json).unwrap()).unwrap();
+    let manifest = Manifest::load(&work, Pin::TrustDirectory).expect("load empty manifest");
+
+    let mut plan_doc = serde_json::json!({
+        "schema": "tilefish.plan.v1",
+        "tilefish": "0.0.23",
+        "graph": "zero_only_shared",
+        "arch": arch,
+        "manifest_digest": manifest.digest(),
+        "dims": {},
+        "reuse": false,
+        "arena_alignment": 256,
+        "arena_bytes": 0,
+        "buffers": [
+            {"name": "x", "role": "weight", "dtype": "f32", "shape": [512], "offset": null, "bytes": 2048},
+            {"name": "out0", "role": "output", "dtype": "f32", "shape": [512], "offset": null, "bytes": 2048}
+        ],
+        "outputs": ["out0"],
+        "buckets": [
+            {
+                "values": {},
+                "steps": [
+                    {"kind": "memset", "args": [{"name": "dst", "binding": "out0"}]}
+                ]
+            }
+        ]
+    });
+    let digest = plan_digest(&plan_doc);
+    plan_doc["plan_digest"] = Value::String(digest.clone());
+    std::fs::write(work.join("plan.json"), serde_json::to_string_pretty(&plan_doc).unwrap()).unwrap();
+
+    let plan = LaunchPlan::load(&work, Pin::Digest(&digest)).expect("load small-memset plan");
+    let shared = SharedArena::new(&other_stream, &[&plan]).expect("create shared arena");
+
+    let fill = vec![0x5Au8; 2048];
+    let x_slice = other_stream.alloc_zeros::<u8>(2048).unwrap();
+    let mut buf_a = cap_stream.alloc_zeros::<u8>(2048).unwrap();
+    let mut buf_b = other_stream.alloc_zeros::<u8>(2048).unwrap();
+    cap_stream.memcpy_htod(&fill, &mut buf_a).unwrap();
+    other_stream.memcpy_htod(&fill, &mut buf_b).unwrap();
+    cap_stream.synchronize().unwrap();
+    other_stream.synchronize().unwrap();
+    assert_eq!(ZeroKernels::deferred_unload_count(), 0);
+
+    // Resolve `buf_a`'s raw device pointer before capture so cudarc's event tracking does not record a
+    // wait on an external pre-capture event inside stream A's capture.
+    let ptr_a = {
+        let (p, _guard) = buf_a.device_ptr(&cap_stream);
+        p
+    };
+    cap_stream.synchronize().unwrap();
+
+    // Begin CUDA graph capture on stream A (cap_stream).
+    cap_stream.begin_capture(capture_mode).expect("begin_capture on stream A");
+    gpu.ctx.bind_to_thread().unwrap();
+    // SAFETY: `buf_a` is a live 2048-byte device buffer on `gpu.ctx` and `cap_stream` is live.
+    unsafe { cudarc::driver::result::memset_d8_async(ptr_a, 0, 2048, cap_stream.cu_stream()) }
+        .expect("captured memset on stream A");
+
+    // While stream A is actively capturing on this thread, instantiate the unwarmed small-memset plan in the
+    // shared arena (triggering the FIRST ZeroKernels::try_load PTX JIT fallback!) and launch eagerly on stream B.
+    let run =
+        plan.instantiate_all_in(&shared).expect("instantiate_all_in during capture on another stream must not fail");
+    assert_eq!(
+        ZeroKernels::deferred_unload_count(),
+        1,
+        "partial zero CUlibrary unload must be deferred during capture ({mode_name})"
+    );
+    let shape = [512usize];
+    let x_ref = TensorRef::<F32>::from_cuda(&x_slice, &shape).unwrap();
+    let out_b_mut = TensorMut::<F32>::from_cuda(&mut buf_b, &shape).unwrap();
+    run.launch(&other_stream, &mut [("x", x_ref.into_arg()), ("out0", out_b_mut.into_arg())], &[])
+        .expect("eager launch on non-capturing stream B while stream A captures");
+
+    assert_eq!(
+        cap_stream.capture_status().unwrap(),
+        sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE,
+        "stream A capture must stay ACTIVE ({mode_name})"
+    );
+    let graph = cap_stream
+        .end_capture(sys::CUgraphInstantiate_flags(0))
+        .expect("end_capture on stream A must succeed after cross-stream fallback")
+        .expect("captured graph on stream A");
+
+    // Verify stream B's eager fallback zeroed buf_b.
+    other_stream.synchronize().unwrap();
+    let got_b = other_stream.clone_dtoh(&buf_b).unwrap();
+    assert!(got_b.iter().all(|&b| b == 0), "eager stream B fallback did not zero buf_b ({mode_name})");
+
+    // Verify stream A's captured graph replays and zeroes buf_a.
+    cap_stream.memcpy_htod(&fill, &mut buf_a).unwrap();
+    cap_stream.synchronize().unwrap();
+    graph.launch().expect("replay captured graph on stream A");
+    cap_stream.synchronize().unwrap();
+    let got_a = cap_stream.clone_dtoh(&buf_a).unwrap();
+    assert!(got_a.iter().all(|&b| b == 0), "captured stream A graph did not zero buf_a ({mode_name})");
+
+    // Outside capture, explicit unload_deferred drains the deferred handle cleanly.
+    drop(graph);
+    drop(run);
+    drop(shared);
+    assert_eq!(ZeroKernels::unload_deferred(), 1, "unload_deferred must unload the deferred CUlibrary ({mode_name})");
+    assert_eq!(ZeroKernels::deferred_unload_count(), 0);
+
+    let _ = std::fs::remove_dir_all(&work);
+}

@@ -1278,7 +1278,8 @@ def zeros_like(x: Any, *, dtype: "DType | None" = None) -> Value:
     """``tilefish.zeros_like(x)``: a new contiguous tensor of the shape of ``x`` (and its dtype, or ``dtype``) whose bytes are all zero, for a graph
     body.
 
-    Only the shape of ``x`` is used (nothing is read). A launch plan makes it a **memset step** (``cuMemsetD8Async`` of the buffer's bytes to 0) into a
+    Only the shape of ``x`` is used (nothing is read). A launch plan makes it a **memset step** (launching the embedded PTX zeroing kernel without PDL
+    for buffers up to 1 MiB, or falling back to ``cuMemsetD8Async`` above 1 MiB or when PTX JIT is unavailable in that context) into a
     buffer of its own, which an in-place call may then update (an accumulator) or which may be returned (the caller's output is the buffer the memset
     writes). ``param[...] = tilefish.zeros_like(param)`` into an ``InOut`` parameter is one memset of the caller's tensor. Zero bytes are ``+0.0`` for a
     float and ``0`` for an integer. A kernel body has no memset: it computes its values.
