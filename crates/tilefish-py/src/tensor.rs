@@ -473,12 +473,11 @@ impl OwnedNamed {
     }
 }
 
+type TensorMeta = (u64, u64, i32, &'static str, Vec<usize>, Option<Vec<usize>>, usize);
+
 /// Internal CPU-test helper exposing `OwnedTensor::from_py` extraction metadata.
 #[pyfunction]
-pub(crate) fn _tensor_meta(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
-) -> PyResult<(u64, u64, i32, &'static str, Vec<usize>, Option<Vec<usize>>, usize)> {
+pub(crate) fn _tensor_meta(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<TensorMeta> {
     let t = OwnedTensor::from_py(py, obj, Access::InOut)?;
     Ok((
         t.addr,
