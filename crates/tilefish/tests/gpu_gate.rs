@@ -3330,12 +3330,12 @@ fn pdl_graph_capture_creates_programmatic_edge() {
         );
         assert_eq!(
             edge_data[0].from_port,
-            sys::CUgraphKernelNodePort::CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC as u8,
+            sys::CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC as u8,
             "{stem}: expected PROGRAMMATIC from_port"
         );
         assert_eq!(
             edge_data[0].to_port,
-            sys::CUgraphKernelNodePort::CU_GRAPH_KERNEL_NODE_PORT_DEFAULT as u8,
+            sys::CU_GRAPH_KERNEL_NODE_PORT_DEFAULT as u8,
             "{stem}: expected DEFAULT to_port"
         );
         // Instantiate, replay, and verify step 1 intermediate matches Python's replay and step 2 is 2*step1 + 1.
@@ -3348,10 +3348,8 @@ fn pdl_graph_capture_creates_programmatic_edge() {
         gpu.stream.synchronize().unwrap();
         assert_eq!(gpu.download(&mid), expect_step1, "{stem}: step 1 bytes differ from Python replay");
         let out_bytes = gpu.download(&out);
-        let step1_f32: Vec<f32> =
-            expect_step1.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-        let out_f32: Vec<f32> =
-            out_bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let step1_f32: Vec<f32> = expect_step1.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect();
+        let out_f32: Vec<f32> = out_bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect();
         let expected_step2: Vec<f32> = step1_f32.iter().map(|&v| v * 2.0 + 1.0).collect();
         assert_eq!(out_f32, expected_step2, "{stem}: step 2 values differ");
         // SAFETY: destroy graph handles.
