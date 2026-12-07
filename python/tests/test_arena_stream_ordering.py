@@ -9,7 +9,7 @@ Covers:
 5. Arena isolation: ``ordering='stream'`` and ``ordering='event'`` on the same plan do not collide in the arena registry.
 6. Multi-plan ``SharedArena(..., ordering='stream')`` shares one arena with zero events and enforces single-stream/thread
    across plans.
-7. ``clear_caches()`` synchronizes ``bound_stream`` before freeing a stream-ordered arena.
+7. ``clear_caches()`` synchronizes the device before freeing a bound stream-ordered arena.
 """
 
 import threading
@@ -169,7 +169,7 @@ def test_shared_arena_stream_ordering_across_multiple_plans():
     assert be.launches() == []
 
 
-def test_clear_caches_synchronizes_bound_stream_on_stream_ordered_arena(monkeypatch):
+def test_clear_caches_synchronizes_device_on_stream_ordered_arena(monkeypatch):
     be = FakeBackend()
     monkeypatch.setattr(_planrun, "_torch_backend", [be])
     r, _ = _make_runner(ordering="stream", backend=be)
@@ -179,7 +179,7 @@ def test_clear_caches_synchronizes_bound_stream_on_stream_ordered_arena(monkeypa
     be.log.clear()
 
     _planrun.clear_caches()
-    assert ("drain", 55) in be.log
+    assert ("sync_device", 0) in be.log
     assert r.arena_of(0) is None
 
 

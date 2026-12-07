@@ -196,3 +196,76 @@ def test_stream_ordering_gpu_zero_eager_events_and_enforces_stream_and_thread(ex
     s1.synchronize()
     assert len(caught) == 1 and isinstance(caught[0], TilefishRuntimeError) and "bound to thread" in str(caught[0])
     assert same_bytes(sentinel, kept)
+
+
+def test_stream_ordering_clear_caches_waits_for_per_thread_default_stream(exported_block, weights):
+    """Cross-thread regression test: an ``ordering='stream'`` arena bound on the per-thread default
+    stream (0x2) on thread A must not be freed by ``clear_caches()`` from thread B while thread A's
+    queued work is still running."""
+    directory, p = exported_block
+    m = 64
+    w_tuple = tuple(weights[k] for k in pm.WEIGHT_NAMES)
+    n_t = torch.tensor(19, dtype=torch.int32, device="cuda")
+    xs = [pm.activations(m, seed=50 + i) for i in range(6)]
+    refs = [tilefish.run(pm.block, x, n_t, *w_tuple, mode="jit") for x in xs]
+    torch.cuda.synchronize()
+
+    # Warm a cached pool segment so freeing the arena returns its block immediately without driver sync.
+    pool_warm = torch.empty(64 << 20, dtype=torch.uint8, device="cuda")
+    del pool_warm
+
+    sa = runtime.share_arena([pm.block], mode="replay", plan=directory, pin=p.digest, name="ptds_clear", ordering="stream")
+    sa.prepare()
+    arena = sa._runners["block"].arena_of(0)
+    assert arena is not None
+    nbytes, aptr = arena.nbytes, arena.ptr
+    del arena
+
+    outs = [torch.empty_like(r) for r in refs]
+    queued = threading.Event()
+    done = threading.Event()
+    info = {}
+
+    def thread_a():
+        ptds = torch.cuda.ExternalStream(2)
+        with torch.cuda.stream(ptds):
+            torch.cuda._sleep(int(8e8))
+            for x, out in zip(xs, outs):
+                sa.run(pm.block, x, n_t, *w_tuple, outputs=out)
+            a_ref = sa._runners["block"].arena_of(0)
+            info["bound"] = a_ref.bound_stream if a_ref is not None else None
+            ev = torch.cuda.Event()
+            ev.record()
+            info["ev"] = ev
+            queued.set()
+            done.wait()
+            torch.cuda.current_stream().synchronize()
+
+    ta = threading.Thread(target=thread_a)
+    ta.start()
+    queued.wait()
+    assert info["bound"] == 2
+
+    # Thread B calls `_planrun.clear_caches()` while thread A's per-thread stream still has work queued.
+    _planrun.clear_caches()
+    assert info["ev"].query(), "clear_caches() returned before thread A's per-thread default stream finished"
+
+    # Allocate from the freed arena pool and write 0xAB on a non-blocking stream; thread A must not overwrite it.
+    blk = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
+    err, h = cuda_drv.cuStreamCreate(cuda_drv.CUstream_flags.CU_STREAM_NON_BLOCKING.value)
+    assert err == cuda_drv.CUresult.CUDA_SUCCESS
+    try:
+        (err,) = cuda_drv.cuMemsetD8Async(blk.data_ptr(), 0xAB, nbytes, h)
+        assert err == cuda_drv.CUresult.CUDA_SUCCESS
+        (err,) = cuda_drv.cuStreamSynchronize(h)
+        assert err == cuda_drv.CUresult.CUDA_SUCCESS
+    finally:
+        cuda_drv.cuStreamDestroy(h)
+
+    done.set()
+    ta.join()
+    torch.cuda.synchronize()
+
+    assert bool((blk == 0xAB).all()), f"freed arena address {aptr:#x} was overwritten by thread A after clear_caches()"
+    for i, (out, ref) in enumerate(zip(outs, refs)):
+        assert same_bytes(out, ref), f"thread A output {i} mismatched reference"

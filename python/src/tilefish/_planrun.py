@@ -221,7 +221,9 @@ def clear_caches() -> None:
     progress on any thread to have enqueued its last launch and recorded the order event, and the ones that start meanwhile wait until this returns (they then
     find no arena and no binary, and make them again, cleanly). Then, under each arena's lock, the arena is freed only once the work of every run on it is done:
     every run waits for the one before it (the arena's order event), so waiting on the host for the last record of that event (``cuEventSynchronize``) waits for
-    all of them, whatever streams they ran on, and for the replays of a captured graph issued before this call. ``tilefish.runtime.clear_caches`` holds the gate
+    all of them, whatever streams they ran on, and for the replays of a captured graph issued before this call. For ``ordering="stream"`` arenas (which have no
+    order event), ``clear_caches`` synchronizes the arena's CUDA device so in-flight work on any stream of that device (including a per-thread default stream bound
+    on another host thread) finishes before the arena is freed. ``tilefish.runtime.clear_caches`` holds the gate
     across this and the unloading of the modules (after ``cuCtxSynchronize`` of every context that has one).
 
     A :class:`CapturedPlan` keeps its arena alive (the memory is not given back while it lives), but it cannot be replayed after this (its binaries are
@@ -241,13 +243,16 @@ def clear_caches() -> None:
         for b in backends:
             registry = b.arena_registry()
             arenas = list(registry.items())
+            synced_devices: "set[int]" = set()
             for (_, index), arena in arenas:
                 with arena.lock:
                     if arena.event is not None:
                         b.synchronize_event(arena.event, index)  # raises (and frees nothing) if it cannot wait: memory a kernel may still use is not given back
-                    elif arena.ordering == "stream" and arena.bound_stream is not None:
-                        with b.scope(index):
-                            b.synchronize_stream(arena.bound_stream)
+                    elif arena.ordering == "stream" and arena.bound_stream is not None and index not in synced_devices:
+                        # Synchronize the whole device rather than `bound_stream`: a per-thread default stream (0x2)
+                        # resolves to the calling thread's own stream, not the thread that bound the arena.
+                        b.synchronize_device(index)
+                        synced_devices.add(index)
             for key, arena in arenas:
                 with arena.lock:
                     if registry.get(key) is arena:
@@ -325,6 +330,10 @@ class Backend:
 
     def synchronize_stream(self, stream: int) -> None:
         """Wait on the host for everything enqueued on ``stream`` (what a run does when it cannot record the order event after its launches)."""
+        raise NotImplementedError
+
+    def synchronize_device(self, index: int) -> None:
+        """Wait on the host for all work queued on device ``index`` (used by ``clear_caches`` for ``ordering="stream"`` arenas)."""
         raise NotImplementedError
 
     def capture_id(self, stream: int) -> "int | None":
@@ -531,6 +540,9 @@ class TorchBackend(Backend):
         from . import _cuda
 
         _cuda.synchronize_stream(stream)
+
+    def synchronize_device(self, index: int) -> None:
+        self.torch.cuda.synchronize(index)
 
     def capture_id(self, stream: int) -> "int | None":
         from . import _cuda
