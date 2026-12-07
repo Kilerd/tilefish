@@ -3155,6 +3155,10 @@ fn the_gate_has_launch_shapes() {
     let desc = entry("desc_scale");
     assert_eq!(desc.launch.global_scratch_size, 256);
     assert!(desc.launch.global_scratch_align.is_some_and(|a| 256 % a == 0), "{:?}", desc.launch);
+    let pdl = entry("pdl_scale");
+    assert!((pdl.launch.launch_pdl, pdl.launch.cluster()) == (true, None));
+    let cluster_pdl = entry("cluster_pdl_scale");
+    assert_eq!((cluster_pdl.launch.launch_pdl, cluster_pdl.launch.cluster()), (true, Some([2, 1, 1])));
     let stems = [
         "product_scale",
         "persistent_scale",
@@ -3163,6 +3167,8 @@ fn the_gate_has_launch_shapes() {
         "cluster_scale",
         "cluster_swap",
         "desc_scale",
+        "pdl_scale",
+        "cluster_pdl_scale",
     ];
     for stem in stems {
         let kernel = manifest.kernel(&gpu.ctx, stem, &[], arch).unwrap_or_else(|e| panic!("{stem} loads: {e}"));
@@ -3228,8 +3234,16 @@ fn graph_capture_of_launch_shapes() {
     let (gpu, manifest) = (Gpu::new(), manifest());
     let arch = Arch::of_context(&gpu.ctx).unwrap();
     let stream = gpu.stream.cu_stream();
-    let stems =
-        ["cluster_scale", "cluster_swap", "desc_scale", "persistent_scale", "rows_by_bucket.TB4096", "product_scale"];
+    let stems = [
+        "cluster_scale",
+        "cluster_swap",
+        "desc_scale",
+        "persistent_scale",
+        "rows_by_bucket.TB4096",
+        "product_scale",
+        "pdl_scale",
+        "cluster_pdl_scale",
+    ];
     for stem in stems {
         let case = cases_where(&cases, |c| c["stem"] == stem).into_iter().last().expect("a case");
         let kernel = manifest.kernel(&gpu.ctx, stem, &[], arch).unwrap();
@@ -3270,6 +3284,130 @@ fn graph_capture_of_launch_shapes() {
         "rust gate: {} kernels of every launch shape captured in CUDA graphs (launch_raw and launch, regions) ran 3 times each and matched Python's replay",
         stems.len()
     );
+}
+
+/// Capturing a PDL kernel (`pdl_scale` and `cluster_pdl_scale`) after a predecessor kernel in Rust creates a
+/// `CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC` edge in the captured graph (`cuGraphGetEdges_v2`) and produces Python's bytes.
+#[test]
+fn pdl_graph_capture_creates_programmatic_edge() {
+    let cases = cases();
+    if !has_launch_shapes(&cases) {
+        eprintln!("no launch shape in this gate");
+        return;
+    }
+    let (gpu, manifest) = (Gpu::new(), manifest());
+    let arch = Arch::of_context(&gpu.ctx).unwrap();
+    let stream = gpu.stream.cu_stream();
+    for stem in ["pdl_scale", "cluster_pdl_scale"] {
+        let case = cases_where(&cases, |c| c["stem"] == stem).into_iter().last().expect("a pdl case");
+        let kernel = manifest.kernel(&gpu.ctx, stem, &[], arch).unwrap();
+        assert!(kernel.plan().launch_pdl(), "{stem} must have launch_pdl=true");
+        let tensors = tensors_of(&gpu, &case);
+        let expect_step1 = read(&gate_dir().join(case["tensors"][1]["expect"].as_str().unwrap()));
+        let shape = usizes(&tensors_json(&case)[0]["shape"]);
+        let mid = gpu.zeros(tensors[1].1.nbytes() as usize);
+        let mut out = gpu.zeros(tensors[1].1.nbytes() as usize);
+        gpu.stream.synchronize().unwrap();
+        // SAFETY: buffers outlive the captured graph and replays below, on this single stream.
+        let (x_reg, mid_reg, out_reg) = unsafe {
+            (
+                gpu.unbound_region(&tensors[0].1, tensors[0].1.nbytes()),
+                gpu.unbound_region(&mid, mid.nbytes()),
+                gpu.unbound_region(&out, out.nbytes()),
+            )
+        };
+        let mut graph: sys::CUgraph = std::ptr::null_mut();
+        // SAFETY: `stream` is a live stream of the current context.
+        unsafe {
+            assert_eq!(
+                sys::cuStreamBeginCapture_v2(stream, sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
+                sys::CUresult::CUDA_SUCCESS,
+                "cuStreamBeginCapture_v2"
+            );
+        }
+        let mut step1_args = [
+            TensorArg::new(x_reg, &shape, DType::F32, Access::In).unwrap(),
+            TensorArg::new(mid_reg, &shape, DType::F32, Access::Out).unwrap(),
+        ];
+        let mut step2_args = [
+            TensorArg::new(mid_reg, &shape, DType::F32, Access::In).unwrap(),
+            TensorArg::new(out_reg, &shape, DType::F32, Access::Out).unwrap(),
+        ];
+        kernel.launch(&gpu.stream, &mut step1_args).expect("step 1 capture");
+        kernel.launch(&gpu.stream, &mut step2_args).expect("step 2 capture");
+        // SAFETY: end matching capture on `stream`.
+        unsafe {
+            assert_eq!(sys::cuStreamEndCapture(stream, &mut graph), sys::CUresult::CUDA_SUCCESS, "cuStreamEndCapture");
+        }
+        // Inspect edges with cuGraphGetEdges_v2: must contain a PROGRAMMATIC edge from step 1 -> step 2.
+        let mut num_edges: usize = 0;
+        // SAFETY: querying edge count with null output buffers is defined by CUDA Driver API.
+        unsafe {
+            assert_eq!(
+                sys::cuGraphGetEdges_v2(
+                    graph,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut num_edges,
+                ),
+                sys::CUresult::CUDA_SUCCESS,
+                "cuGraphGetEdges_v2(count)"
+            );
+        }
+        assert_eq!(num_edges, 1, "{stem}: expected 1 edge between two sequential kernel launches");
+        let mut from = vec![std::ptr::null_mut(); num_edges];
+        let mut to = vec![std::ptr::null_mut(); num_edges];
+        let mut edge_data = vec![
+            sys::CUgraphEdgeData { from_port: 0, to_port: 0, type_: 0, reserved: [0; 5] };
+            num_edges
+        ];
+        // SAFETY: output vectors have capacity `num_edges`.
+        unsafe {
+            assert_eq!(
+                sys::cuGraphGetEdges_v2(graph, from.as_mut_ptr(), to.as_mut_ptr(), edge_data.as_mut_ptr(), &mut num_edges),
+                sys::CUresult::CUDA_SUCCESS,
+                "cuGraphGetEdges_v2(read)"
+            );
+        }
+        assert_eq!(
+            edge_data[0].type_,
+            sys::CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC as u8,
+            "{stem}: expected PROGRAMMATIC edge type, got {:?}",
+            edge_data[0]
+        );
+        assert_eq!(
+            edge_data[0].from_port,
+            sys::CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC as u8,
+            "{stem}: expected PROGRAMMATIC from_port"
+        );
+        assert_eq!(
+            edge_data[0].to_port,
+            sys::CU_GRAPH_KERNEL_NODE_PORT_DEFAULT as u8,
+            "{stem}: expected DEFAULT to_port"
+        );
+        // Instantiate, replay, and verify step 1 intermediate matches Python's replay and step 2 is 2*step1 + 1.
+        let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+        // SAFETY: `graph` is a valid captured graph and buffers remain live.
+        unsafe {
+            assert_eq!(sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0), sys::CUresult::CUDA_SUCCESS);
+            assert_eq!(sys::cuGraphLaunch(exec, stream), sys::CUresult::CUDA_SUCCESS);
+        }
+        gpu.stream.synchronize().unwrap();
+        assert_eq!(gpu.download(&mid), expect_step1, "{stem}: step 1 bytes differ from Python replay");
+        let out_bytes = gpu.download(&out);
+        let step1_f32: Vec<f32> = expect_step1.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect();
+        let out_f32: Vec<f32> = out_bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect();
+        let expected_step2: Vec<f32> = step1_f32.iter().map(|&v| v * 2.0 + 1.0).collect();
+        assert_eq!(out_f32, expected_step2, "{stem}: step 2 values differ");
+        // SAFETY: destroy graph handles.
+        unsafe {
+            let _ = sys::cuGraphExecDestroy(exec);
+            let _ = sys::cuGraphDestroy(graph);
+        }
+        gpu.stream.memset_zeros(&mut out.slice).unwrap();
+    }
+    println!("rust gate: PDL kernels (plain and cluster) form PROGRAMMATIC graph edges and match Python bytes");
 }
 
 /// A kernel with a global scratch is refused a scratch that is too small, misaligned or one of its own tensors, before anything is launched.

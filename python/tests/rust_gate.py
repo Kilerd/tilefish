@@ -877,6 +877,8 @@ def build_cases():
     cases += plain("cluster_swap", "cluster_swap", args_flat, ((1,),), seeds=(0,), check=must_be(swap_reference), may_be_zero=("y",))
     cases += plain("cluster_swap", "cluster_swap", args_flat, ((200,), (1000,), (70000,)), seeds=(0,), check=must_be(swap_reference))
     cases += plain("desc_scale", "desc_scale", args_flat, ((1, 64), (100, 64), (1000, 64)), seeds=(0,), check=must_be(lambda x: x * 2))
+    cases += plain("pdl_scale", "pdl_scale", args_flat, ((1,), (1000,), (65537,)), seeds=(0,), check=must_be(lambda x: x * 2 + 1))
+    cases += plain("cluster_pdl_scale", "cluster_pdl_scale", args_flat, ((1,), (1000,), (65537,)), seeds=(0,), check=must_be(lambda x: x * 2 + 1))
     # -- CuTe DSL kernels (cute_kernels.py, with the DSL and the CUTLASS examples): one binary per bucket, each launched with the parameters, grid and
     # cluster of the compiled host function (pointers, the TMA descriptors the DSL encoded, constant bytes)
     for rows in (64, 4096):
@@ -1498,6 +1500,7 @@ def plan_graphs():
             ("bucket_plan", lk.bucket_plan, False, bucket_cases),
             ("cluster_plan", lk.cluster_plan, False, flat_cases),
             ("scratch_plan", lk.scratch_plan, False, scratch_cases),
+            ("pdl_plan", lk.pdl_plan, False, flat_cases),
         ]
 
     cute = cute_ops()

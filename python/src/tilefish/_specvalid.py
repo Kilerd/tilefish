@@ -611,14 +611,21 @@ def check_cluster(c: Any, where: str) -> None:
 
 
 def check_launch_shapes(d: "dict[str, Any]") -> None:
-    """The launch shapes a spec may have (schema 3): ``num_ctas`` (2, 4 or 8), ``persistent`` (:func:`check_persistent`) and ``global_scratch`` (bytes
-    per CTA, 1 to 2**20), each written only when it is not the default."""
+    """The launch shapes a spec may have (schema 3): ``num_ctas`` (2, 4 or 8), ``persistent`` (:func:`check_persistent`), ``global_scratch`` (bytes
+    per CTA, 1 to 2**20) and ``launch_pdl`` (``True``), each written only when it is not the default."""
     if "num_ctas" in d and (not is_int(d["num_ctas"]) or d["num_ctas"] not in NUM_CTAS):
         bad(f"num_ctas is one of {list(NUM_CTAS)} (it is not written when it is 1), got {d['num_ctas']!r}")
     if "persistent" in d:
         check_persistent(d["persistent"], d.get("grid"))
     if "global_scratch" in d and (not is_int(d["global_scratch"]) or not 1 <= d["global_scratch"] <= MAX_GLOBAL_SCRATCH):
         bad(f"global_scratch is an int from 1 to {MAX_GLOBAL_SCRATCH} (bytes per CTA; not written when it is 0), got {d['global_scratch']!r}")
+    if "launch_pdl" in d and d["launch_pdl"] is not True:
+        bad(f"launch_pdl is true (not written when it is false), got {d['launch_pdl']!r}")
+    if d.get("launch_pdl") is True and "global_scratch" in d:
+        bad(
+            f"launch_pdl cannot be combined with global_scratch ({d['global_scratch']} bytes per CTA): "
+            "programmatic dependent launch overlaps with earlier kernels on the stream and cannot share the host's global scratch or plan workspace"
+        )
 
 
 CUTE_REF = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_<>][A-Za-z0-9_<>]*)*(?:\(\))?\Z")
@@ -777,13 +784,14 @@ def validate_spec(d: Any) -> None:
     # those of an extern declared with enable_fp_fusion= too; language only in the spec of a Gluon kernel (extern(gluon=...))
     # (and implementation only in the spec of one implementation of an op declared with extern(by_arch=...))
     optional = ["enable_fp_fusion", "source_sha256", "dims", "language", "implementation"] if schema >= DIGEST_SCHEMA else []
-    # the launch shapes of schema 3: a cluster of CTAs per program, a persistent grid, the global scratch of a CTA (each only when it is not the default)
-    launch_shapes = ["num_ctas", "persistent", "global_scratch"] if schema >= STRIDED_SCHEMA else []
+    # the launch shapes of schema 3: a cluster of CTAs per program, a persistent grid, the global scratch of a CTA, PDL (each only when it is not the default)
+    launch_shapes = ["num_ctas", "persistent", "global_scratch", "launch_pdl"] if schema >= STRIDED_SCHEMA else []
     required = TOP_KEYS_V2 if schema >= DIGEST_SCHEMA else TOP_KEYS
     if is_binary:
         required = [k for k in required if k not in ("triton", "num_warps", "num_stages")] + ["binary"]
         optional = ["dims", "implementation"]  # (implementation: one implementation of an op declared with extern(by_arch=...))
-        launch_shapes = ["persistent"] if schema >= STRIDED_SCHEMA else []
+        is_cute_bin = isinstance(binary, dict) and binary.get("kind") == "cute"
+        launch_shapes = (["persistent"] if is_cute_bin else ["persistent", "launch_pdl"]) if schema >= STRIDED_SCHEMA else []
     _keys(d, "spec", required, optional + launch_shapes)
     check_launch_shapes(d)
     if "source_sha256" in d and not (isinstance(d["source_sha256"], str) and _DIGEST.match(d["source_sha256"])):

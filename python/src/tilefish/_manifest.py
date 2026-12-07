@@ -58,11 +58,13 @@ from ._build import (
     CUTE_DIGEST_KIND,
     ENTRY_KIND_TRITON,
     MAX_WARPS,
+    MIN_PDL_ARCH,
     BuiltKernel,
     LaunchAttributes,
     check_cute_entry,
     expected_entry,
     is_cute,
+    parse_arch,
 )
 from ._ir import LANGUAGE_OF_KIND, digest_kind
 from .errors import TilefishManifestError
@@ -351,20 +353,35 @@ class Manifest:
             launch = LaunchAttributes.from_dict(entry["launch"])
         except (KeyError, TypeError, ValueError) as e:
             raise TilefishManifestError(f"'{spec.stem}' ({arch}): the launch attributes are malformed: {e}") from e
+        if launch.launch_pdl and parse_arch(arch) < MIN_PDL_ARCH:
+            raise TilefishManifestError(
+                f"the manifest entry for '{spec.stem}' ({arch}) enables programmatic dependent launch (launch_pdl=True), which requires "
+                f"sm_{MIN_PDL_ARCH} or newer"
+            )
+        if launch.launch_pdl and launch.global_scratch_size:
+            raise TilefishManifestError(
+                f"the manifest entry for '{spec.stem}' ({arch}) combines programmatic dependent launch (launch_pdl=True) with "
+                f"global_scratch_size={launch.global_scratch_size}: PDL overlaps with earlier kernels on the stream and cannot share the host's "
+                "global scratch or plan workspace"
+            )
         # the cluster, the global scratch and the persistent grid a launch is given are the declaration's (a binary of another one is another
         # binary): a prebuilt binary's cluster as declared, a Triton kernel's num_ctas CTAs (its compiler lays them out); the persistent grid both
         # ways (a host launches an entry's own)
-        if is_cute(spec):  # the compiled kernel's cluster (the reader held it to at most 8 CTAs)
+        if is_cute(spec):  # the compiled kernel's cluster and PDL (the reader held the cluster to at most 8 CTAs)
             same_cluster = True
+            same_pdl = True
         elif spec.binary is not None:
             same_cluster = list(launch.cluster_dims) == list(spec.binary.get("cluster", [1, 1, 1]))
+            same_pdl = launch.launch_pdl == spec.launch_pdl
         else:
             same_cluster = launch.num_ctas == spec.num_ctas == math.prod(launch.cluster_dims)
-        if not same_cluster or launch.global_scratch_size != spec.global_scratch or entry.get("persistent") != spec.persistent:
+            same_pdl = launch.launch_pdl == spec.launch_pdl
+        if not same_cluster or not same_pdl or launch.global_scratch_size != spec.global_scratch or entry.get("persistent") != spec.persistent:
             raise TilefishManifestError(
                 f"the manifest entry for '{spec.stem}' ({arch}) is not what the compile spec asks for: its launch has the cluster "
-                f"{list(launch.cluster_dims)}, {launch.global_scratch_size} bytes of global scratch per CTA and the persistent grid "
-                f"{entry.get('persistent')}, the spec gives {spec.binary.get('cluster', [1, 1, 1]) if spec.binary is not None else spec.num_ctas} CTAs, "
+                f"{list(launch.cluster_dims)}, launch_pdl={launch.launch_pdl}, {launch.global_scratch_size} bytes of global scratch per CTA and the "
+                f"persistent grid {entry.get('persistent')}, the spec gives "
+                f"{spec.binary.get('cluster', [1, 1, 1]) if spec.binary is not None else spec.num_ctas} CTAs, launch_pdl={spec.launch_pdl}, "
                 f"{spec.global_scratch} and {spec.persistent}"
             )
         try:
