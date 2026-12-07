@@ -125,7 +125,42 @@ def tiles(a: Tensor[M, K, f16], b: Tensor[N, K, f16], c: Out[Tensor[M, N, f16]],
 def rows(x: Tensor[TB, 128, f32], y: Out[Tensor[TB, 128, f32]], n_rows: TB, BLOCK_T: const = 32): ...
 ```
 
-grid 在每次启动时计算，从不求解，所以它可以让维度相乘（一个二进制文件适用于所有 `T` 和 `C`）。**持久化（persistent）** grid 是 tile 的个数，host 在加载该二进制文件的设备上（或在它声明自己运行的分区上：Rust 中是 `Manifest::with_sm_partition`，Python 中是 `tilefish.runtime.sm_partition(n)`）每个 SM（流式多处理器）最多启动 `programs_per_sm` 个 program，所以在 MIG 切片上导出的 manifest 也能在整块 GPU 上运行；kernel 以 `tl.num_programs(0)` 为步长遍历 tile，并保证其字节不取决于运行多少个 program，除非它声明自己针对的 SM 数（`sm_count=30`：一个持久化归约），此时 SM 数不同的 host 会拒绝它。`by_bucket=` 为分桶维度的每个 bucket 指定各自的编译期配置（warp 数、stage 数、CTA（线程块）数、const 的取值），每个二进制文件都按自己的配置构建、计算键和 digest。`num_ctas=2`（Triton 的编译选项）让一个 program 在由 2 个 CTA 组成的 cluster（线程块簇）上运行，预构建二进制文件则声明 `cluster=(2, 1, 1)`：两个 host 都用 `cuLaunchKernelEx` 加上该 cluster 启动它，grid 以 cluster 为单位计数。`global_scratch=256` 是编译出的 kernel 的每个 CTA 所寻址的全局 scratch（设备端 TMA 描述符把它们的描述符写在那里），构建会对照 Triton 的元数据检查它：Python 每次启动时分配它，Rust crate 把它作为一次启动的最后一个张量接收（`Plan::tensor_names()` 以 `global_scratch` 结尾），plan 则由其 workspace（工作区）提供。profile scratch、PDL 和 cooperative launch 仍然被拒绝。
+grid 在每次启动时计算，从不求解，所以它可以让维度相乘（一个二进制文件适用于所有 `T` 和 `C`）。**持久化（persistent）** grid 是 tile 的个数，host 在加载该二进制文件的设备上（或在它声明自己运行的分区上：Rust 中是 `Manifest::with_sm_partition`，Python 中是 `tilefish.runtime.sm_partition(n)`）每个 SM（流式多处理器）最多启动 `programs_per_sm` 个 program，所以在 MIG 切片上导出的 manifest 也能在整块 GPU 上运行；kernel 以 `tl.num_programs(0)` 为步长遍历 tile，并保证其字节不取决于运行多少个 program，除非它声明自己针对的 SM 数（`sm_count=30`：一个持久化归约），此时 SM 数不同的 host 会拒绝它。`by_bucket=` 为分桶维度的每个 bucket 指定各自的编译期配置（warp 数、stage 数、CTA（线程块）数、const 的取值），每个二进制文件都按自己的配置构建、计算键和 digest。`num_ctas=2`（Triton 的编译选项）让一个 program 在由 2 个 CTA 组成的 cluster（线程块簇）上运行，预构建二进制文件则声明 `cluster=(2, 1, 1)`：两个 host 都用 `cuLaunchKernelEx` 加上该 cluster 启动它，grid 以 cluster 为单位计数。`global_scratch=256` 是编译出的 kernel 的每个 CTA 所寻址的全局 scratch（设备端 TMA 描述符把它们的描述符写在那里），构建会对照 Triton 的元数据检查它：Python 每次启动时分配它，Rust crate 把它作为一次启动的最后一个张量接收（`Plan::tensor_names()` 以 `global_scratch` 结尾），plan 则由其 workspace（工作区）提供。profile scratch 和 cooperative launch 仍然被拒绝。
+
+**程序化依赖启动（PDL：`launch_pdl=True`，`sm_90+`）。** 在 `sm_90` 及更新的 GPU 上，`@tilefish.extern`（`triton=`、`gluon=`、`ptx=`、`cubin=`）以及按架构实现（`tilefish.impl(..., launch_pdl=True)`）可以声明 `launch_pdl=True`：
+
+```python
+import tilefish
+import triton
+import triton.language as tl
+
+@triton.jit
+def scaled_add_pdl(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    tl.extra.cuda.gdc_wait()
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0)
+    tl.store(y_ptr + offs, x * 2.0, mask=mask)
+    tl.extra.cuda.gdc_launch_dependents()
+
+N = tilefish.Dim("N")
+
+@tilefish.extern(
+    triton=scaled_add_pdl,
+    num_warps=4,
+    launch_pdl=True,
+    grid=lambda N, BLOCK: (tilefish.cdiv(N, BLOCK),),
+)
+def scaled_add(x: tilefish.Tensor[N, tilefish.f32], y: tilefish.Out[tilefish.Tensor[N, tilefish.f32]], n: N, BLOCK: tilefish.const = 256): ...
+```
+
+Python 和 Rust 两个 host 在启动 `launch_pdl=True` 的 kernel 时，都会通过 `cuLaunchKernelEx` 设置 `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`（`programmaticStreamSerializationAllowed = 1`），并在构建期、manifest 加载期和设备加载期统一拒绝 `sm_90` 以下架构的 `launch_pdl=True`。在 CUDA stream capture 期间（包括外层 `torch.cuda.graph` 以及 `tilefish.capture` / `PlanRun::capture`），同一条流上直接相邻的两个 kernel 会自动形成 `CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC` 依赖边——与非 tilefish kernel（例如外部 GEMM 库或 PyTorch kernel）相邻时同样成立。对于 CuTe DSL extern（`cute=`），不需要在 `@tilefish.extern` 上写 `launch_pdl=`：构建过程会从编译后 host 函数的捕获启动中自动检测 `use_pdl=True`。
+
+**PDL 的 kernel 作者责任。** 声明 `launch_pdl=True` 仅允许硬件在上游 kernel 退出前提前启动当前（次级）kernel；tilefish 不会改写或静态分析 kernel 内部的访存顺序。kernel 作者必须保证：
+
+* 在读取上游 kernel 的任何输出之前，显式调用 `tl.extra.cuda.gdc_wait()`（Triton）、`cute.arch.griddepcontrol_wait()`（CuTe DSL）、`griddepcontrol.wait;`（PTX）或 `cudaGridDependencySynchronize()`（CUDA C++）。只有在 wait 之前不依赖上游输出的准备工作（例如索引计算、加载静态权重或 scale）可以提前执行。
+* **不要给读取上游输出的指针加 `const __restrict__` 或通过 `ld.global.nc` 加载。** 在 CUDA C++ / PTX 中，给激活输入指针标 `const __restrict__`（或走非相干只读缓存 `ld.global.nc`）会允许 `nvcc`/`ptxas` 把全局内存读**提前重排到 `cudaGridDependencySynchronize()`（`ACQBULK`）之前**，导致次级 kernel 静默读到上游尚未写完或未初始化的内存。请只对静态只读权重使用 `const __restrict__`，并用 `compute-sanitizer --tool racecheck` 验证 PDL kernel。
+* 当上游（主）kernel 希望提前触发下游 PDL kernel 时，在主 kernel 内部调用 `tl.extra.cuda.gdc_launch_dependents()` / `griddepcontrol.launch_dependents;` / `cudaTriggerProgrammaticLaunchCompletion()`（这与主 kernel 自身是否声明 `launch_pdl=True` 正交）。
 
 **已 pin 的 cuBLASLt GEMM（通用矩阵乘）。** 作用于 `(a: Tensor[M, K, bf16], b: Tensor[N, K, bf16]) -> Tensor[M, N, bf16]` 的 `@tilefish.library("gemm", acc=f32, impl="cublaslt.gemm")` 用 f32 累加器和一次舍入计算 `a @ b.T`（`impl="cublaslt.gemm_bias"` 增加 `bias: Tensor[N, bf16]`，在舍入之前以 f32 相加）。对每个 `(M, N, K, bias)`（`M` 取自其 bucket），在固定的 workspace 上限（8 519 680 字节，torch 的默认值；可用 `workspace_bytes=` 修改）下 cuBLASLt 启发式排在第一位的算法被 pin 住：它的 64 字节连同选出它的 cuBLASLt 版本、以及选出它时所在设备的 SM 数（`sm_count`：MIG 切片的 SM 比整块 GPU 少），写入 manifest 的 `library` 段；`replay` 运行这个算法，并拒绝其他 cuBLASLt 版本和 SM 数不同的设备（"re-export the manifest on this device"）。`jit` 以同样方式在内存中按设备 pin，所以 `jit` 和 `replay` 运行同一个算法。绑定是通过 ctypes 调用进程已加载的 `libcublasLt`（torch 的那个）；操作数是连续且 16 字节对齐的（尚不支持带步长的操作数）。
 

@@ -344,18 +344,19 @@ def capture(**kw):
 
 
 def test_the_launch_is_the_captured_one_and_the_grid_counts_clusters():
-    grid, block, shared, cluster = _cute.launch_of([capture(), capture(), capture()], "kern", "gemm")
-    assert (grid, block, shared, cluster) == ((4, 8, 1), (128, 1, 1), 213248, (2, 1, 1))
+    grid, block, shared, cluster, pdl = _cute.launch_of([capture(), capture(), capture()], "kern", "gemm")
+    assert (grid, block, shared, cluster, pdl) == ((4, 8, 1), (128, 1, 1), 213248, (2, 1, 1), False)
     assert _cute.grid_text(grid) == "(4, 8, 1)"
     assert _cute.launch_of([capture(cluster=(1, 1, 1), policy=0)] * 2, "kern", "k")[0] == (8, 8, 1)
+    assert _cute.launch_of([capture(pdl=True)] * 2, "kern", "gemm")[4] is True
 
 
 @pytest.mark.parametrize(
     "caps, message",
     [
         ([capture(), capture(grid=(16, 8, 1))], "the captured launches differ"),
+        ([capture(pdl=False), capture(pdl=True)], "the captured launches differ"),
         ([capture(name="other")] * 2, "of the function 'other'"),
-        ([capture(pdl=True)] * 2, "programmatic dependent launch"),
         ([capture(cooperative=True)] * 2, "a cooperative launch"),
         ([capture(cluster=(4, 4, 1))] * 2, "more than the portable 8"),
         ([capture(policy=2)] * 2, "the cluster scheduling policy 2"),

@@ -284,9 +284,11 @@ own, and Triton 3.5.1 reports the total after warp specialisation (`ttg.total-nu
 * `shared`: Triton's `metadata.shared`, the dynamic shared memory;
 * `launch`: `cluster_dims`, `num_ctas`, the scratch sizes, PDL and a cooperative launch.
 
-A thread-block cluster (section 4.5) and a global scratch (section 4.6) are launched since tilefish 0.0.7 and crate 0.0.5; what neither host sets up is
-still refused when the binary is loaded: profile scratch, programmatic dependent launch and a cooperative launch. Every launch uses these values, in
-Python and in Rust: a single launch, a step of a plan, and a launch captured in a CUDA graph.
+A thread-block cluster (section 4.5) and a global scratch (section 4.6) are launched since tilefish 0.0.7 and crate 0.0.5, and programmatic
+dependent launch (`launch_pdl: true`, on `sm_90` and newer) is launched with `cuLaunchKernelEx` and
+`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` (refused below `sm_90`, and for a `triton` entry `options.launch_pdl` must be `true`
+exactly when `launch.launch_pdl` is `true`). What neither host sets up is still refused when the binary is loaded: profile scratch and a cooperative
+launch. Every launch uses these values, in Python and in Rust: a single launch, a step of a plan, and a launch captured in a CUDA graph.
 
 **The build** (`_build.build`) checks what Triton did:
 * a kernel whose TTGIR has no `ttg.warp_specialize` region must have exactly the declared `num_warps`. A silent change is refused: "the compile
@@ -876,8 +878,9 @@ A prebuilt binary is a kernel Triton does not compile: PTX assembled by `ptxas`,
   maximum, as for Triton).
 * `grid`: an expression over the dimension names, as in schema 2.
 * `launch`: the zero value `{"global_scratch_size": 0, "profile_scratch_size": 0, "launch_pdl": false, "cluster_dims": [1,1,1], "num_ctas": 1,
-  "cooperative": false}`, so a plain `cuLaunchKernel` runs it; or, for a binary declared with a thread-block cluster (`cluster=(2, 1, 1)`, section 4.5),
-  that value with its `cluster_dims` and their product as `num_ctas`, launched with `cuLaunchKernelEx` (its grid counts clusters).
+  "cooperative": false}`, so a plain `cuLaunchKernel` runs it; or, for a binary declared with a thread-block cluster (`cluster=(2, 1, 1)`, section 4.5)
+  and/or programmatic dependent launch (`launch_pdl=True` on `sm_90+`), that value with its `cluster_dims`/`num_ctas` and/or `launch_pdl: true`,
+  launched with `cuLaunchKernelEx` (its grid counts clusters).
 * `ptx_target`: for PTX the `--gpu-name` the PTX was assembled for (`sm_103a` when the PTX has `.target sm_103a`, else `sm_<arch>`); for a cubin `""`.
 * `binary`: `{"source": "cubin"}` or `{"source": "ptx", "ptxas_flags": [<strings>]}` (exactly those keys; the flags are the argument vector given to
   `ptxas` before the file names: `["-lineinfo", "-v", "--gpu-name=sm_103a"]`, the flags Triton 3.5 passes, in the same spelling, since ptxas records

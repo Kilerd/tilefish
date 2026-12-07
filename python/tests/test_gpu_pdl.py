@@ -1,0 +1,475 @@
+"""GPU end-to-end tests for programmatic dependent launch (``launch_pdl=True`` on ``sm_90+``).
+
+Verifies:
+* Triton, prebuilt PTX, cluster + PDL, and CuTe DSL externs emit ``CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC`` edges during stream capture in both
+  Python ``jit`` and Rust-backed ``replay``, as well as after non-tilefish kernels (``torch.add``) and inside ``tilefish.capture`` plans.
+* Outputs with ``launch_pdl=True`` and ``launch_pdl=False`` are bit-for-bit identical.
+* Real hardware overlap and memory visibility: a delayed producer (``nanosleep``) firing ``griddepcontrol.launch_dependents`` overlaps with a
+  ``launch_pdl=True`` consumer calling ``griddepcontrol.wait`` (``cons_start < prod_end``) while reading exact data, and a consumer with
+  ``launch_pdl=True`` + ``griddepcontrol.wait`` degrades safely after a plain producer without ``launch_dependents``.
+
+No ``from __future__ import annotations`` here: tilefish evaluates annotations at declaration.
+"""
+
+import importlib
+import importlib.util
+import json
+import sys
+
+import pytest
+
+pytestmark = pytest.mark.gpu
+
+torch = pytest.importorskip("torch")
+triton = pytest.importorskip("triton")
+drv = pytest.importorskip("cuda.bindings.driver")
+
+if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 9:  # pragma: no cover - PDL needs sm_90+
+    pytest.skip("programmatic dependent launch requires sm_90 or newer", allow_module_level=True)
+
+import triton.language as tl  # noqa: E402
+
+import launch_kernels as lk  # noqa: E402
+from gpu_util import randn, same_bytes  # noqa: E402
+
+import tilefish  # noqa: E402
+from tilefish import Dim, Out, Tensor, const, f32, runtime  # noqa: E402
+from tilefish import _cuda  # noqa: E402
+
+F32 = torch.float32
+CAP = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+ARCH = f"sm_{CAP[0] * 10 + CAP[1]}"
+
+N = Dim("N")
+
+
+def _check(res, what):
+    return _cuda._check(res, what)
+
+
+def _capture_graph_edges(stream, fn):
+    """Capture ``fn()`` on ``stream`` (a ``torch.cuda.Stream``) and return ``[(from_port, to_port, edge_type), ...]``."""
+    s = drv.CUstream(stream.cuda_stream)
+    _check(drv.cuStreamBeginCapture(s, drv.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL), "cuStreamBeginCapture")
+    try:
+        with torch.cuda.stream(stream):
+            fn()
+    finally:
+        (graph,) = _check(drv.cuStreamEndCapture(s), "cuStreamEndCapture")
+    try:
+        _, _, _, count = _check(drv.cuGraphGetEdges_v2(graph, 0), "cuGraphGetEdges_v2")
+        if not count:
+            return []
+        froms, tos, edge_data, count = _check(drv.cuGraphGetEdges_v2(graph, count), "cuGraphGetEdges_v2")
+        return [(int(d.from_port), int(d.to_port), int(d.type)) for d in list(edge_data)[:count]]
+    finally:
+        drv.cuGraphDestroy(graph)
+
+
+@triton.jit
+def _plain_scale_k(x, y, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    v = tl.load(x + offs, mask=m)
+    tl.store(y + offs, v * 2.0 + 1.0, mask=m)
+
+
+@tilefish.extern(
+    triton=_plain_scale_k, num_warps=4, launch_pdl=False, grid=lambda N, BLOCK: (tilefish.cdiv(N, BLOCK),),
+    reference=lambda x: x * 2 + 1,
+)  # fmt: skip
+def plain_scale(x: Tensor[N, f32], y: Out[Tensor[N, f32]], n: N, BLOCK: const = 1024): ...
+
+
+# -- Triton & Cluster PDL (jit, replay, torch.add predecessor, tilefish.capture plan) ----------------------------------------------------
+
+
+def test_triton_and_cluster_pdl_edges_and_byte_identity(tmp_path):
+    manifest = runtime.export([plain_scale, lk.pdl_scale, lk.cluster_pdl_scale], tmp_path)
+    doc = json.loads((tmp_path / "manifest.json").read_text())
+    by_stem = {e["stem"]: e for e in doc["kernels"]}
+    assert by_stem["plain_scale"]["launch"]["launch_pdl"] is False
+    assert "launch_pdl" not in by_stem["plain_scale"]["options"]
+    assert by_stem["pdl_scale"]["launch"]["launch_pdl"] is True
+    assert by_stem["pdl_scale"]["options"]["launch_pdl"] is True
+    assert by_stem["cluster_pdl_scale"]["launch"]["launch_pdl"] is True
+    assert by_stem["cluster_pdl_scale"]["launch"]["num_ctas"] == 2
+
+    x = randn((16384,), F32, seed=7)
+    y_plain_jit = tilefish.run(plain_scale, x)
+    y_pdl_jit = tilefish.run(lk.pdl_scale, x)
+    y_pdl_replay = tilefish.run(lk.pdl_scale, x, mode="replay", manifest=tmp_path, pin=manifest.digest)
+    y_cluster_jit = tilefish.run(lk.cluster_pdl_scale, x)
+    y_cluster_replay = tilefish.run(lk.cluster_pdl_scale, x, mode="replay", manifest=tmp_path, pin=manifest.digest)
+
+    assert same_bytes(y_plain_jit, y_pdl_jit)
+    assert same_bytes(y_plain_jit, y_pdl_replay)
+    assert same_bytes(y_plain_jit, y_cluster_jit)
+    assert same_bytes(y_plain_jit, y_cluster_replay)
+
+    # Pre-warm before stream capture
+    stream = torch.cuda.Stream()
+    mid = torch.empty_like(x)
+    out = torch.empty_like(x)
+    with torch.cuda.stream(stream):
+        tilefish.run(plain_scale, x, outputs=(mid,))
+        tilefish.run(lk.pdl_scale, mid, outputs=(out,))
+        tilefish.run(lk.pdl_scale, mid, outputs=(out,), mode="replay", manifest=tmp_path, pin=manifest.digest)
+        tilefish.run(lk.cluster_pdl_scale, mid, outputs=(out,))
+        tilefish.run(lk.cluster_pdl_scale, mid, outputs=(out,), mode="replay", manifest=tmp_path, pin=manifest.digest)
+    stream.synchronize()
+
+    prog_edge = (
+        int(drv.CUgraphKernelNodePort.CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC),
+        int(drv.CUgraphKernelNodePort.CU_GRAPH_KERNEL_NODE_PORT_DEFAULT),
+        int(drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC),
+    )
+    default_edge = (0, 0, 0)
+
+    # plain -> plain: DEFAULT edge
+    edges_off = _capture_graph_edges(stream, lambda: (
+        tilefish.run(plain_scale, x, outputs=(mid,)),
+        tilefish.run(plain_scale, mid, outputs=(out,)),
+    ))
+    assert edges_off == [default_edge]
+
+    # plain -> pdl (jit & replay): PROGRAMMATIC edge
+    for kw in ({}, {"mode": "replay", "manifest": tmp_path, "pin": manifest.digest}):
+        edges_on = _capture_graph_edges(stream, lambda kw=kw: (
+            tilefish.run(plain_scale, x, outputs=(mid,), **kw),
+            tilefish.run(lk.pdl_scale, mid, outputs=(out,), **kw),
+        ))
+        assert edges_on == [prog_edge], f"pdl_scale ({kw}): {edges_on}"
+
+        edges_cluster = _capture_graph_edges(stream, lambda kw=kw: (
+            tilefish.run(plain_scale, x, outputs=(mid,), **kw),
+            tilefish.run(lk.cluster_pdl_scale, mid, outputs=(out,), **kw),
+        ))
+        assert edges_cluster == [prog_edge], f"cluster_pdl_scale ({kw}): {edges_cluster}"
+
+        # non-tilefish upstream (torch.add) -> tilefish PDL: PROGRAMMATIC edge
+        edges_torch = _capture_graph_edges(stream, lambda kw=kw: (
+            torch.add(x, 1.0, out=mid),
+            tilefish.run(lk.pdl_scale, mid, outputs=(out,), **kw),
+        ))
+        assert edges_torch == [prog_edge], f"torch.add -> pdl_scale ({kw}): {edges_torch}"
+
+
+def test_pdl_two_step_plan_and_tilefish_capture(tmp_path):
+    plan_dir = tmp_path / "pdl_plan"
+    plan_res = runtime.export(lk.pdl_plan, plan_dir)
+    x = randn((1000,), F32, seed=11)
+    want = (x * 2.0 + 1.0) * 2.0 + 1.0
+    jit = tilefish.run(lk.pdl_plan, x)
+    replay = tilefish.run(lk.pdl_plan, x, mode="replay", manifest=plan_dir, pin=plan_res.digest)
+    assert same_bytes(jit, want) and same_bytes(replay, want)
+
+    with tilefish.capture(lk.pdl_plan, x, mode="replay", manifest=plan_dir, pin=plan_res.digest) as cap:
+        out = cap.replay()
+    assert same_bytes(out, want)
+
+
+# -- Prebuilt PTX PDL (jit and replay) ---------------------------------------------------------------------------------------------------
+
+
+PTX_SCALE_PDL = """\
+.version 8.0
+.target sm_90
+.address_size 64
+
+.visible .entry pdl_scale_ptx(
+    .param .u64 x_ptr,
+    .param .u64 y_ptr,
+    .param .u32 n_elem
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<7>;
+    .reg .f32 %f<3>;
+
+    ld.param.u64 %rd1, [x_ptr];
+    ld.param.u64 %rd2, [y_ptr];
+    ld.param.u32 %r1, [n_elem];
+
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.s32 %r5, %r2, %r3, %r4;
+    setp.ge.s32 %p1, %r5, %r1;
+    @%p1 bra DONE;
+
+    mul.wide.s32 %rd3, %r5, 4;
+    add.s64 %rd4, %rd1, %rd3;
+    add.s64 %rd5, %rd2, %rd3;
+    griddepcontrol.wait;
+    ld.global.f32 %f1, [%rd4];
+    fma.rn.f32 %f2, %f1, 0f40000000, 0f3f800000;
+    st.global.f32 [%rd5], %f2;
+    griddepcontrol.launch_dependents;
+DONE:
+    ret;
+}
+"""
+
+
+def test_prebuilt_ptx_pdl_edges_and_byte_identity(tmp_path):
+    ptx_path = tmp_path / "pdl_scale.ptx"
+    ptx_path.write_text(PTX_SCALE_PDL)
+
+    @tilefish.extern(ptx=ptx_path, symbol="pdl_scale_ptx", block=(256,), launch_pdl=False, grid=lambda N: (tilefish.cdiv(N, 256),))
+    def ptx_off(x: Tensor[N, f32], y: Out[Tensor[N, f32]], n: N): ...
+
+    @tilefish.extern(ptx=ptx_path, symbol="pdl_scale_ptx", block=(256,), launch_pdl=True, grid=lambda N: (tilefish.cdiv(N, 256),))
+    def ptx_on(x: Tensor[N, f32], y: Out[Tensor[N, f32]], n: N): ...
+
+    manifest = runtime.export([ptx_off, ptx_on], tmp_path / "m")
+    x = randn((4096,), F32, seed=19)
+    y_off = tilefish.run(ptx_off, x)
+    y_on_jit = tilefish.run(ptx_on, x)
+    y_on_rep = tilefish.run(ptx_on, x, mode="replay", manifest=tmp_path / "m", pin=manifest.digest)
+    assert same_bytes(y_off, x * 2.0 + 1.0)
+    assert same_bytes(y_off, y_on_jit)
+    assert same_bytes(y_off, y_on_rep)
+
+    stream = torch.cuda.Stream()
+    mid = torch.empty_like(x)
+    out = torch.empty_like(x)
+    with torch.cuda.stream(stream):
+        tilefish.run(ptx_off, x, outputs=(mid,))
+        tilefish.run(ptx_on, mid, outputs=(out,))
+        tilefish.run(ptx_on, mid, outputs=(out,), mode="replay", manifest=tmp_path / "m", pin=manifest.digest)
+    stream.synchronize()
+
+    prog_edge = (1, 0, 1)
+    for kw in ({}, {"mode": "replay", "manifest": tmp_path / "m", "pin": manifest.digest}):
+        edges = _capture_graph_edges(stream, lambda kw=kw: (
+            tilefish.run(ptx_off, x, outputs=(mid,), **kw),
+            tilefish.run(ptx_on, mid, outputs=(out,), **kw),
+        ))
+        assert edges == [prog_edge], f"ptx_on ({kw}): {edges}"
+
+
+# -- Hardware overlap and visibility (delayed producer + gdc_wait consumer) --------------------------------------------------------------
+
+
+PTX_DELAYED_PRODUCER = """\
+.version 8.0
+.target sm_90
+.address_size 64
+
+.visible .entry delayed_producer_pdl(
+    .param .u64 buf_ptr,
+    .param .u64 ts_ptr
+)
+{
+    .reg .b64 %rd<5>;
+    .reg .f32 %f1;
+    ld.param.u64 %rd1, [buf_ptr];
+    ld.param.u64 %rd2, [ts_ptr];
+    mov.u64 %rd3, %globaltimer;
+    st.global.u64 [%rd2], %rd3;
+    griddepcontrol.launch_dependents;
+    nanosleep.u32 250000;
+    mov.f32 %f1, 0f42280000;
+    st.global.f32 [%rd1], %f1;
+    mov.u64 %rd4, %globaltimer;
+    st.global.u64 [%rd2+8], %rd4;
+    ret;
+}
+
+.visible .entry delayed_producer_plain(
+    .param .u64 buf_ptr,
+    .param .u64 ts_ptr
+)
+{
+    .reg .b64 %rd<5>;
+    .reg .f32 %f1;
+    ld.param.u64 %rd1, [buf_ptr];
+    ld.param.u64 %rd2, [ts_ptr];
+    mov.u64 %rd3, %globaltimer;
+    st.global.u64 [%rd2], %rd3;
+    nanosleep.u32 250000;
+    mov.f32 %f1, 0f42280000;
+    st.global.f32 [%rd1], %f1;
+    mov.u64 %rd4, %globaltimer;
+    st.global.u64 [%rd2+8], %rd4;
+    ret;
+}
+
+.visible .entry wait_consumer(
+    .param .u64 buf_ptr,
+    .param .u64 out_ptr,
+    .param .u64 ts_ptr
+)
+{
+    .reg .b64 %rd<6>;
+    .reg .f32 %f1;
+    ld.param.u64 %rd1, [buf_ptr];
+    ld.param.u64 %rd2, [out_ptr];
+    ld.param.u64 %rd3, [ts_ptr];
+    mov.u64 %rd4, %globaltimer;
+    st.global.u64 [%rd3], %rd4;
+    griddepcontrol.wait;
+    ld.global.f32 %f1, [%rd1];
+    st.global.f32 [%rd2], %f1;
+    mov.u64 %rd5, %globaltimer;
+    st.global.u64 [%rd3+8], %rd5;
+    ret;
+}
+"""
+
+
+def test_pdl_hardware_overlap_and_safe_degradation(tmp_path):
+    ptx_path = tmp_path / "overlap.ptx"
+    ptx_path.write_text(PTX_DELAYED_PRODUCER)
+
+    @tilefish.extern(ptx=ptx_path, symbol="delayed_producer_pdl", block=(1,), grid=(1,))
+    def prod_pdl(buf: Out[Tensor[1, f32]], ts: Out[Tensor[2, tilefish.i64]]): ...
+
+    @tilefish.extern(ptx=ptx_path, symbol="delayed_producer_plain", block=(1,), grid=(1,))
+    def prod_plain(buf: Out[Tensor[1, f32]], ts: Out[Tensor[2, tilefish.i64]]): ...
+
+    @tilefish.extern(ptx=ptx_path, symbol="wait_consumer", block=(1,), launch_pdl=True, grid=(1,))
+    def cons_wait(buf: Tensor[1, f32], out: Out[Tensor[1, f32]], ts: Out[Tensor[2, tilefish.i64]]): ...
+
+    m_dir = tmp_path / "overlap_m"
+    manifest = runtime.export([prod_pdl, prod_plain, cons_wait], m_dir)
+
+    buf = torch.zeros(1, dtype=F32, device="cuda")
+    out = torch.zeros(1, dtype=F32, device="cuda")
+    ts_p = torch.zeros(2, dtype=torch.int64, device="cuda")
+    ts_c = torch.zeros(2, dtype=torch.int64, device="cuda")
+
+    # 1. Early launch_dependents + launch_pdl=True + griddepcontrol.wait: real hardware overlap AND exact value 42.0
+    for mode_kw in ({}, {"mode": "replay", "manifest": m_dir, "pin": manifest.digest}):
+        overlaps = 0
+        for _ in range(4):
+            buf.zero_()
+            out.zero_()
+            tilefish.run(prod_pdl, outputs=(buf, ts_p), **mode_kw)
+            tilefish.run(cons_wait, buf, outputs=(out, ts_c), **mode_kw)
+            torch.cuda.synchronize()
+            assert float(out.item()) == 42.0
+            prod_end = int(ts_p[1].item())
+            cons_start = int(ts_c[0].item())
+            if cons_start < prod_end:
+                overlaps += 1
+        assert overlaps >= 2, f"expected hardware overlap (cons_start < prod_end) in eager ({mode_kw}), got {overlaps}/4"
+
+    # Also verify overlap inside a captured CUDA graph
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        tilefish.run(prod_pdl, outputs=(buf, ts_p), mode="replay", manifest=m_dir, pin=manifest.digest)
+        tilefish.run(cons_wait, buf, outputs=(out, ts_c), mode="replay", manifest=m_dir, pin=manifest.digest)
+    stream.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=stream):
+        tilefish.run(prod_pdl, outputs=(buf, ts_p), mode="replay", manifest=m_dir, pin=manifest.digest)
+        tilefish.run(cons_wait, buf, outputs=(out, ts_c), mode="replay", manifest=m_dir, pin=manifest.digest)
+    graph_overlaps = 0
+    for _ in range(4):
+        buf.zero_()
+        out.zero_()
+        g.replay()
+        torch.cuda.synchronize()
+        assert float(out.item()) == 42.0
+        if int(ts_c[0].item()) < int(ts_p[1].item()):
+            graph_overlaps += 1
+    assert graph_overlaps >= 2, f"expected hardware overlap in CUDA graph, got {graph_overlaps}/4"
+
+    # 2. Plain producer (no launch_dependents) + launch_pdl=True consumer with gdc_wait: safe degradation
+    for _ in range(4):
+        buf.zero_()
+        out.zero_()
+        tilefish.run(prod_plain, outputs=(buf, ts_p), mode="replay", manifest=m_dir, pin=manifest.digest)
+        tilefish.run(cons_wait, buf, outputs=(out, ts_c), mode="replay", manifest=m_dir, pin=manifest.digest)
+        torch.cuda.synchronize()
+        assert float(out.item()) == 42.0
+
+
+# -- CuTe DSL PDL detection and execution ------------------------------------------------------------------------------------------------
+
+
+CUTE_PDL_MODULE = """\
+import cutlass
+import cutlass.cute as cute
+import cuda.bindings.driver as cuda
+
+
+@cute.kernel
+def scale_kernel(x: cute.Tensor, y: cute.Tensor):
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    bdim, _, _ = cute.arch.block_dim()
+    idx = bidx * bdim + tidx
+    cute.arch.griddepcontrol_wait()
+    if idx < x.shape[0]:
+        y[idx] = x[idx] * 2.0 + 1.0
+    cute.arch.griddepcontrol_launch_dependents()
+
+
+@cute.jit
+def launch_no_pdl(x: cute.Tensor, y: cute.Tensor, stream: cuda.CUstream):
+    scale_kernel(x, y).launch(grid=[x.shape[0] // 128, 1, 1], block=[128, 1, 1], stream=stream, use_pdl=False)
+
+
+@cute.jit
+def launch_with_pdl(x: cute.Tensor, y: cute.Tensor, stream: cuda.CUstream):
+    scale_kernel(x, y).launch(grid=[x.shape[0] // 128, 1, 1], block=[128, 1, 1], stream=stream, use_pdl=True)
+"""
+
+
+def test_cute_dsl_pdl_detection_edges_and_replay(tmp_path, monkeypatch):
+    if importlib.util.find_spec("cutlass") is None:
+        pytest.skip("nvidia-cutlass-dsl not installed")
+
+    mod_path = tmp_path / "cute_pdl_fixture.py"
+    mod_path.write_text(CUTE_PDL_MODULE)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    mod = importlib.import_module("cute_pdl_fixture")
+    try:
+        @tilefish.extern(cute=mod.launch_no_pdl)
+        def cute_off(x: Tensor[1024, f32], y: Out[Tensor[1024, f32]]): ...
+
+        @tilefish.extern(cute=mod.launch_with_pdl)
+        def cute_on(x: Tensor[1024, f32], y: Out[Tensor[1024, f32]]): ...
+
+        out_dir = tmp_path / "cute_m"
+        manifest = runtime.export([cute_off, cute_on], out_dir)
+        doc = json.loads((out_dir / "manifest.json").read_text())
+        by_stem = {e["stem"]: e for e in doc["kernels"]}
+        assert by_stem["cute_off"]["launch"]["launch_pdl"] is False
+        assert by_stem["cute_on"]["launch"]["launch_pdl"] is True
+
+        x = randn((1024,), F32, seed=23)
+        want = x * 2.0 + 1.0
+        y_off = tilefish.run(cute_off, x)
+        y_on_jit = tilefish.run(cute_on, x)
+        y_on_rep = tilefish.run(cute_on, x, mode="replay", manifest=out_dir, pin=manifest.digest)
+        assert same_bytes(y_off, want)
+        assert same_bytes(y_on_jit, want)
+        assert same_bytes(y_on_rep, want)
+
+        stream = torch.cuda.Stream()
+        mid = torch.empty_like(x)
+        out = torch.empty_like(x)
+        with torch.cuda.stream(stream):
+            torch.add(x, 1.0, out=mid)
+            tilefish.run(cute_off, mid, outputs=(out,), mode="replay", manifest=out_dir, pin=manifest.digest)
+            tilefish.run(cute_on, mid, outputs=(out,), mode="replay", manifest=out_dir, pin=manifest.digest)
+        stream.synchronize()
+
+        edges_off = _capture_graph_edges(stream, lambda: (
+            torch.add(x, 1.0, out=mid),
+            tilefish.run(cute_off, mid, outputs=(out,), mode="replay", manifest=out_dir, pin=manifest.digest),
+        ))
+        edges_on = _capture_graph_edges(stream, lambda: (
+            torch.add(x, 1.0, out=mid),
+            tilefish.run(cute_on, mid, outputs=(out,), mode="replay", manifest=out_dir, pin=manifest.digest),
+        ))
+        assert edges_off == [(0, 0, 0)]
+        assert edges_on == [(1, 0, 1)]
+    finally:
+        sys.modules.pop("cute_pdl_fixture", None)

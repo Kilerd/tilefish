@@ -273,6 +273,8 @@ pub struct Plan {
     cluster: Option<[u32; 3]>,
     /// The CTAs of a program (1, or the cluster's).
     num_ctas: u32,
+    /// Whether this kernel is launched with programmatic dependent launch (`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`).
+    launch_pdl: bool,
     /// The bytes of global scratch each CTA addresses (a launch is given a scratch tensor of that many bytes per CTA: the last tensor).
     scratch: Option<u64>,
 }
@@ -288,6 +290,8 @@ pub struct Prepared {
     pub grid: [u32; 3],
     /// The cluster the blocks are launched in (`cuLaunchKernelEx`'s cluster attribute), for a kernel of more than one CTA per program.
     pub cluster: Option<[u32; 3]>,
+    /// Whether the launch sets `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` via `cuLaunchKernelEx`.
+    pub launch_pdl: bool,
     /// The bytes of global scratch the launch gives the kernel (its scratch tensor has at least this many; 0 for a kernel that has none).
     pub scratch_bytes: u64,
     pub(crate) values: [u64; MAX_PARAMS],
@@ -353,8 +357,8 @@ struct Source<'a> {
 }
 
 impl Plan {
-    /// The plan of a manifest entry. Refuses a binary that a plain `cuLaunchKernel` cannot run (it needs scratch memory,
-    /// programmatic dependent launch, clusters or a cooperative launch) and a pointer of a packed element type.
+    /// The plan of a manifest entry. Refuses a binary that this host cannot launch (profile scratch, a cooperative launch, a non-portable cluster,
+    /// programmatic dependent launch below `sm_90`) and a pointer of a packed element type.
     pub fn new(entry: &Entry) -> Result<Self> {
         Self::build(&Source {
             stem: &entry.stem,
@@ -413,6 +417,15 @@ impl Plan {
             return Err(Error::Unsupported(format!(
                 "{who}: the binary needs launch attributes that this host does not set up: {}",
                 blockers.join(", ")
+            )));
+        }
+        let launch_pdl = source.launch.is_some_and(|l| l.launch_pdl);
+        if launch_pdl
+            && crate::Arch::parse(source.arch).is_ok_and(|a| a.capability() < crate::manifest::MIN_PDL_ARCH)
+        {
+            return Err(Error::Unsupported(format!(
+                "{who}: programmatic dependent launch (launch_pdl=true) requires sm_{} or newer",
+                crate::manifest::MIN_PDL_ARCH
             )));
         }
         let slot_count: usize = source.params.iter().map(|p| p.slots().len()).sum();
@@ -608,6 +621,7 @@ impl Plan {
             persistent: source.persistent,
             cluster: source.launch.and_then(LaunchAttributes::cluster),
             num_ctas: source.launch.map_or(1, |l| l.num_ctas.max(1)),
+            launch_pdl,
             scratch: source.launch.map(|l| l.global_scratch_size).filter(|s| *s > 0 && source.scratch_slots > 0),
         })
     }
@@ -642,6 +656,11 @@ impl Plan {
     /// The cluster a launch groups its blocks in, for a kernel of more than one CTA per program (`cuLaunchKernelEx`).
     pub fn cluster(&self) -> Option<[u32; 3]> {
         self.cluster
+    }
+
+    /// Whether launches of this kernel set `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` via `cuLaunchKernelEx`.
+    pub fn launch_pdl(&self) -> bool {
+        self.launch_pdl
     }
 
     /// The names of the fixed arguments per call (a prebuilt binary's `const[i32]` or `const[i64]` with no default), in the order of the ABI:
@@ -1382,6 +1401,7 @@ impl Plan {
         Ok(Prepared {
             grid,
             cluster: self.cluster,
+            launch_pdl: self.launch_pdl,
             scratch_bytes,
             values,
             count: self.slots.len() + self.scratch_slots,

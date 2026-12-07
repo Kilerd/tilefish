@@ -162,7 +162,7 @@ default_partition, worker_args, worker_partitions, worker_num_warps, worker_num_
 * `shared`：Triton 的 `metadata.shared`，即动态共享内存；
 * `launch`：`cluster_dims`、`num_ctas`、scratch 大小、PDL 以及协作启动。
 
-cluster（第 4.5 节）和全局 scratch（第 4.6 节）自 tilefish 0.0.7 和 crate 0.0.5 起可以启动；两个 host 都不设置的东西，在加载二进制文件时仍被拒绝：profile scratch、programmatic dependent launch 以及协作启动。每次启动都使用这些值，在 Python 和 Rust 中都是如此：单次启动、plan 的一个步骤，以及在 CUDA graph（CUDA 图）中 capture（捕获）的启动。
+cluster（第 4.5 节）和全局 scratch（第 4.6 节）自 tilefish 0.0.7 和 crate 0.0.5 起可以启动；在 `sm_90` 及更新的架构上，programmatic dependent launch（`launch_pdl: true`）通过 `cuLaunchKernelEx` 和 `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` 启动（`sm_90` 以下拒绝；对 `triton` 条目，`options.launch_pdl` 恰好在 `launch.launch_pdl` 为 `true` 时存在且为 `true`）。两个 host 都不设置的东西，在加载二进制文件时仍被拒绝：profile scratch 以及协作启动。每次启动都使用这些值，在 Python 和 Rust 中都是如此：单次启动、plan 的一个步骤，以及在 CUDA graph（CUDA 图）中 capture（捕获）的启动。
 
 **构建**（`_build.build`）检查 Triton 做了什么：
 * TTGIR 中没有 `ttg.warp_specialize` 区域的 kernel 必须恰好有声明的 `num_warps`。悄悄的改变会被拒绝："the compile
@@ -470,7 +470,7 @@ grid=lambda T, C: (tilefish.cdiv(T * C, 1024),))` 写作 `(cdiv(C*T, 1024),)`，
 * `shared`：启动时使用的**动态**共享内存字节数，来自声明（读取器检查 `static + shared ≤` 设备的 opt-in 最大值，与 Triton 相同）。
 * `grid`：关于维度名称的表达式，与 schema 2 相同。
 * `launch`：零值 `{"global_scratch_size": 0, "profile_scratch_size": 0, "launch_pdl": false, "cluster_dims": [1,1,1], "num_ctas": 1,
-  "cooperative": false}`，因此一次普通的 `cuLaunchKernel` 就能运行它；或者，对于声明了 cluster 的二进制文件（`cluster=(2, 1, 1)`，第 4.5 节），是该值加上它的 `cluster_dims` 和作为 `num_ctas` 的乘积，以 `cuLaunchKernelEx` 启动（其 grid 计的是 cluster）。
+  "cooperative": false}`，因此一次普通的 `cuLaunchKernel` 就能运行它；或者，对于声明了 cluster（`cluster=(2, 1, 1)`，第 4.5 节）和/或 programmatic dependent launch（`launch_pdl=True`，`sm_90+`）的二进制文件，是该值加上它的 `cluster_dims`/`num_ctas` 和/或 `launch_pdl: true`，以 `cuLaunchKernelEx` 启动（其 grid 计的是 cluster）。
 * `ptx_target`：对 PTX，是汇编该 PTX 时的 `--gpu-name`（PTX 有 `.target sm_103a` 时为 `sm_103a`，否则为 `sm_<arch>`）；对 cubin 为 `""`。
 * `binary`：`{"source": "cubin"}` 或 `{"source": "ptx", "ptxas_flags": [<strings>]}`（恰好这些键；flags 是在文件名之前传给 `ptxas` 的参数向量：`["-lineinfo", "-v", "--gpu-name=sm_103a"]`，即 Triton 3.5 传入的 flags，拼写相同，因为 ptxas 会把它的命令行记录在 cubin 中，机器码 digest 依赖于它）。
 * `source_digest`：PTX 文件字节的 sha256（64 个小写十六进制数字），或用于该 `arch` 的 cubin 文件字节的 sha256；`source_digest_kind` 是 `"tilefish.binary.v1"`。对于 cubin 来源，它等于 `sha256`。

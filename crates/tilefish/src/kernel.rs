@@ -500,6 +500,15 @@ impl Manifest {
                 ctx.ordinal()
             )));
         }
+        if entry.launch.launch_pdl && device_arch.capability() < crate::manifest::MIN_PDL_ARCH {
+            return Err(Error::Unsupported(format!(
+                "'{}' ({}) uses programmatic dependent launch, which requires sm_{} or newer (device {} is {device_arch})",
+                entry.stem,
+                entry.arch,
+                crate::manifest::MIN_PDL_ARCH,
+                ctx.ordinal()
+            )));
+        }
         let attribute =
             |a: CUdevice_attribute, call: &'static str| ctx.attribute(a).map(i64::from).map_err(Error::driver(call));
         // a persistent kernel: the SMs its grid is resolved for, the partition the host said it runs on or the device's (a green context reports

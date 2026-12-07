@@ -30,7 +30,7 @@ import subprocess
 import tempfile
 from typing import TYPE_CHECKING
 
-from ._build import BINARY_DIGEST_KIND, BuiltKernel, LaunchAttributes, _ptxas_version, check_implementation_arch, parse_arch, ptx_type_of
+from ._build import BINARY_DIGEST_KIND, MIN_PDL_ARCH, BuiltKernel, LaunchAttributes, _ptxas_version, check_implementation_arch, parse_arch, ptx_type_of
 from ._elf import code_digest, parse_elf
 from .errors import TilefishBuildError
 
@@ -53,13 +53,14 @@ _ZERO_LAUNCH = LaunchAttributes(0, 0, False, (1, 1, 1), 1, False)
 
 
 def _launch_of(spec: "CompileSpec") -> LaunchAttributes:
-    """What a prebuilt binary asks of a launch: nothing (a plain launch), or the thread-block cluster its declaration says (``cluster=``), launched
-    with ``cuLaunchKernelEx`` (its grid counts clusters)."""
+    """What a prebuilt binary asks of a launch: nothing (a plain launch), or the thread-block cluster (``cluster=``) and/or programmatic dependent
+    launch (``launch_pdl=True``) its declaration says, launched with ``cuLaunchKernelEx`` (its grid counts clusters)."""
     assert spec.binary is not None
     cluster = tuple(spec.binary.get("cluster", (1, 1, 1)))
-    if cluster == (1, 1, 1):
+    pdl = bool(spec.launch_pdl)
+    if cluster == (1, 1, 1) and not pdl:
         return _ZERO_LAUNCH
-    return LaunchAttributes(0, 0, False, cluster, cluster[0] * cluster[1] * cluster[2], False)  # type: ignore[arg-type]
+    return LaunchAttributes(0, 0, pdl, cluster, cluster[0] * cluster[1] * cluster[2], False)  # type: ignore[arg-type]
 
 __all__ = ["BINARY_DIGEST_KIND", "build_binary", "find_ptxas", "ptx_gpu_name", "check_ptx_abi", "cubin_sm"]
 
@@ -153,6 +154,10 @@ def build_binary(spec: "CompileSpec", target: "BinaryTarget", *, arch: "int | st
     cap = parse_arch(arch)
     arch_name = f"sm_{cap}"
     check_implementation_arch(spec, cap)  # one implementation of an op declared with by_arch=: an architecture that runs it
+    if spec.launch_pdl and cap < MIN_PDL_ARCH:
+        raise TilefishBuildError(
+            f"'{spec.stem}': programmatic dependent launch (launch_pdl=True) requires sm_{MIN_PDL_ARCH} or newer, got {arch_name}"
+        )
     if target.digests != spec.binary["digests"] or target.symbol != spec.binary["symbol"] or target.kind != spec.binary["kind"]:
         raise TilefishBuildError(
             f"the declaration passed to build is not the one the compile spec '{spec.stem}' was made from: its {target.kind} has "

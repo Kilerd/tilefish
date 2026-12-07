@@ -205,6 +205,7 @@ class FakeCompiler:
         self.global_scratch = 0
         self.global_scratch_align = 1
         self.cluster_dims = None
+        self.launch_pdl = None
 
     @property
     def count(self):
@@ -234,11 +235,12 @@ class FakeCompiler:
             global_scratch_size=self.global_scratch,
             global_scratch_align=self.global_scratch_align,
             profile_scratch_size=0,
-            launch_pdl=False,
             cluster_dims=self.cluster_dims or (options.get("num_ctas", 1), 1, 1),
             launch_cooperative_grid=False,
-            **{"num_ctas": 1, **options},
+            **{"num_ctas": 1, "launch_pdl": False, **options},
         )
+        if self.launch_pdl is not None:
+            md.launch_pdl = self.launch_pdl
         if self.total_warps is not None or self.metadata_warps is not None:  # Triton's metadata num_warps: the total of a warp-specialised kernel
             md.num_warps = self.total_warps if self.total_warps is not None else self.metadata_warps
         reqntid = 32 * md.num_warps if self.reqntid == "block" else self.reqntid

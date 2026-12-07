@@ -217,8 +217,57 @@ dimension its own compile-time configuration (warps, stages, CTAs, the values of
 `num_ctas=2` (Triton's compile option) runs a program on a thread-block cluster of 2 CTAs, and a prebuilt binary declares `cluster=(2, 1, 1)`: both hosts
 launch it with `cuLaunchKernelEx` and the cluster, the grid counting clusters. `global_scratch=256` is the global scratch each CTA of the compiled kernel
 addresses (device-side TMA descriptors write theirs there), which the build checks against Triton's metadata: Python allocates it per launch, the Rust
-crate takes it as the last tensor of a launch (`Plan::tensor_names()` ends with `global_scratch`), and a plan gives its workspace. Profile scratch, PDL
-and cooperative launches stay refused.
+crate takes it as the last tensor of a launch (`Plan::tensor_names()` ends with `global_scratch`), and a plan gives its workspace. Profile scratch and
+cooperative launches stay refused.
+
+**Programmatic dependent launch (`launch_pdl=True`, `sm_90+`).** On `sm_90` and newer GPUs, an extern (`triton=`, `gluon=`, `ptx=`, `cubin=`) or an
+architecture implementation (`tilefish.impl(..., launch_pdl=True)`) may declare `launch_pdl=True`:
+
+```python
+import tilefish
+import triton
+import triton.language as tl
+
+@triton.jit
+def scaled_add_pdl(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    tl.extra.cuda.gdc_wait()
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0)
+    tl.store(y_ptr + offs, x * 2.0, mask=mask)
+    tl.extra.cuda.gdc_launch_dependents()
+
+N = tilefish.Dim("N")
+
+@tilefish.extern(
+    triton=scaled_add_pdl,
+    num_warps=4,
+    launch_pdl=True,
+    grid=lambda N, BLOCK: (tilefish.cdiv(N, BLOCK),),
+)
+def scaled_add(x: tilefish.Tensor[N, tilefish.f32], y: tilefish.Out[tilefish.Tensor[N, tilefish.f32]], n: N, BLOCK: tilefish.const = 256): ...
+```
+
+Both hosts (Python and Rust) launch a `launch_pdl=True` kernel with `cuLaunchKernelEx` and
+`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` (`programmaticStreamSerializationAllowed = 1`), and refuse `launch_pdl=True` on architectures
+below `sm_90` (at build, manifest load, and device load). During stream capture (including outer `torch.cuda.graph` and `tilefish.capture` /
+`PlanRun::capture`), CUDA automatically emits a `CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC` edge between directly adjacent kernels on the same stream —
+including across boundaries with non-tilefish kernels (for example, a tilefish producer kernel before an external GEMM library kernel, or vice versa).
+For a CuTe DSL extern (`cute=`), do not pass `launch_pdl=` to `@tilefish.extern`: tilefish detects `use_pdl=True` automatically from the compiled host
+function's captured launch.
+
+**Kernel author responsibilities for PDL.** Setting `launch_pdl=True` only authorizes the hardware to start the secondary kernel before the preceding
+kernel retires; tilefish does not rewrite or statically analyze kernel memory accesses. The kernel author is responsible for:
+
+* Calling `tl.extra.cuda.gdc_wait()` (Triton), `cute.arch.griddepcontrol_wait()` (CuTe DSL), `griddepcontrol.wait;` (PTX), or
+  `cudaGridDependencySynchronize()` (CUDA C++) **before reading any memory written by the preceding kernel**. Only independent setup (index
+  calculations, loading static weights or scales) may happen before the wait.
+* **Avoiding `const __restrict__` / `ld.global.nc` on pointers that read upstream kernel outputs.** In CUDA C++ and PTX, marking an activation input
+  pointer `const __restrict__` (or loading through the read-only non-coherent cache `ld.global.nc`) permits `nvcc`/`ptxas` to hoist global loads
+  **ahead** of `cudaGridDependencySynchronize()` (`ACQBULK`), causing the secondary kernel to silently read stale or uninitialized memory. Reserve
+  `const __restrict__` for static read-only weights, and verify PDL kernels under `compute-sanitizer --tool racecheck`.
+* Calling `tl.extra.cuda.gdc_launch_dependents()` / `griddepcontrol.launch_dependents;` / `cudaTriggerProgrammaticLaunchCompletion()` in the
+  **producer** kernel when it wants to trigger a downstream PDL kernel early (this is orthogonal to `launch_pdl=True` on the producer itself).
 
 **A pinned cuBLASLt GEMM.** `@tilefish.library("gemm", acc=f32, impl="cublaslt.gemm")` over `(a: Tensor[M, K, bf16], b: Tensor[N, K, bf16]) ->
 Tensor[M, N, bf16]` computes `a @ b.T` with an f32 accumulator and one rounding (`impl="cublaslt.gemm_bias"` adds `bias: Tensor[N, bf16]`, added in f32 before it).

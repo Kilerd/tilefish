@@ -1033,6 +1033,7 @@ class ExternOp(Op):
         persistent: "Persistent | None" = None,
         num_ctas: int = 1,
         global_scratch: int = 0,
+        launch_pdl: bool = False,
         by_bucket: "Callable[..., Any] | None" = None,
         sass: Any = None,
     ) -> None:
@@ -1090,6 +1091,14 @@ class ExternOp(Op):
         # the bytes of global scratch each CTA of the compiled kernel addresses (Triton's metadata.global_scratch_size, checked by the build): a host
         # gives a launch global_scratch * (CTAs of the grid) bytes, a plan from its arena
         self.global_scratch: int = global_scratch
+        if not isinstance(launch_pdl, bool):
+            raise TilefishDeclarationError(f"extern '{name}': launch_pdl must be a bool, got {launch_pdl!r}")
+        if launch_pdl and binary is not None and binary.kind == "cute":
+            raise TilefishDeclarationError(
+                f"extern '{name}': launch_pdl= is not an argument of a CuTe DSL kernel; the build reads it from the host function's launch"
+            )
+        # programmatic dependent launch (sm_90+): host launches via cuLaunchKernelEx with CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
+        self.launch_pdl: bool = launch_pdl
         # by_bucket=: one compile-time configuration per bucket combination of the dimensions it names (_bucket_configs), and the grid of each
         self._by_bucket = by_bucket  # (as declared: an op made of this one with another epilogue hook has the same configurations, tilefish._epilogue)
         self.by_bucket_dims: "tuple[Dim, ...]" = ()
@@ -1414,6 +1423,7 @@ class Implementation:
     by_bucket: Any = None
     # a CuTe DSL kernel (``tilefish.impl(cute=...)``): ``(host, cute_args, cute_options)`` as given (``None``: not one)
     cute: "tuple[Any, Any, Any] | None" = None
+    launch_pdl: bool = False
 
     @property
     def ref(self) -> str:
@@ -1461,6 +1471,7 @@ def impl(
     persistent: "Persistent | None" = None,
     num_ctas: int = 1,
     global_scratch: int = 0,
+    launch_pdl: bool = False,
     by_bucket: Any = None,
     cute: Any = None,
     cute_args: Any = None,
@@ -1487,8 +1498,9 @@ def impl(
     not begin with ``sm_`` and a digit). Without a name an implementation's key is the architecture it is declared for (``"fallback"`` for the
     fallback), as for an op declared before names existed.
 
-    ``persistent``, ``num_ctas``, ``global_scratch`` and ``by_bucket`` are those of :func:`extern`, for this implementation (``persistent=None``
-    takes the op's); a prebuilt binary has none of the last three (nothing is compiled, and it has no scratch slot).
+    ``persistent``, ``num_ctas``, ``global_scratch``, ``launch_pdl`` and ``by_bucket`` are those of :func:`extern`, for this implementation
+    (``persistent=None`` takes the op's); a prebuilt binary has ``persistent``, ``launch_pdl`` and ``cluster`` (none of the Triton-only compile
+    options).
 
     ``cute=`` (with ``cute_args=`` and ``cute_options=``) is a CuTe DSL kernel, as for :func:`extern`: its launch is the compiled kernel's, so it takes
     none of the other arguments but ``stub=`` and ``name=`` (and the op's ``grid=`` does not apply to it). Its stub lists the op's tensors, of static
@@ -1524,12 +1536,15 @@ def impl(
         misplaced = [k for k, v in others.items() if v is not None and v is not _UNSET]
         misplaced += [k for k, v in (("shared", shared), ("global_scratch", global_scratch), ("consts", consts)) if v]
         misplaced += ["num_ctas"] if num_ctas != 1 else []
+        misplaced += ["launch_pdl"] if launch_pdl is not False else []
         if misplaced:
             raise TilefishDeclarationError(
                 f"tilefish.impl: {', '.join(k + '=' for k in misplaced)} is not an argument of a CuTe DSL kernel: its launch is the compiled kernel's "
                 "(the build takes it from its launch), and the DSL compiles it (cute_options= are its compile options)"
             )
         return Implementation(None, "cute", 0, 0, None, None, {}, None, stub, name, cute=(cute, cute_args, cute_options))
+    if not isinstance(launch_pdl, bool):
+        raise TilefishDeclarationError(f"tilefish.impl: launch_pdl must be a bool, got {launch_pdl!r}")
     if language in ("ptx", "cubin"):
         for key, value in (("num_warps", num_warps), ("num_stages", num_stages)):
             if value is not _UNSET:
@@ -1544,7 +1559,9 @@ def impl(
         files = ptx if language == "ptx" else cubin
         padded = _check_prebuilt(language, files, symbol, block, shared)
         prebuilt = _Prebuilt(language, files if language == "ptx" else dict(files), symbol, padded, shared)  # type: ignore[arg-type]
-        return Implementation(None, language, 0, 0, None, grid, dict(consts), prebuilt, stub, name, persistent, num_ctas, global_scratch, by_bucket)
+        return Implementation(
+            None, language, 0, 0, None, grid, dict(consts), prebuilt, stub, name, persistent, num_ctas, global_scratch, by_bucket, launch_pdl=launch_pdl
+        )
     for key, value in (("symbol", symbol), ("block", block)):
         if value is not None:
             raise TilefishDeclarationError(f"tilefish.impl: {key}= is for a prebuilt binary (ptx= or cubin=), not for a {language.title()} kernel")
@@ -1555,7 +1572,8 @@ def impl(
     num_stages = 3 if num_stages is _UNSET else num_stages
     _check_options(num_warps, num_stages, enable_fp_fusion)
     return Implementation(
-        target, language, num_warps, num_stages, enable_fp_fusion, grid, dict(consts), None, stub, name, persistent, num_ctas, global_scratch, by_bucket
+        target, language, num_warps, num_stages, enable_fp_fusion, grid, dict(consts), None, stub, name, persistent, num_ctas, global_scratch, by_bucket,
+        launch_pdl=launch_pdl,
     )
 
 
@@ -1756,6 +1774,7 @@ def _implementation_op(
             persistent=im.persistent if im.persistent is not None else persistent,
             num_ctas=im.num_ctas,
             global_scratch=im.global_scratch,
+            launch_pdl=im.launch_pdl,
             by_bucket=im.by_bucket,
             sass=sass,
         )
@@ -1768,7 +1787,10 @@ def _extern_by_arch(
     sass: Any = None,
 ) -> Callable[[Callable[..., Any]], ExternOp]:
     """``@tilefish.extern(by_arch={...}, fallback=..., grid=..., persistent=...)``: one op, one public signature, an implementation per architecture."""
-    misplaced = [k for k, v in others.items() if v is not None and v is not _UNSET and not (k in ("shared", "global_scratch") and v == 0)]
+    misplaced = [
+        k for k, v in others.items()
+        if v is not None and v is not _UNSET and not (k in ("shared", "global_scratch") and v == 0) and not (k == "launch_pdl" and v is False)
+    ]
     if misplaced:
         raise TilefishDeclarationError(
             f"extern: with by_arch= each implementation names its kernel and its compile options (tilefish.impl(triton=..., num_warps=...)), "
@@ -1971,6 +1993,7 @@ def extern(
     num_ctas: Any = _UNSET,
     cluster: Any = None,
     global_scratch: int = 0,
+    launch_pdl: bool = False,
     by_bucket: Any = None,
     sass: Any = None,
     epilogue: Any = None,
@@ -2113,6 +2136,12 @@ def extern(
     * ``global_scratch=256``: the bytes of global scratch each CTA of the compiled kernel addresses (Triton's ``global_scratch_size``: device-side TMA
       descriptors, ``tl.make_tensor_descriptor``, write theirs there). The build checks it against Triton's metadata; a host gives every launch
       ``global_scratch * CTAs`` bytes (a plan from its arena).
+    * ``launch_pdl=True`` (``sm_90`` and newer, for ``triton=``, ``gluon=``, ``ptx=`` and ``cubin=``; for ``cute=``, the build reads ``use_pdl=True``
+      from the compiled host function's launch): launch with ``cuLaunchKernelEx`` and ``CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`` so the
+      kernel may overlap its launch and static setup with the preceding kernel on the same stream (including non-tilefish kernels, both eagerly and inside
+      a captured CUDA graph). The kernel author must issue ``tl.extra.cuda.gdc_wait()`` (or PTX ``griddepcontrol.wait`` / CUDA
+      ``cudaGridDependencySynchronize()``) before reading any output of the preceding kernel, and must not annotate pointers to upstream outputs with
+      ``const __restrict__`` (or load them through ``ld.global.nc``), which allows ``nvcc``/``ptxas`` to hoist loads ahead of the wait.
     * ``by_bucket=lambda T: tilefish.config(num_warps=8, BLOCK=128) if T > 256 else tilefish.config(num_warps=2, BLOCK=32)``: one compile-time
       configuration per bucket of the dimensions the callable names (each a ``Dim(..., buckets=[...])`` of the signature): the warps, stages and
       CTAs of that bucket's binary and the values of const parameters compiled into it (tile sizes), the grid evaluated with them. Each binary is
@@ -2149,7 +2178,7 @@ def extern(
         others = dict(
             triton=triton, gluon=gluon, ptx=ptx, cubin=cubin, symbol=symbol, block=block, shared=shared, num_warps=num_warps,
             num_stages=num_stages, enable_fp_fusion=enable_fp_fusion, num_ctas=num_ctas, cluster=cluster, global_scratch=global_scratch,
-            by_bucket=by_bucket, cute=cute, cute_args=cute_args, cute_options=cute_options,
+            launch_pdl=launch_pdl, by_bucket=by_bucket, cute=cute, cute_args=cute_args, cute_options=cute_options,
         )  # fmt: skip
         return _extern_by_arch(by_arch, fallback, grid, name, index_bits, reference, others, persistent, sass)
     given = [k for k, v in (("triton", triton), ("gluon", gluon), ("ptx", ptx), ("cubin", cubin), ("cute", cute)) if v is not None]
@@ -2165,8 +2194,10 @@ def extern(
     if cute is not None:
         return _extern_cute(cute, cute_args, cute_options, name, index_bits, reference, sass, dict(
             grid=grid, symbol=symbol, block=block, shared=shared, num_warps=num_warps, num_stages=num_stages, enable_fp_fusion=enable_fp_fusion,
-            persistent=persistent, num_ctas=num_ctas, cluster=cluster, global_scratch=global_scratch, by_bucket=by_bucket,
+            persistent=persistent, num_ctas=num_ctas, cluster=cluster, global_scratch=global_scratch, launch_pdl=launch_pdl, by_bucket=by_bucket,
         ))  # fmt: skip
+    if not isinstance(launch_pdl, bool):
+        raise TilefishDeclarationError(f"extern: launch_pdl must be a bool, got {launch_pdl!r}")
     prebuilt = triton is None and gluon is None
     language = "gluon" if gluon is not None else "triton"
     if enable_fp_fusion is not None and not isinstance(enable_fp_fusion, bool):
@@ -2224,7 +2255,8 @@ def extern(
                 return make_extern_with_hooks(
                     fn, nm, sig, hooks, target.ref, language,
                     num_warps=num_warps, num_stages=num_stages, grid=grid, max_elements=limits, fp_fusion=enable_fp_fusion, index_bits=index_bits,
-                    reference=reference, persistent=persistent, num_ctas=num_ctas, global_scratch=global_scratch, by_bucket=by_bucket, sass=sass,
+                    reference=reference, persistent=persistent, num_ctas=num_ctas, global_scratch=global_scratch, launch_pdl=launch_pdl,
+                    by_bucket=by_bucket, sass=sass,
                 )  # fmt: skip
             _check_against_kernel(nm, sig, target)
         return ExternOp(
@@ -2244,6 +2276,7 @@ def extern(
             persistent=persistent,
             num_ctas=num_ctas,
             global_scratch=global_scratch,
+            launch_pdl=launch_pdl,
             by_bucket=by_bucket,
             sass=sass,
         )
@@ -2281,7 +2314,10 @@ def _extern_cute(
     cute: Any, cute_args: Any, cute_options: Any, name: "str | None", index_bits: int, reference: Any, sass: Any, others: "dict[str, Any]"
 ) -> Callable[[Callable[..., Any]], ExternOp]:
     """``@tilefish.extern(cute=host, cute_args=..., cute_options=...)``: a CuTe DSL kernel (:mod:`tilefish._cute`)."""
-    misplaced = [k for k, v in others.items() if v is not None and v is not _UNSET and not (k in ("shared", "global_scratch") and v == 0)]
+    misplaced = [
+        k for k, v in others.items()
+        if v is not None and v is not _UNSET and not (k in ("shared", "global_scratch") and v == 0) and not (k == "launch_pdl" and v is False)
+    ]
     if misplaced:
         raise TilefishDeclarationError(
             f"extern: {', '.join(k + '=' for k in misplaced)} is not an argument of a CuTe DSL kernel: its grid, block, cluster and shared memory are "

@@ -569,12 +569,14 @@ struct LaunchFields {
 pub(crate) const MAX_CLUSTER: u32 = 8;
 /// What every global scratch this host gives starts on (an arena offset, a buffer of the caller held to it): an alignment that divides it is met.
 pub(crate) const SCRATCH_ALIGNMENT: u64 = 256;
+/// The minimum compute capability (`sm_90`, Hopper) that supports programmatic dependent launch (`launch_pdl`).
+pub(crate) const MIN_PDL_ARCH: u32 = 90;
 
 impl LaunchAttributes {
-    /// The attributes this host does not set up, as `name=value` strings (Python's `replay_blockers`): profile scratch, programmatic dependent
-    /// launch, a cooperative launch, a cluster that is not `num_ctas` CTAs or is larger than the portable 8, and a global scratch whose alignment
-    /// the manifest does not record or does not divide 256 bytes. (A cluster of `num_ctas` CTAs is launched with `cuLaunchKernelEx`, and a global
-    /// scratch is given from the caller's memory or a plan's workspace: manifest schema 3, sections 4.5 and 4.6.)
+    /// The attributes this host does not set up, as `name=value` strings (Python's `replay_blockers`): profile scratch, a cooperative launch, a
+    /// cluster that is not `num_ctas` CTAs or is larger than the portable 8, and a global scratch whose alignment the manifest does not record or
+    /// does not divide 256 bytes. (A cluster of `num_ctas` CTAs and programmatic dependent launch on `sm_90+` are launched with
+    /// `cuLaunchKernelEx`, and a global scratch is given from the caller's memory or a plan's workspace: manifest schema 3, sections 4.5 and 4.6.)
     pub fn blockers(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.global_scratch_size != 0 {
@@ -591,9 +593,6 @@ impl LaunchAttributes {
         }
         if self.profile_scratch_size != 0 {
             out.push(format!("profile_scratch_size={}", self.profile_scratch_size));
-        }
-        if self.launch_pdl {
-            out.push("launch_pdl=True".to_owned());
         }
         let product = self.cluster_dims.iter().map(|c| u64::from(*c)).product::<u64>();
         if product != u64::from(self.num_ctas) || self.num_ctas > MAX_CLUSTER || self.cluster_dims.contains(&0) {
@@ -1265,6 +1264,8 @@ struct RawOptions {
     enable_fp_fusion: Option<bool>,
     #[serde(default)]
     num_ctas: Option<u32>,
+    #[serde(default)]
+    launch_pdl: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2524,6 +2525,22 @@ impl Entry {
                     }
                     _ => {}
                 }
+                // programmatic dependent launch: the compile option is present as true iff launch.launch_pdl is true
+                match options.launch_pdl {
+                    None if raw.launch.launch_pdl => {
+                        return Err(
+                            "options.launch_pdl (present when programmatic dependent launch is enabled) must be true when launch.launch_pdl is true, got None"
+                                .to_owned(),
+                        );
+                    }
+                    Some(said) if !said || !raw.launch.launch_pdl => {
+                        return Err(format!(
+                            "options.launch_pdl (present when programmatic dependent launch is enabled) must be true iff launch.launch_pdl is true, got {said} with launch.launch_pdl={}",
+                            raw.launch.launch_pdl
+                        ));
+                    }
+                    _ => {}
+                }
                 if raw.binary.is_some() {
                     return Err("a triton kernel is not a prebuilt binary: it has no `binary` section".to_owned());
                 }
@@ -2613,8 +2630,8 @@ impl Entry {
                 let blockers = raw.launch.blockers();
                 if !blockers.is_empty() || raw.launch.global_scratch_size != 0 {
                     return Err(format!(
-                        "a prebuilt binary is launched with its parameters and, when it declares one, its cluster (at most {MAX_CLUSTER} blocks): \
-                         its launch attributes are the zero ones but cluster_dims and num_ctas, got {}",
+                        "a prebuilt binary is launched with its parameters and, when it declares one, its cluster (at most {MAX_CLUSTER} blocks) or \
+                         programmatic dependent launch: its launch attributes are the zero ones but cluster_dims, num_ctas and launch_pdl, got {}",
                         if blockers.is_empty() {
                             format!("global_scratch_size={}", raw.launch.global_scratch_size)
                         } else {
@@ -2623,6 +2640,12 @@ impl Entry {
                     ));
                 }
             }
+        }
+        if raw.launch.launch_pdl && arch_number(&raw.arch).is_none_or(|cap| cap < MIN_PDL_ARCH) {
+            return Err(format!(
+                "programmatic dependent launch (launch_pdl=true) requires sm_{MIN_PDL_ARCH} or newer, got {}",
+                raw.arch
+            ));
         }
         if raw.launch.cluster_dims.contains(&0) || raw.launch.num_ctas == 0 {
             return Err("the launch attributes have a zero cluster dimension or CTA count".to_owned());
