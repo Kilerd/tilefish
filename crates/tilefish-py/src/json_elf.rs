@@ -245,3 +245,9 @@ pub(crate) fn is_ptx_jit_fallback_code(code: u32) -> bool {
 pub(crate) fn unload_deferred_zero_kernels() -> usize {
     tilefish::ZeroKernels::unload_deferred()
 }
+
+/// Number of partially loaded Rust zeroing libraries/modules awaiting `unload_deferred_zero_kernels`.
+#[pyfunction]
+pub(crate) fn deferred_zero_unload_count() -> usize {
+    tilefish::ZeroKernels::deferred_unload_count()
+}

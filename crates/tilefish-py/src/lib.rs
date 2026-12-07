@@ -37,6 +37,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(json_elf::plan_zero, m)?)?;
     m.add_function(wrap_pyfunction!(json_elf::is_ptx_jit_fallback_code, m)?)?;
     m.add_function(wrap_pyfunction!(json_elf::unload_deferred_zero_kernels, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::deferred_zero_unload_count, m)?)?;
     m.add("ZERO_KERNEL_MAX_BYTES", tilefish::ZERO_KERNEL_MAX_BYTES)?;
 
     // Phase 2: CUDA context & library queries

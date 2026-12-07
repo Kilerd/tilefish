@@ -14,7 +14,7 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use tilefish::cudarc::driver::sys::{self, CUevent, CUevent_flags, CUstream};
 use tilefish::{
     Access, Arch, BufferRole, Conv, DType, DevicePtr, Error, Gemm, Kernel, LaunchPlan, PreconditionKind, ShapeDim,
-    StepKind, TensorArg,
+    StepKind, TensorArg, ZERO_KERNEL_MAX_BYTES, ZeroKernels,
 };
 
 use crate::context::{Ctx, KeepCurrent, NativeContext, ScopedCurrent, require_driver};
@@ -51,7 +51,7 @@ enum ExecStepOp {
     Gemm(Gemm),
     Conv(Conv),
     Copy,
-    Memset,
+    Memset(Option<Arc<ZeroKernels>>),
 }
 
 struct ExecArg {
@@ -874,7 +874,7 @@ impl NativePlanExecutor {
                             ));
                         }
                     }
-                    ExecStepOp::Memset => {}
+                    ExecStepOp::Memset(_) => {}
                 }
             }
             all_step_args.push(args);
@@ -910,14 +910,21 @@ impl NativePlanExecutor {
 
         for ((si, step), args) in exec_bucket.steps.iter().enumerate().zip(all_step_args.iter()) {
             match &step.op {
-                ExecStepOp::Memset => {
+                ExecStepOp::Memset(zk) => {
                     let dst = exec_arg_ptr(&step.args[0], bases);
                     let bytes = exec_arg_bytes(&step.args[0]);
                     if bytes > 0 {
-                        // SAFETY: `dst..dst+bytes` is a checked dense buffer view inside arena or writable external.
-                        unsafe { sys::cuMemsetD8Async(dst, 0, bytes, raw_stream) }
-                            .result()
-                            .map_err(|source| to_py_err(py, Error::Driver { call: "cuMemsetD8Async", source }))?;
+                        if let Some(zk) = zk {
+                            // SAFETY: `dst..dst+bytes` is a checked dense buffer view inside arena or writable
+                            // external, and `raw_stream` is a live stream of `self.ctx` (bound by `_cur`).
+                            unsafe { zk.launch_raw(raw_stream, dst, bytes) }
+                                .map_err(|e| to_py_err(py, step_err(e, &format!("step #{si} (memset)"))))?;
+                        } else {
+                            // SAFETY: `dst..dst+bytes` is a checked dense buffer view inside arena or writable external.
+                            unsafe { sys::cuMemsetD8Async(dst, 0, bytes, raw_stream) }
+                                .result()
+                                .map_err(|source| to_py_err(py, Error::Driver { call: "cuMemsetD8Async", source }))?;
+                        }
                     }
                 }
                 ExecStepOp::Copy => {
@@ -1265,12 +1272,37 @@ impl NativePlanExecutor {
         let bkt = &lp.buckets()[bucket_idx];
 
         let mut loaded_ops: HashMap<(bool, String), ExecStepOp> = HashMap::new();
+        let mut zero_kernels: Option<Option<Arc<ZeroKernels>>> = None;
         let mut steps = Vec::with_capacity(bkt.steps.len());
 
         for st in &bkt.steps {
             let op = match st.kind {
                 StepKind::Copy => ExecStepOp::Copy,
-                StepKind::Memset => ExecStepOp::Memset,
+                StepKind::Memset => {
+                    let dst_arg = &st.args[0];
+                    let bi = *by_name.get(dst_arg.binding.as_str()).ok_or_else(|| {
+                        runtime_err(py, format!("step arg binding '{}' not found in plan buffers", dst_arg.binding))
+                    })?;
+                    let buf = &plan_bufs[bi];
+                    let dst_shape = match &dst_arg.view {
+                        Some(v) => v.shape.as_slice(),
+                        None => self.bucket_meta[bucket_idx].shapes[bi].as_slice(),
+                    };
+                    let bytes = dst_shape.iter().product::<usize>() * buf.dtype.size();
+                    if bytes > 0 && bytes <= ZERO_KERNEL_MAX_BYTES {
+                        let zk = match &zero_kernels {
+                            Some(cached) => cached.clone(),
+                            None => {
+                                let loaded = ZeroKernels::try_load(&self.ctx.ctx).map_err(|e| to_py_err(py, e))?;
+                                zero_kernels = Some(loaded.clone());
+                                loaded
+                            }
+                        };
+                        ExecStepOp::Memset(zk)
+                    } else {
+                        ExecStepOp::Memset(None)
+                    }
+                }
                 StepKind::Kernel | StepKind::Library => {
                     let key = (st.kind == StepKind::Library, st.entry.clone());
                     if let Some(existing) = loaded_ops.get(&key) {

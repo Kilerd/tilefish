@@ -299,6 +299,7 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
         CUDA_ERROR_JIT_COMPILER_NOT_FOUND = 221
         CUDA_ERROR_UNSUPPORTED_PTX_VERSION = 222
         CUDA_ERROR_JIT_COMPILATION_DISABLED = 223
+        CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED = 900
 
     class FakeCaptureStatus(enum.IntEnum):
         CU_STREAM_CAPTURE_STATUS_NONE = 0
@@ -315,6 +316,8 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
             self.fail_at = fail_at
             self.fail_code = fail_code
             self.capturing = capturing
+            self.sync_err = FakeCUresult.CUDA_SUCCESS
+            self.sync_calls = 0
             self.cur_ctx = 0x100
             self.cur_ctx_id = 1001
             self.load_attempts = 0
@@ -349,7 +352,8 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
             return (FakeCUresult.CUDA_SUCCESS, self.cur_ctx_id)
 
         def cuCtxSynchronize(self):
-            return (FakeCUresult.CUDA_SUCCESS,)
+            self.sync_calls += 1
+            return (self.sync_err,)
 
         def cuDeviceGet(self, ordinal):
             return (FakeCUresult.CUDA_SUCCESS, ordinal)
@@ -562,5 +566,34 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
             _zero.unload_all()
             assert fake_err.unloaded_libs == 2
             assert not _zero._deferred_unload_libs
+
+        # 7. Rust-only deferred handles (Python caches empty): unload_all must still synchronize the
+        #    current context before calling _unload_rust_deferred(), so calling unload_all during a
+        #    CUDA graph capture raises TilefishRuntimeError without silently dropping/leaking Rust handles.
+        reset_zero_state()
+        fake_rs = FakeDriver(fail_at="none", fail_code=FakeCUresult.CUDA_SUCCESS)
+        fake_rs.sync_err = FakeCUresult.CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED
+        rust_pending = [1]
+        rust_unload_calls = [0]
+        monkeypatch.setattr(_cuda, "_driver", lambda: fake_rs)
+        monkeypatch.setattr(_zero, "_rust_deferred_count", lambda: rust_pending[0])
+
+        def fake_unload_rust():
+            rust_unload_calls[0] += 1
+            rust_pending[0] = 0
+
+        monkeypatch.setattr(_zero, "_unload_rust_deferred", fake_unload_rust)
+        with pytest.raises(TilefishRuntimeError, match="cuCtxSynchronize"):
+            _zero.unload_all()
+        assert fake_rs.sync_calls == 1
+        assert rust_unload_calls[0] == 0, "must not unload Rust deferred handles when cuCtxSynchronize fails"
+        assert rust_pending[0] == 1
+
+        # Once capture ends (sync succeeds), unload_all drains the Rust deferred handles cleanly.
+        fake_rs.sync_err = FakeCUresult.CUDA_SUCCESS
+        _zero.unload_all()
+        assert fake_rs.sync_calls == 2
+        assert rust_unload_calls[0] == 1
+        assert rust_pending[0] == 0
     finally:
         reset_zero_state()

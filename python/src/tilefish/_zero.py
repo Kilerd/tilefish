@@ -347,6 +347,17 @@ def zero_async(dst: int, nbytes: int, stream: int) -> None:
         cuda_mod._check(res, "cuLaunchKernel(tilefish_zero_v4)" if use_v4 else "cuLaunchKernel(tilefish_zero_bytes)")
 
 
+def _rust_deferred_count() -> int:
+    try:
+        from . import _native as _nat
+    except Exception:  # noqa: BLE001
+        return 0
+    fn = getattr(_nat, "deferred_zero_unload_count", None)
+    if fn is None:
+        return 0
+    return int(fn())
+
+
 def _unload_rust_deferred() -> None:
     try:
         from . import _native as _nat
@@ -360,16 +371,16 @@ def _unload_rust_deferred() -> None:
 def unload_all() -> None:
     """Synchronize every live device context that loaded zeroing kernels and unload all cached and deferred
     zeroing libraries/modules (outside any active CUDA graph capture)."""
+    rust_deferred = _rust_deferred_count()
     with _lock:
         entries = list(_ctx_funcs.items())
         libs = list(_libraries.items())
         has_deferred = bool(_deferred_unload_libs) or bool(_deferred_unload_mods)
         has_fallback = bool(_fallback_ctxs)
-        if not entries and not libs and not has_deferred:
+        if not entries and not libs and not has_deferred and not rust_deferred:
             if has_fallback:
                 _fallback_ctxs.clear()
                 _ctx_fast.clear()
-            _unload_rust_deferred()
             return
     cuda_mod = _get_cuda_mod()
     drv = cuda_mod._driver()

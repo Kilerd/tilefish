@@ -739,3 +739,141 @@ print("NO_JIT_FALLBACK_OK")
     proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert "NO_JIT_FALLBACK_OK" in proc.stdout
+
+
+def test_native_executor_first_try_load_in_capture_and_unload_all_guard(tmp_path):
+    """Verify NativePlanExecutor's ZeroKernels integration on real CUDA hardware:
+    1. When Python caches are empty and only Rust holds deferred zero handles (from NativePlanExecutor under
+       CUDA_DISABLE_PTX_JIT=1), calling _zero.unload_all() during capture raises TilefishRuntimeError without
+       losing the Rust deferred handles, and succeeds once capture ends.
+    2. NativePlanExecutor's first prepare_bucket() (calling ZeroKernels::try_load on an unwarmed context)
+       inside an active CUDA graph capture (thread_local & global) never invalidates capture, both with PTX JIT
+       disabled (capturing a MEMSET node) and with PTX JIT enabled (capturing a KERNEL node)."""
+    drv_mod = _cuda._driver()
+    torch.zeros(1, device="cuda")
+    _ctx, _ctx_key, dev = _zero._current_context_and_key(drv_mod)
+    (mode,) = _cuda._check(
+        drv_mod.cuDeviceGetAttribute(drv_mod.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_MODE, dev),
+        "cuDeviceGetAttribute(COMPUTE_MODE)",
+    )
+    if int(mode) == int(drv_mod.CUcomputemode.CU_COMPUTEMODE_EXCLUSIVE_PROCESS):
+        pytest.skip("GPU is in Exclusive_Process compute mode; subprocess cannot share device")
+
+    # Export one small-memset plan once for all child subprocesses.
+    @tilefish.graph
+    def zero_small_native(x: Tensor[8, 64, f32]):
+        return tilefish.zeros_like(x)
+
+    pdir = tmp_path / "plan_native_zero"
+    plan_info = runtime.export(zero_small_native, pdir)
+
+    common = f"""
+import pathlib
+from collections import Counter
+import torch, tilefish
+from cuda.bindings import driver as drv
+from tilefish import TilefishRuntimeError, _cuda, _native, _native_runtime, _zero
+
+PLAN_DIR = pathlib.Path({str(pdir)!r})
+DIGEST = {plan_info.digest!r}
+
+def node_counts(graph):
+    cu_g = drv.CUgraph(graph.raw_cuda_graph())
+    _, n = _cuda._check(drv.cuGraphGetNodes(cu_g, 0), "cuGraphGetNodes(count)")
+    nodes, _ = _cuda._check(drv.cuGraphGetNodes(cu_g, n), "cuGraphGetNodes")
+    return Counter(
+        _cuda._check(drv.cuGraphNodeGetType(nd), "cuGraphNodeGetType")[0].name.replace("CU_GRAPH_NODE_TYPE_", "")
+        for nd in nodes
+    )
+"""
+
+    # Subprocess 1: Rust-only deferred handle guard during capture (Python caches completely empty).
+    code_guard = (
+        common
+        + """
+torch.zeros(1, device="cuda")
+lp = _native.NativeLaunchPlan.load(str(PLAN_DIR), pin=DIGEST)
+ctx = _native_runtime.context_for(0)
+ex = _native.NativePlanExecutor(lp, ctx, None, False)
+ex.prepare_bucket(0)
+assert not _zero._ctx_funcs and not _zero._libraries and not _zero._deferred_unload_libs
+assert _native.deferred_zero_unload_count() == 1
+
+s = torch.cuda.Stream()
+raw_s = drv.CUstream(int(s.cuda_stream))
+_cuda._check(
+    drv.cuStreamBeginCapture(raw_s, drv.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
+    "cuStreamBeginCapture",
+)
+raised = False
+try:
+    _zero.unload_all()
+except TilefishRuntimeError:
+    raised = True
+finally:
+    drv.cuStreamEndCapture(raw_s)
+assert raised, "unload_all must raise during capture when Rust has deferred zero handles"
+assert _native.deferred_zero_unload_count() == 1, "Rust deferred handle must survive failed unload_all in capture"
+
+torch.cuda.synchronize()
+_zero.unload_all()
+assert _native.deferred_zero_unload_count() == 0
+print("RUST_DEFERRED_GUARD_OK")
+"""
+    )
+    cache1 = tmp_path / "cache_guard"
+    cache1.mkdir()
+    env_nojit = dict(os.environ)
+    env_nojit["CUDA_DISABLE_PTX_JIT"] = "1"
+    env_nojit["CUDA_CACHE_DISABLE"] = "1"
+    env_nojit["CUDA_CACHE_PATH"] = str(cache1)
+    p1 = subprocess.run([sys.executable, "-c", code_guard], env=env_nojit, capture_output=True, text=True, check=False)
+    assert p1.returncode == 0, f"stdout:\n{p1.stdout}\nstderr:\n{p1.stderr}"
+    assert "RUST_DEFERRED_GUARD_OK" in p1.stdout
+
+    # Subprocesses 2..5: NativePlanExecutor first prepare_bucket (ZeroKernels::try_load) inside capture
+    # for both (thread_local, global) and both (JIT disabled -> MEMSET, JIT enabled -> KERNEL).
+    for no_jit, want_node in ((True, "MEMSET"), (False, "KERNEL")):
+        for cap_mode in ("thread_local", "global"):
+            code_cap = (
+                common
+                + f"""
+torch.zeros(1, device="cuda")
+lp = _native.NativeLaunchPlan.load(str(PLAN_DIR), pin=DIGEST)
+ctx = _native_runtime.context_for(0)
+ex = _native.NativePlanExecutor(lp, ctx, None, False)
+x = torch.empty((8, 64), dtype=torch.float32, device="cuda")
+out = torch.full((8, 64), float("nan"), dtype=torch.float32, device="cuda")
+s = torch.cuda.Stream()
+g = torch.cuda.CUDAGraph(keep_graph=True)
+with torch.cuda.graph(g, stream=s, capture_error_mode={cap_mode!r}):
+    ex.prepare_bucket(0)
+    rc = ex.launch_on_arena(int(s.cuda_stream), 0, 0, (x, out), None, True, None)
+    assert rc == 0, f"expected bucket 0, got {{rc}}"
+counts = node_counts(g)
+assert counts == Counter({{{want_node!r}: 1}}), f"mode={cap_mode} no_jit={no_jit}: got {{counts}}"
+out.fill_(float("nan"))
+torch.cuda.synchronize()
+with torch.cuda.stream(s):
+    g.replay()
+s.synchronize()
+assert not out.any().item()
+if {no_jit!r}:
+    assert _native.deferred_zero_unload_count() == 1
+    _zero.unload_all()
+    assert _native.deferred_zero_unload_count() == 0
+print("NATIVE_CAP_OK")
+"""
+            )
+            env = dict(os.environ)
+            if no_jit:
+                cdir = tmp_path / f"cache_{cap_mode}"
+                cdir.mkdir()
+                env["CUDA_DISABLE_PTX_JIT"] = "1"
+                env["CUDA_CACHE_DISABLE"] = "1"
+                env["CUDA_CACHE_PATH"] = str(cdir)
+            else:
+                env.pop("CUDA_DISABLE_PTX_JIT", None)
+            proc = subprocess.run([sys.executable, "-c", code_cap], env=env, capture_output=True, text=True, check=False)
+            assert proc.returncode == 0, f"no_jit={no_jit} mode={cap_mode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+            assert "NATIVE_CAP_OK" in proc.stdout
