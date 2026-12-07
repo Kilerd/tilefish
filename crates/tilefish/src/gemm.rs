@@ -551,6 +551,7 @@ impl Manifest {
             }
         }
         let plan = Plan::for_library(entry)?;
+        let _current = crate::ffi::Current::make(ctx)?;
         let loaded = load(entry, ctx)?;
         let gemm = Gemm { loaded: Arc::new(loaded), plan: Arc::new(plan) };
         let mut cache = self.gemms.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

@@ -1806,12 +1806,9 @@ class OpRunner:
         dims = bind_outputs(self._name, self._extern_sig, {k: infos[k] for k in self._result_names}, dims)
         grid = eval_grid(spec, _grid_of(self._extern, spec), dims)
         need = _native_runtime._scratch_bytes_for_kernel(self._torch, built, grid, self._device_index)
-        if target_stream is not None:
-            with self._torch.cuda.stream(target_stream):
-                scratch = _native_runtime._workspace_tensor(self._torch, self._device_index, "kernel_scratch", need)
-            scratch.record_stream(target_stream)
-        else:
-            scratch = _native_runtime._workspace_tensor(self._torch, self._device_index, "kernel_scratch", need)
+        scratch = _native_runtime._workspace_tensor(
+            self._torch, self._device_index, "kernel_scratch", need, launch_stream=target_stream
+        )
         return tuple(
             in_tensors[idx] if src == 0 else (out_tensors[idx] if src == 1 else scratch)
             for src, idx in slot_plan
@@ -1851,10 +1848,11 @@ class OpRunner:
     def __call__(self, *args: Any, outputs: Any = None, stream: Any = None, **kwargs: Any) -> Any:
         """Launch the prepared kernel on ``stream`` (default: the current CUDA stream of the bound device).
 
-        When ``outputs=None``, output tensors (and any kernel scratch buffer) are allocated on ``stream`` so
-        PyTorch's caching allocator tracks their lifetime on the launching stream. Cross-stream synchronization
-        for caller-supplied inputs and ``outputs=`` (waiting for producers, keeping buffers alive or calling
-        ``record_stream``, and waiting before consuming results on another stream) is the caller's responsibility.
+        When ``outputs=None``, output tensors are allocated on ``stream`` so PyTorch's caching allocator tracks
+        their lifetime on the launching stream; shared kernel scratch buffers are cached per device and tracked
+        across streams with ``record_stream``. Cross-stream synchronization for caller-supplied inputs and
+        ``outputs=`` (waiting for producers, keeping buffers alive or calling ``record_stream``, and waiting
+        before consuming results on another stream) is the caller's responsibility.
         """
         cur_partition = self._cuda_mod.current_partition()
         if cur_partition != self._sm_partition:

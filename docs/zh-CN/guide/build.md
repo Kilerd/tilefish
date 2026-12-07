@@ -47,7 +47,7 @@ y = runner(x, residual, w)                       # allocates outputs
 runner(x, residual, w, outputs=y)                # writes into pre-allocated outputs
 ```
 
-`prepare_op` 会在构造时一次性完成 manifest pin、cubin 哈希、源码/IR digest 与启动配置的校验，并将二进制加载到目标 CUDA 设备。返回的 runner 会冻结已校验的 manifest 与加载好的 cubin（不做热重载：重新导出 manifest 目录后需要重新调用 `prepare_op`）、绑定的 CUDA `device`、所选 `buckets` 以及构造时生效的 `tilefish.runtime.sm_partition(...)`（在不同的 `sm_partition` 下调用会抛出 `TilefishRuntimeError`；请在目标分区作用域内单独调用 `prepare_op`）。此后每次调用 `runner(...)` 仍会在 Rust 运行时中完整检查全部运行时前置条件（dtype、形状、bucket、对齐、连续性、storage 边界、别名、设备与 grid 上限）后再启动。传入 `stream=` 且未提供 `outputs=` 时，输出张量（以及 kernel 所需的 scratch 缓冲区）会在目标 `stream` 上分配，以保证 PyTorch 缓存分配器按启动流跟踪其生命周期；调用方传入的输入张量与 `outputs=` 之间的跨流同步（等待上游写入完成、保持缓冲区存活或调用 `record_stream`，以及在另一条流读取输出前同步）由调用方负责。`tilefish.run(..., mode="replay")` 则继续保留每次调用的 IR 过时检查，用于交互开发和热重载安全校验。
+`prepare_op` 会在构造时一次性完成 manifest pin、cubin 哈希、源码/IR digest 与启动配置的校验，并将二进制加载到目标 CUDA 设备。返回的 runner 会冻结已校验的 manifest 与加载好的 cubin（不做热重载：重新导出 manifest 目录后需要重新调用 `prepare_op`）、绑定的 CUDA `device`、所选 `buckets` 以及构造时生效的 `tilefish.runtime.sm_partition(...)`（在不同的 `sm_partition` 下调用会抛出 `TilefishRuntimeError`；请在目标分区作用域内单独调用 `prepare_op`）。此后每次调用 `runner(...)` 仍会在 Rust 运行时中完整检查全部运行时前置条件（dtype、形状、bucket、对齐、连续性、storage 边界、别名、设备与 grid 上限）后再启动。传入 `stream=` 且未提供 `outputs=` 时，输出张量会在目标 `stream` 上分配，以保证 PyTorch 缓存分配器按启动流跟踪其生命周期（共享的 kernel scratch 缓冲区按设备缓存，并在跨流启动时通过 `record_stream` 跟踪生命周期）；调用方传入的输入张量与 `outputs=` 之间的跨流同步（等待上游写入完成、保持缓冲区存活或调用 `record_stream`，以及在另一条流读取输出前同步）由调用方负责。`tilefish.run(..., mode="replay")` 则继续保留每次调用的 IR 过时检查，用于交互开发和热重载安全校验。
 
 没有这两者之一（`pin=` 或 `trust_directory=True`）时，`replay` 拒绝运行。这是 0.0.x 中一个有意为之的不兼容变更：直到 0.0.2，replay（回放）默认信任目录，而目录里的 digest 就放在它们所描述的文件旁边，所以谁能写这个目录，谁就能让它运行任意二进制文件。
 

@@ -555,6 +555,7 @@ impl Manifest {
         // (a TMA descriptor is its 128-byte map, then its shape and its strides, a slot each)
         let expected: Vec<usize> =
             entry.params.iter().flat_map(Param::slots).chain(std::iter::repeat_n(8, entry.scratch_slots)).collect();
+        let _current = ffi::Current::make(ctx)?;
         let function = match ffi::green::device_cache_domain(ctx) {
             ffi::green::DeviceCacheDomain::PrimaryVa { device_ordinal } => {
                 let library = load_library_cached(device_ordinal, &entry.sha256, &entry.cubin)?;
