@@ -1209,7 +1209,7 @@ fn launch_raw_puts_back_the_current_context() {
     println!("rust gate: launch_raw restores the current context ({devices} device(s))");
 }
 
-/// `Manifest::kernel` and `Manifest::gemm` bind `ctx` on a thread with no current context and restore `None` afterwards.
+/// `Manifest::kernel`, `Manifest::gemm`, and `Manifest::conv` bind `ctx` on a thread with no current context and restore `None` afterwards.
 #[test]
 fn manifest_load_binds_and_restores_current_context() {
     let gpu = Gpu::new();
@@ -1219,29 +1219,42 @@ fn manifest_load_binds_and_restores_current_context() {
     let first_kernel =
         fresh.entries().iter().find(|e| e.arch == arch.to_string()).expect("manifest has a kernel").stem.clone();
     let first_gemm = fresh.library().iter().find(|e| e.arch == arch.to_string()).map(|e| e.stem.clone());
+    let first_conv = fresh.convolutions().iter().find(|e| e.arch == arch.to_string()).map(|e| e.stem.clone());
 
-    std::thread::scope(|scope| {
+    // Keep loaded handles alive until the cold thread finishes its assertions: dropping a `Gemm`/`Conv`
+    // drops cudarc streams/events whose destructors bind the context without restoring it.
+    let (_k, _g, _c) = std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 assert!(result::ctx::get_current().unwrap().is_none(), "a new thread has no current context");
-                let _k = fresh
+                let k = fresh
                     .kernel(&gpu.ctx, &first_kernel, &[], arch)
                     .expect("Manifest::kernel binds ctx on cold thread");
                 assert!(result::ctx::get_current().unwrap().is_none(), "Manifest::kernel restores no current context");
-                if let Some(stem) = &first_gemm {
-                    let _g = fresh.gemm(&gpu.ctx, stem, &[], arch).expect("Manifest::gemm binds ctx on cold thread");
+                let g = first_gemm.as_deref().map(|stem| {
+                    let g = fresh.gemm(&gpu.ctx, stem, &[], arch).expect("Manifest::gemm binds ctx on cold thread");
                     assert!(
                         result::ctx::get_current().unwrap().is_none(),
                         "Manifest::gemm restores no current context"
                     );
-                }
+                    g
+                });
+                let c = first_conv.as_deref().map(|stem| {
+                    let c = fresh.conv(&gpu.ctx, stem, &[], arch).expect("Manifest::conv binds ctx on cold thread");
+                    assert!(
+                        result::ctx::get_current().unwrap().is_none(),
+                        "Manifest::conv restores no current context"
+                    );
+                    c
+                });
                 assert!(fresh.kernel(&gpu.ctx, "no_such_kernel_stem", &[], arch).is_err());
                 assert!(result::ctx::get_current().unwrap().is_none(), "error path also preserves no current context");
+                (k, g, c)
             })
             .join()
-            .unwrap();
+            .unwrap()
     });
-    println!("rust gate: Manifest::kernel/gemm bind and restore current context on a cold thread");
+    println!("rust gate: Manifest::kernel/gemm/conv bind and restore current context on a cold thread");
 }
 
 // -- manifest schema 3: views, device scalars, prebuilt binaries and the library section ---------------------------------------------------

@@ -61,19 +61,33 @@ _contexts: "dict[int, Any]" = {}
 _kernels: "dict[tuple[Any, ...], Any]" = {}
 _gemms: "dict[tuple[Any, ...], Any]" = {}
 _convs: "dict[tuple[Any, ...], Any]" = {}
-_workspaces: "dict[tuple[int, str], Any]" = {}
-_workspace_streams: "dict[tuple[int, str], int]" = {}
+_workspaces: "dict[tuple[Any, ...], Any]" = {}
 
 
 def clear_caches() -> None:
-    """Release all cached native kernels, GEMMs, Convs, workspaces, and contexts."""
+    """Synchronize devices with cached workspaces, then release all cached native handles and workspaces."""
     with _lock:
+        ws_devices = sorted({key[0] for key in _workspaces if isinstance(key[0], int)})
+        dropped = (
+            list(_kernels.values()),
+            list(_gemms.values()),
+            list(_convs.values()),
+            list(_workspaces.values()),
+            list(_contexts.values()),
+        )
         _kernels.clear()
         _gemms.clear()
         _convs.clear()
         _workspaces.clear()
-        _workspace_streams.clear()
         _contexts.clear()
+    if ws_devices:
+        torch = sys.modules.get("torch")
+        if torch is not None and torch.cuda.is_initialized():
+            ndev = int(torch.cuda.device_count())
+            for dev in ws_devices:
+                if 0 <= dev < ndev:
+                    torch.cuda.synchronize(dev)
+    del dropped
 
 
 # -- PyTorch CUDA library preloading -----------------------------------------------------------------------
@@ -217,6 +231,11 @@ def context_for(device_index: int) -> Any:
     return ctx
 
 
+def _workspace_stream_key(stream_id: int) -> "int | tuple[int, int]":
+    """Stream identity for per-stream workspace caching (per-thread default stream ``0x2`` is keyed per thread)."""
+    return (2, threading.get_ident()) if stream_id == 2 else stream_id
+
+
 def _workspace_tensor(
     torch: Any,
     device_index: int,
@@ -225,22 +244,20 @@ def _workspace_tensor(
     *,
     launch_stream: Any = None,
 ) -> Any:
-    """Cached 256-byte-aligned `uint8` CUDA tensor of at least ``max(nbytes, 1)`` bytes.
+    """Cached per-stream 256-byte-aligned `uint8` CUDA tensor of at least ``max(nbytes, 1)`` bytes.
 
-    New or grown buffers are allocated on the launching stream so PyTorch's caching allocator cannot hand
-    out a freed block that is still in flight on another stream. Whenever a launch uses a stream other than
-    the cached buffer's allocation stream (or the per-thread default stream handle ``0x2``), ``record_stream``
-    is called so the allocator defers block reuse until that stream finishes.
+    Each CUDA stream (and each thread for the per-thread default stream ``0x2``) owns its own workspace
+    buffer, allocated and grown on that stream and never shared with other streams. Same-stream FIFO
+    ordering keeps reuse and growth safe without cross-stream synchronization.
     """
     want = max(int(nbytes), 1)
-    key = (device_index, kind)
     with torch.cuda.device(device_index):
         cur_stream = torch.cuda.current_stream(device_index)
         eff_stream = launch_stream if launch_stream is not None else cur_stream
         eff_stream_id = int(eff_stream.cuda_stream)
+        key = (device_index, kind, _workspace_stream_key(eff_stream_id))
         with _lock:
             buf = _workspaces.get(key)
-            alloc_stream = _workspace_streams.get(key)
         if buf is None or int(buf.numel()) < want:
             if eff_stream_id != int(cur_stream.cuda_stream):
                 with torch.cuda.stream(eff_stream):
@@ -251,14 +268,9 @@ def _workspace_tensor(
                 cur = _workspaces.get(key)
                 if cur is None or int(cur.numel()) < want:
                     _workspaces[key] = new_buf
-                    _workspace_streams[key] = eff_stream_id
                     buf = new_buf
-                    alloc_stream = eff_stream_id
                 else:
                     buf = cur
-                    alloc_stream = _workspace_streams.get(key)
-        if eff_stream_id != alloc_stream or eff_stream_id == 2:
-            buf.record_stream(eff_stream)
     return buf
 
 
