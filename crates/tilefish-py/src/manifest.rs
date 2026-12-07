@@ -3,7 +3,8 @@
 use std::sync::{Arc, Mutex};
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
+use tilefish::cudarc::driver::sys::CUstream;
 use tilefish::{Access, Arch, Conv, Gemm, Kernel, Manifest, Pin, ProbeBuffer};
 
 use crate::context::{Ctx, KeepCurrent, NativeContext, require_driver};
@@ -251,6 +252,20 @@ impl NativeManifest {
 }
 
 fn extract_tensor_list(py: Python<'_>, tensors: &Bound<'_, PyAny>) -> PyResult<Vec<OwnedTensor>> {
+    if let Ok(list) = tensors.downcast::<PyList>() {
+        let mut out = Vec::with_capacity(list.len());
+        for item in list.iter() {
+            out.push(OwnedTensor::from_py(py, &item, Access::InOut)?);
+        }
+        return Ok(out);
+    }
+    if let Ok(tup) = tensors.downcast::<PyTuple>() {
+        let mut out = Vec::with_capacity(tup.len());
+        for item in tup.iter() {
+            out.push(OwnedTensor::from_py(py, &item, Access::InOut)?);
+        }
+        return Ok(out);
+    }
     let mut out = Vec::new();
     for item in tensors.try_iter()? {
         let item = item?;
@@ -334,11 +349,11 @@ impl NativeKernel {
         let owned = extract_tensor_list(py, tensors)?;
         let given = extract_given(given)?;
         let given_refs: Vec<(&str, i64)> = given.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-        let _keep = KeepCurrent::new(py)?;
         // SAFETY: `owned` stays alive during launch; `stream_ptr` is a valid CUstream of this context.
-        let mut args: Vec<_> = owned.iter().map(|t| unsafe { t.as_arg(py) }).collect::<PyResult<_>>()?;
-        let stream = unsafe { self.ctx.borrow_stream(stream_ptr) };
-        self.inner.launch_with(&stream, &mut args, &given_refs).map_err(|e| to_py_err(py, e))
+        // `launch_raw_with` binds/restores the context only when it differs from the calling thread's.
+        let args: Vec<_> = owned.iter().map(|t| unsafe { t.as_arg(py) }).collect::<PyResult<_>>()?;
+        let raw = stream_ptr as CUstream;
+        unsafe { self.inner.launch_raw_with(raw, &args, &given_refs) }.map_err(|e| to_py_err(py, e))
     }
 
     /// Launch an instrumented binary recording probes into `probes`.

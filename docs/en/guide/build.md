@@ -53,6 +53,16 @@ y = tilefish.run(residual_add_rmsnorm, x, residual, w, mode="replay", manifest="
 y = tilefish.run(residual_add_rmsnorm, x, residual, w, mode="replay", manifest="build/", trust_directory=True)  # whatever the directory holds
 ```
 
+For repeated eager or CUDA-graph replay of a single `@tilefish.extern` or `@tilefish.kernel` without re-running the Triton frontend on every call, prepare a reusable runner once with `tilefish.runtime.prepare_op(...)`:
+
+```python
+runner = tilefish.runtime.prepare_op(residual_add_rmsnorm, manifest="build/", pin=m.digest)
+y = runner(x, residual, w)                       # allocates outputs
+runner(x, residual, w, outputs=y)                # writes into pre-allocated outputs
+```
+
+`prepare_op` verifies the manifest pin, cubin hashes, source/IR digest, and launch configuration once up front and loads the native binaries onto the target CUDA device. Each call to `runner(...)` still checks every runtime precondition (dtypes, shapes, buckets, alignment, contiguity, aliasing, device, and grid limits) in the Rust runtime before launching, and also accepts an optional `stream=` keyword argument. `tilefish.run(..., mode="replay")` keeps its per-call IR staleness check for interactive development and hot-reload safety.
+
 `replay` refuses to run without one of the two (`pin=` or `trust_directory=True`). This
 is a deliberate breaking change in 0.0.x: until 0.0.2 a replay trusted the directory by
 default, and the digests in it sit next to the files they describe, so whoever can write

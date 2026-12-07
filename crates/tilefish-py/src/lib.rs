@@ -40,6 +40,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(context::cublaslt_version, m)?)?;
     m.add_function(wrap_pyfunction!(context::cudnn_version, m)?)?;
     m.add_function(wrap_pyfunction!(context::preload_cuda_lib, m)?)?;
+    m.add_function(wrap_pyfunction!(tensor::_tensor_meta, m)?)?;
 
     // Phase 1 + Phase 2 classes
     m.add_class::<context::NativeContext>()?;

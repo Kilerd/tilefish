@@ -39,6 +39,16 @@ y = tilefish.run(residual_add_rmsnorm, x, residual, w, mode="replay", manifest="
 y = tilefish.run(residual_add_rmsnorm, x, residual, w, mode="replay", manifest="build/", trust_directory=True)  # whatever the directory holds
 ```
 
+如果需要反复对单个 `@tilefish.extern` 或 `@tilefish.kernel` 做低开销 eager 或 CUDA 图回放、而不希望每次调用都重跑 Triton 前端，可以用 `tilefish.runtime.prepare_op(...)` 预先构造一个可复用的 runner：
+
+```python
+runner = tilefish.runtime.prepare_op(residual_add_rmsnorm, manifest="build/", pin=m.digest)
+y = runner(x, residual, w)                       # allocates outputs
+runner(x, residual, w, outputs=y)                # writes into pre-allocated outputs
+```
+
+`prepare_op` 会在构造时一次性完成 manifest pin、cubin 哈希、源码/IR digest 与启动配置的校验，并将二进制加载到目标 CUDA 设备。此后每次调用 `runner(...)` 仍会在 Rust 运行时中完整检查全部运行时前置条件（dtype、形状、bucket、对齐、连续性、别名、设备与 grid 上限）后再启动，并支持可选的 `stream=` 关键字参数。`tilefish.run(..., mode="replay")` 则继续保留每次调用的 IR 过时检查，用于交互开发和热重载安全校验。
+
 没有这两者之一（`pin=` 或 `trust_directory=True`）时，`replay` 拒绝运行。这是 0.0.x 中一个有意为之的不兼容变更：直到 0.0.2，replay（回放）默认信任目录，而目录里的 digest 就放在它们所描述的文件旁边，所以谁能写这个目录，谁就能让它运行任意二进制文件。
 
 pin 针对的是一个导出的产物，而不是一份配方：manifest 的 digest 逐字节覆盖 cubin 文件。导出是可复现的。cubin 的调试段用模块路径来指称每个源文件（`kernels/rms.py`、`tilefish_generated/softmax.py`、`triton/language/standard.py`），而不是用检出目录、虚拟环境或临时目录；生成的 kernel 的源码写入一个以其 sha256 寻址的文件。所以同一个 graph 用同样的工具链（Triton、`ptxas`、cuBLASLt、cuDNN）在同类设备上再导出一次，无论是从另一个目录、在另一个进程里还是在另一台机器上，都会得到同样的文件、同样的 manifest digest 和同样的 plan digest，记录下来的 pin 可以用来检查一次重新构建。tilefish 0.0.6 及更早版本导出的 manifest 会写明构建时所在的目录；它照旧能加载和回放，只是它的 digest 不等于同一个 graph 新导出所得到的 digest。pin 你导出的东西，并交付那个目录。如果 profiler 需要 cubin 里的绝对源码路径（而不是对照某个源码目录去解析 `kernels/rms.py`），就用 `TILEFISH_DEBUG_PATHS=absolute` 构建。它默认关闭，并且会破坏可复现性：那次导出的 cubin、`sha256` 和 digest 会写明构建地点（各个 `sha256_code` 不变），它的二进制文件也单独缓存。
