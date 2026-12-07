@@ -91,6 +91,15 @@ class _FakeCudaTensor:
     def get_device(self) -> int:
         return self._device_index
 
+    def element_size(self) -> int:
+        return {"torch.bfloat16": 2, "torch.float16": 2, "torch.float32": 4, "torch.int32": 4, "torch.int64": 8}.get(str(self.dtype), 1)
+
+    def numel(self) -> int:
+        n = 1
+        for d in self.shape:
+            n *= d
+        return n
+
     @property
     def device(self):
         return SimpleNamespace(type=self._device_type, index=self._device_index)
@@ -125,14 +134,20 @@ class _FakeCudaTensor:
 # -- OwnedTensor::from_py fast and slow paths ----------------------------------------------------------------
 
 
-def test_owned_tensor_fast_path_skips_stride_and_untyped_storage():
-    t = _FakeCudaTensor((4, 8), dtype="torch.bfloat16", ptr=0x20000, device_index=0)
+def test_owned_tensor_fast_path_skips_stride_and_storage_ptr_but_checks_nbytes():
+    t = _FakeCudaTensor((4, 8), dtype="torch.bfloat16", ptr=0x20000, device_index=0, storage_nbytes=64)
     addr, len_bytes, dev, dt, shape, strides, offset = _native._tensor_meta(t)
     assert (addr, len_bytes, dev, dt, shape, strides, offset) == (0x20000, 64, 0, "bf16", [4, 8], None, 0)
     assert t.calls["stride"] == 0
-    assert t.calls["untyped_storage"] == 0
+    assert t.calls["storage_data_ptr"] == 0
+    assert t.calls["untyped_storage"] == 1
+    assert t.calls["storage_nbytes"] == 1
     assert t.calls["is_neg"] == 1
     assert t.calls["is_conj"] == 1
+
+    # Contiguous offset-0 sub-view of a larger storage preserves storage_nbytes as len_bytes.
+    sub = _FakeCudaTensor((4,), dtype="torch.float32", ptr=0x30000, device_index=0, storage_nbytes=128)
+    assert _native._tensor_meta(sub) == (0x30000, 128, 0, "f32", [4], None, 0)
 
 
 @pytest.mark.parametrize(
@@ -149,28 +164,53 @@ def test_owned_tensor_fast_path_skips_stride_and_untyped_storage():
     ],
 )
 def test_owned_tensor_all_supported_dtypes(torch_dtype, canonical, itemsize):
-    t = _FakeCudaTensor((3, 5), dtype=torch_dtype, ptr=0x40000)
+    t = _FakeCudaTensor((3, 5), dtype=torch_dtype, ptr=0x40000, storage_nbytes=15 * itemsize)
     addr, len_bytes, dev, dt, shape, strides, offset = _native._tensor_meta(t)
     assert (addr, len_bytes, dev, dt, shape, strides, offset) == (0x40000, 15 * itemsize, 0, canonical, [3, 5], None, 0)
 
 
 def test_owned_tensor_0d_0elem_inline_and_heap_shapes():
     # 0D DevScalar tensor: 1 element
-    t0 = _FakeCudaTensor((), dtype="torch.int32", ptr=0x1000)
+    t0 = _FakeCudaTensor((), dtype="torch.int32", ptr=0x1000, storage_nbytes=4)
     assert _native._tensor_meta(t0) == (0x1000, 4, 0, "i32", [], None, 0)
-    assert t0.calls["untyped_storage"] == 0
+    assert t0.calls["stride"] == 0
+    assert t0.calls["storage_data_ptr"] == 0
 
-    # 0-element tensor: ptr=0 allowed, len_bytes=0
-    te = _FakeCudaTensor((0, 4), dtype="torch.float32", ptr=0)
+    # 0-element tensor: ptr=0 allowed, len_bytes=storage_nbytes
+    te = _FakeCudaTensor((0, 4), dtype="torch.float32", ptr=0, storage_nbytes=0)
     assert _native._tensor_meta(te) == (0, 0, 0, "f32", [0, 4], None, 0)
 
     # 8D inline shape
-    t8 = _FakeCudaTensor((1, 2, 1, 2, 1, 2, 1, 2), dtype="torch.uint8", ptr=0x5000)
+    t8 = _FakeCudaTensor((1, 2, 1, 2, 1, 2, 1, 2), dtype="torch.uint8", ptr=0x5000, storage_nbytes=16)
     assert _native._tensor_meta(t8) == (0x5000, 16, 0, "u8", [1, 2, 1, 2, 1, 2, 1, 2], None, 0)
 
     # 9D heap shape fallback
-    t9 = _FakeCudaTensor((1, 1, 1, 1, 1, 1, 1, 2, 3), dtype="torch.uint8", ptr=0x6000)
+    t9 = _FakeCudaTensor((1, 1, 1, 1, 1, 1, 1, 2, 3), dtype="torch.uint8", ptr=0x6000, storage_nbytes=6)
     assert _native._tensor_meta(t9) == (0x6000, 6, 0, "u8", [1, 1, 1, 1, 1, 1, 1, 2, 3], None, 0)
+
+
+def test_owned_tensor_rejects_shrunk_storage():
+    # Fast path: contiguous offset-0 tensor whose storage was shrunk to a smaller non-zero size
+    shrunk = _FakeCudaTensor((1024,), dtype="torch.float32", ptr=0x10000, storage_nbytes=16)
+    with pytest.raises(TilefishTypeError, match=r"reaches 4096 bytes into its storage.*holds 16 bytes"):
+        _native._tensor_meta(shrunk)
+
+    # Fast path: storage shrunk to 0 while data_ptr is still non-zero
+    shrunk_zero = _FakeCudaTensor((4,), dtype="torch.float32", ptr=0x10000, storage_nbytes=0)
+    with pytest.raises(TilefishTypeError, match=r"reaches 16 bytes into its storage.*holds 0 bytes"):
+        _native._tensor_meta(shrunk_zero)
+
+    # Slow path: non-zero storage_offset reaching past resized storage
+    shrunk_off = _FakeCudaTensor((4,), dtype="torch.float32", ptr=0x10010, offset=4, strides=(1,), storage_ptr=0x10000, storage_nbytes=16)
+    with pytest.raises(TilefishTypeError, match=r"reaches 32 bytes into its storage.*holds 16 bytes"):
+        _native._tensor_meta(shrunk_off)
+
+    # Slow path: non-contiguous strided view reaching past resized storage
+    shrunk_strided = _FakeCudaTensor(
+        (4, 2), dtype="torch.float32", ptr=0x20000, contiguous=False, strides=(4, 1), storage_ptr=0x20000, storage_nbytes=32
+    )
+    with pytest.raises(TilefishTypeError, match=r"reaches 56 bytes into its storage.*holds 32 bytes"):
+        _native._tensor_meta(shrunk_strided)
 
 
 def test_owned_tensor_slow_path_offset_and_non_contiguous():
@@ -212,7 +252,7 @@ def test_owned_tensor_rejects_neg_conj_null_ptr_bad_strides_and_cpu():
         _native._tensor_meta(42)
 
     # Stand-in without is_neg/is_conj and without is_cuda still works via `.device`.
-    minimal = _FakeCudaTensor((2, 2), has_neg_conj=False, has_is_cuda=False, ptr=0x8000)
+    minimal = _FakeCudaTensor((2, 2), has_neg_conj=False, has_is_cuda=False, ptr=0x8000, storage_nbytes=16)
     assert _native._tensor_meta(minimal) == (0x8000, 16, 0, "f32", [2, 2], None, 0)
 
 
@@ -319,3 +359,105 @@ def test_prepare_op_validates_op_and_trust_anchor(tmp_path):
     runtime.clear_caches()
     with pytest.raises(TilefishManifestError):
         runtime.prepare_op(scale, manifest=d, trust_directory=True)
+
+
+def test_op_runner_enforces_sm_partition_and_allocates_on_stream_cpu():
+    import contextlib
+
+    spec = compile_specs(scale)[0]
+    built = fake_build(spec)
+    target = runtime._target(scale)
+    extern = target.launch_extern()
+
+    launches: list[tuple[int, tuple]] = []
+
+    class _FakeNK:
+        tensor_names = ["x", "y"]
+
+        def launch(self, stream_ptr, tensors, given_dict):
+            launches.append((stream_ptr, tensors))
+
+    active_streams: list[int] = [0]
+    alloc_streams: list[int] = []
+
+    class _FakeStream:
+        def __init__(self, ptr: int, device_index: int = 0) -> None:
+            self.cuda_stream = ptr
+            self.device = SimpleNamespace(type="cuda", index=device_index)
+
+    class _FakeExternalStream(_FakeStream):
+        def __init__(self, ptr: int, device=None) -> None:
+            super().__init__(ptr, device_index=getattr(device, "index", 0))
+
+    class _FakeCudaMod:
+        Stream = _FakeStream
+        ExternalStream = _FakeExternalStream
+
+        @staticmethod
+        def current_stream(idx=0):
+            return _FakeStream(active_streams[-1], idx)
+
+        @staticmethod
+        def default_stream(idx=0):
+            return _FakeStream(0, idx)
+
+        @staticmethod
+        @contextlib.contextmanager
+        def stream(s):
+            active_streams.append(int(s.cuda_stream))
+            try:
+                yield
+            finally:
+                active_streams.pop()
+
+    class _FakeTorch:
+        bfloat16 = "torch.bfloat16"
+        cuda = _FakeCudaMod
+
+        @staticmethod
+        def device(kind, idx):
+            return SimpleNamespace(type=kind, index=idx)
+
+        @staticmethod
+        def empty(shape, *, dtype, device):
+            alloc_streams.append(active_streams[-1])
+            return _FakeCudaTensor(shape, dtype=dtype, device_index=device.index)
+
+    runner = runtime.OpRunner(
+        target=target,
+        extern=extern,
+        manifest_digest="a" * 64,
+        arch="sm_120",
+        device_index=0,
+        torch_mod=_FakeTorch,
+        entries=[(spec, built, _FakeNK())],
+        sm_partition=None,
+    )
+    assert runner.sm_partition is None
+    x = _FakeCudaTensor((64,), dtype="torch.bfloat16", storage_nbytes=128)
+
+    # Switching sm_partition raises before launching or allocating.
+    with runtime.sm_partition(8):
+        with pytest.raises(TilefishRuntimeError, match="sm_partition=None.*current sm_partition is 8"):
+            runner(x)
+    assert launches == [] and alloc_streams == []
+
+    # Explicit stream object and raw int handle both allocate outputs on the target stream.
+    s_obj = _FakeStream(0xCAFE)
+    runner(x, stream=s_obj)
+    assert alloc_streams == [0xCAFE]
+    assert launches[-1][0] == 0xCAFE
+
+    runner(x, stream=0xBEEF)
+    assert alloc_streams == [0xCAFE, 0xBEEF]
+    assert launches[-1][0] == 0xBEEF
+
+    # Stream on wrong CUDA device or invalid stream type/negative handle is refused before launch.
+    n_before = len(launches)
+    with pytest.raises(TilefishRuntimeError, match="belongs to CUDA device 1"):
+        runner(x, stream=_FakeStream(0x1234, device_index=1))
+    with pytest.raises(TilefishRuntimeError, match="non-negative"):
+        runner(x, stream=-1)
+    with pytest.raises(TilefishRuntimeError, match="CUDA stream or raw stream handle"):
+        runner(x, stream="bad")
+    assert len(launches) == n_before

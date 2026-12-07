@@ -7,6 +7,8 @@ staleness detection.
 
 import importlib
 import linecache
+import pathlib
+import subprocess
 import sys
 
 import pytest
@@ -16,6 +18,7 @@ pytest.importorskip("triton")
 pytest.importorskip("cuda.bindings.driver")
 
 import gpu_kernels_p6 as kp6  # noqa: E402
+import launch_kernels as lk  # noqa: E402
 import tilefish  # noqa: E402
 from tilefish import (  # noqa: E402
     Dim,
@@ -374,3 +377,169 @@ def test_prepare_op_detects_stale_source_on_prepare(tmp_path, helper_mod):
 
     with pytest.raises(TilefishManifestError, match="stale"):
         runtime.prepare_op(ext_multi_bucket, manifest=m_dir, pin=m.digest)
+
+
+def test_prepare_op_refuses_shrunk_non_zero_storage_without_overwriting_neighbors(tmp_path, helper_mod):
+    """Shrunk non-zero storage must be refused as both output and input without corrupting neighbor tensors."""
+    m_dir = tmp_path / "manifest_shrink"
+    m = runtime.export([ext_multi_bucket, ext_strided], m_dir)
+    runner = runtime.prepare_op(ext_multi_bucket, manifest=m_dir, pin=m.digest)
+    strided_runner = runtime.prepare_op(ext_strided, manifest=m_dir, pin=m.digest)
+
+    x = torch.randn((16, 64), dtype=torch.float32, device="cuda")
+    victims_before = [torch.full((128,), 7.0, dtype=torch.float32, device="cuda") for _ in range(32)]
+    shrunk_out = torch.empty((16, 64), dtype=torch.float32, device="cuda")
+    shrunk_out.untyped_storage().resize_(16)
+    victims_after = [torch.full((128,), 7.0, dtype=torch.float32, device="cuda") for _ in range(32)]
+    torch.cuda.synchronize()
+
+    # Fast path: contiguous offset-0 shrunk output must be refused with 0 neighbor corruption.
+    with pytest.raises(TilefishTypeError, match=r"reaches 4096 bytes into its storage.*holds 16 bytes"):
+        runner(x, outputs=shrunk_out)
+    torch.cuda.synchronize()
+    assert all(bool(torch.equal(v, torch.full_like(v, 7.0))) for v in victims_before + victims_after)
+
+    # Fast path: contiguous offset-0 shrunk input must also be refused.
+    valid_out = torch.full((16, 64), 5.0, dtype=torch.float32, device="cuda")
+    shrunk_in = torch.empty((16, 64), dtype=torch.float32, device="cuda")
+    shrunk_in.untyped_storage().resize_(16)
+    with pytest.raises(TilefishTypeError, match=r"reaches 4096 bytes into its storage.*holds 16 bytes"):
+        runner(shrunk_in, outputs=valid_out)
+    torch.cuda.synchronize()
+    assert bool(torch.equal(valid_out, torch.full_like(valid_out, 5.0)))
+
+    # Slow path: strided/offset view whose storage was shrunk must also be refused.
+    base = torch.randn((8, 64), dtype=torch.float32, device="cuda")
+    view = base[1:5, :32]
+    base.untyped_storage().resize_(64)
+    with pytest.raises(TilefishTypeError, match=r"reaches .* bytes into its storage.*holds 64 bytes"):
+        strided_runner(view)
+
+
+def test_prepare_op_stream_allocates_outputs_and_scratch_on_target_stream(tmp_path, helper_mod):
+    """`runner(x, stream=s)` with `outputs=None` allocates on `s` so freeing `y` cannot corrupt default-stream allocations."""
+    m_dir = tmp_path / "manifest_stream"
+    m = runtime.export([ext_may_alias, lk.desc_scale], m_dir)
+    runner = runtime.prepare_op(ext_may_alias, manifest=m_dir, pin=m.digest)
+    scratch_runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+
+    n = 1 << 20
+    x = torch.ones(n, dtype=torch.float32, device="cuda")
+    torch.cuda.synchronize()
+    s = torch.cuda.Stream()
+
+    for pass_raw in (False, True):
+        for _ in range(5):
+            with torch.cuda.stream(s):
+                torch.cuda._sleep(300_000_000)
+            y = runner(x, stream=int(s.cuda_stream) if pass_raw else s)
+            del y
+            z = torch.zeros(n, dtype=torch.float32, device="cuda")
+            torch.cuda.synchronize()
+            assert int((z != 0).sum()) == 0, f"allocator reused output block on wrong stream (raw={pass_raw})"
+
+    # Global-scratch path with explicit stream= also matches reference and stays clean.
+    xs = torch.randn((100, 64), dtype=torch.float32, device="cuda")
+    torch.cuda.synchronize()
+    ys = scratch_runner(xs, stream=s)
+    s.synchronize()
+    assert torch.equal(ys, xs * 2.0)
+
+
+def test_prepare_op_succeeds_before_torch_cuda_init_in_fresh_process(tmp_path, helper_mod):
+    """`prepare_op` and `NativeManifest.kernel` must succeed in a cold process before any torch CUDA tensor/init."""
+    m_dir = tmp_path / "manifest_cold"
+    m = runtime.export(ext_multi_bucket, m_dir)
+    mod_dir = str(helper_mod.parent)
+    this_dir = str(pathlib.Path(__file__).resolve().parent)
+
+    # 1. Direct NativeManifest.kernel WITHOUT torch.cuda.init() (exercises Rust context binding in manifest.rs).
+    code_native = f"""
+import tilefish
+from tilefish import _native
+nm = _native.NativeManifest.load({str(m_dir)!r}, pin={m.digest!r})
+ctx = _native.NativeContext.primary(0)
+nk = nm.kernel(ctx, "ext_multi_bucket", buckets={{"M": 16}})
+assert nk.stem.startswith("ext_multi_bucket")
+print("NATIVE_COLD_OK")
+"""
+    res_native = subprocess.run([sys.executable, "-c", code_native], capture_output=True, text=True, check=False)
+    assert res_native.returncode == 0, f"NativeManifest.kernel cold load failed:\nstdout={res_native.stdout}\nstderr={res_native.stderr}"
+    assert "NATIVE_COLD_OK" in res_native.stdout
+
+    # 2. Public `prepare_op` in a fresh process before any torch CUDA tensor is created.
+    code_prepare = f"""
+import sys
+sys.path.insert(0, {mod_dir!r})
+sys.path.insert(0, {this_dir!r})
+import torch
+import tilefish
+from tilefish import Dim, Out, Tensor, const, f32, runtime
+
+M_BKT = Dim("M", buckets=[16, 32, 64])
+D_FIX = Dim("D", 64)
+
+@tilefish.extern(
+    triton="op_runner_test_kernels:scale_kernel",
+    grid=lambda M: (tilefish.cdiv(M * 64, 128),),
+    by_bucket=lambda M: tilefish.config(num_warps=2 if M == 16 else 4),
+)
+def ext_multi_bucket(
+    x: Tensor[M_BKT, D_FIX, f32],
+    y: Out[Tensor[M_BKT, D_FIX, f32]],
+    n: M_BKT * D_FIX,
+    BLOCK: const = 128,
+): ...
+
+assert not torch.cuda.is_initialized()
+runner = runtime.prepare_op(ext_multi_bucket, manifest={str(m_dir)!r}, pin={m.digest!r})
+x = torch.randn((16, 64), dtype=torch.float32, device="cuda")
+y = runner(x)
+torch.cuda.synchronize()
+assert torch.equal(y, x * 3.0)
+print("PREPARE_OP_COLD_OK")
+"""
+    res_prep = subprocess.run([sys.executable, "-c", code_prepare], capture_output=True, text=True, check=False)
+    assert res_prep.returncode == 0, f"prepare_op cold load failed:\nstdout={res_prep.stdout}\nstderr={res_prep.stderr}"
+    assert "PREPARE_OP_COLD_OK" in res_prep.stdout
+
+
+def test_prepare_op_enforces_sm_partition_and_pinned_sm_count(tmp_path):
+    """OpRunner binds its prepare-time `sm_partition` and refuses calls under a different partition."""
+    m_dir = tmp_path / "manifest_part"
+    m = runtime.export([lk.persistent_scale, lk.persistent_pinned], m_dir)
+    pin = m.digest
+
+    x = torch.randn((70000,), dtype=torch.float32, device="cuda")
+    r_whole = runtime.prepare_op(lk.persistent_scale, manifest=m_dir, pin=pin)
+    assert r_whole.sm_partition is None
+    with runtime.sm_partition(8):
+        r_part8 = runtime.prepare_op(lk.persistent_scale, manifest=m_dir, pin=pin)
+        assert r_part8.sm_partition == 8
+        # Prepared outside sm_partition(8) -> refused inside sm_partition(8)
+        with pytest.raises(TilefishRuntimeError, match=r"sm_partition=None.*current sm_partition is 8"):
+            r_whole(x)
+        # Prepared inside sm_partition(8) -> runs inside sm_partition(8) and matches `run`
+        y_part8 = r_part8(x)
+        ref_part8 = tilefish.run(lk.persistent_scale, x, mode="replay", manifest=m_dir, pin=pin)
+        torch.cuda.synchronize()
+        assert torch.equal(y_part8, ref_part8)
+
+    # Prepared inside sm_partition(8) -> refused on whole device
+    with pytest.raises(TilefishRuntimeError, match=r"sm_partition=8.*current sm_partition is None"):
+        r_part8(x)
+    # Prepared on whole device -> runs on whole device and matches `run`
+    y_whole = r_whole(x)
+    ref_whole = tilefish.run(lk.persistent_scale, x, mode="replay", manifest=m_dir, pin=pin)
+    torch.cuda.synchronize()
+    assert torch.equal(y_whole, ref_whole)
+
+    # persistent(sm_count=30): prepared inside sm_partition(30) cannot be called outside to bypass SM-count check.
+    with runtime.sm_partition(30):
+        r_pinned = runtime.prepare_op(lk.persistent_pinned, manifest=m_dir, pin=pin)
+        assert r_pinned.sm_partition == 30
+        y_pin = r_pinned(x)
+        torch.cuda.synchronize()
+        assert torch.equal(y_pin, x * 2.0 + 0.25)
+    with pytest.raises(TilefishRuntimeError, match=r"sm_partition=30.*current sm_partition is None"):
+        r_pinned(x)
