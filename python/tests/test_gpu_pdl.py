@@ -57,10 +57,11 @@ def _capture_graph_edges(stream, fn):
     finally:
         (graph,) = _check(drv.cuStreamEndCapture(s), "cuStreamEndCapture")
     try:
-        _, _, _, count = _check(drv.cuGraphGetEdges_v2(graph, 0), "cuGraphGetEdges_v2")
+        get_edges = getattr(drv, "cuGraphGetEdges_v2", None) or drv.cuGraphGetEdges
+        _, _, _, count = _check(get_edges(graph, 0), "cuGraphGetEdges")
         if not count:
             return []
-        froms, tos, edge_data, count = _check(drv.cuGraphGetEdges_v2(graph, count), "cuGraphGetEdges_v2")
+        froms, tos, edge_data, count = _check(get_edges(graph, count), "cuGraphGetEdges")
         return [(int(d.from_port), int(d.to_port), int(d.type)) for d in list(edge_data)[:count]]
     finally:
         drv.cuGraphDestroy(graph)
@@ -120,8 +121,8 @@ def test_triton_and_cluster_pdl_edges_and_byte_identity(tmp_path):
     stream.synchronize()
 
     prog_edge = (
-        int(drv.CUgraphKernelNodePort.CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC),
-        int(drv.CUgraphKernelNodePort.CU_GRAPH_KERNEL_NODE_PORT_DEFAULT),
+        int(drv.CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC),
+        int(drv.CU_GRAPH_KERNEL_NODE_PORT_DEFAULT),
         int(drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC),
     )
     default_edge = (0, 0, 0)
@@ -161,12 +162,30 @@ def test_pdl_two_step_plan_and_tilefish_capture(tmp_path):
     x = randn((1000,), F32, seed=11)
     want = (x * 2.0 + 1.0) * 2.0 + 1.0
     jit = tilefish.run(lk.pdl_plan, x)
-    replay = tilefish.run(lk.pdl_plan, x, mode="replay", manifest=plan_dir, pin=plan_res.digest)
+    replay = tilefish.run(lk.pdl_plan, x, mode="replay", plan=plan_dir, pin=plan_res.digest)
     assert same_bytes(jit, want) and same_bytes(replay, want)
 
-    with tilefish.capture(lk.pdl_plan, x, mode="replay", manifest=plan_dir, pin=plan_res.digest) as cap:
-        out = cap.replay()
+    out = torch.empty_like(want)
+    cap = tilefish.capture(lk.pdl_plan, x, mode="replay", plan=plan_dir, pin=plan_res.digest, outputs=out)
+    cap.replay()
+    torch.cuda.synchronize()
     assert same_bytes(out, want)
+
+    # Capturing the 2-step plan into a CUDA graph preserves the internal PROGRAMMATIC edge between step 0 and step 1.
+    runtime.prepare(lk.pdl_plan, mode="replay", plan=plan_dir, pin=plan_res.digest)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        tilefish.run(lk.pdl_plan, x, mode="replay", plan=plan_dir, pin=plan_res.digest, outputs=out)
+    stream.synchronize()
+    edges = _capture_graph_edges(
+        stream, lambda: tilefish.run(lk.pdl_plan, x, mode="replay", plan=plan_dir, pin=plan_res.digest, outputs=out)
+    )
+    prog_edge = (
+        int(drv.CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC),
+        int(drv.CU_GRAPH_KERNEL_NODE_PORT_DEFAULT),
+        int(drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC),
+    )
+    assert prog_edge in edges, f"expected PROGRAMMATIC edge inside 2-step pdl_plan, got {edges}"
 
 
 # -- Prebuilt PTX PDL (jit and replay) ---------------------------------------------------------------------------------------------------
@@ -270,7 +289,11 @@ PTX_DELAYED_PRODUCER = """\
     mov.u64 %rd3, %globaltimer;
     st.global.u64 [%rd2], %rd3;
     griddepcontrol.launch_dependents;
-    nanosleep.u32 250000;
+    nanosleep.u32 1000000;
+    nanosleep.u32 1000000;
+    nanosleep.u32 1000000;
+    nanosleep.u32 1000000;
+    nanosleep.u32 1000000;
     mov.f32 %f1, 0f42280000;
     st.global.f32 [%rd1], %f1;
     mov.u64 %rd4, %globaltimer;
@@ -343,6 +366,11 @@ def test_pdl_hardware_overlap_and_safe_degradation(tmp_path):
 
     # 1. Early launch_dependents + launch_pdl=True + griddepcontrol.wait: real hardware overlap AND exact value 42.0
     for mode_kw in ({}, {"mode": "replay", "manifest": m_dir, "pin": manifest.digest}):
+        # Warm up compilation/loading before measuring eager overlap so host compile time does not sit between the two launches.
+        tilefish.run(prod_pdl, outputs=(buf, ts_p), **mode_kw)
+        tilefish.run(cons_wait, buf, outputs=(out, ts_c), **mode_kw)
+        torch.cuda.synchronize()
+
         overlaps = 0
         for _ in range(4):
             buf.zero_()

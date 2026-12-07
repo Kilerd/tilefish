@@ -584,13 +584,22 @@ def _sentinel_function(drv: Any) -> Any:
 
 def _edge_is_pdl(drv: Any, graph: Any, src_node: Any, dst_node: Any) -> bool:
     """Whether ``graph`` has a ``CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC`` edge from ``src_node`` to ``dst_node``."""
+    # cuda-python 13 exposes the edge-data query as ``cuGraphGetEdges`` (5-tuple with edgeData);
+    # older bindings may expose ``cuGraphGetEdges_v2`` explicitly.
     get_edges = getattr(drv, "cuGraphGetEdges_v2", None)
+    what = "cuGraphGetEdges_v2"
+    if get_edges is None:
+        get_edges = getattr(drv, "cuGraphGetEdges", None)
+        what = "cuGraphGetEdges"
     if get_edges is None:
         return False
-    _, _, _, edge_count = _check(get_edges(graph, 0), "cuGraphGetEdges_v2")
+    res0 = _check(get_edges(graph, 0), what)
+    if len(res0) != 4:  # older 3-element (froms, tos, count) binding without edgeData
+        return False
+    _, _, _, edge_count = res0
     if not edge_count:
         return False
-    froms, tos, edge_data, edge_count = _check(get_edges(graph, edge_count), "cuGraphGetEdges_v2")
+    froms, tos, edge_data, edge_count = _check(get_edges(graph, edge_count), what)
     prog_type = int(drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC)
     src_id, dst_id = int(src_node), int(dst_node)
     for f, t, data in zip(list(froms)[:edge_count], list(tos)[:edge_count], list(edge_data)[:edge_count]):

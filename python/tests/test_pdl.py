@@ -219,11 +219,7 @@ def test_triton_build_pdl_enforces_sm90_and_manifest_roundtrip(tmp_path, monkeyp
     @tilefish.extern(triton=scale_k, num_warps=4, launch_pdl=True, grid=lambda N: (tilefish.cdiv(N, 256),))
     def pdl_scale(x: Tensor[N, f32], y: Out[Tensor[N, f32]], n: N): ...
 
-    @tilefish.extern(triton=scale_k, num_warps=4, launch_pdl=False, grid=lambda N: (tilefish.cdiv(N, 256),))
-    def plain_scale(x: Tensor[N, f32], y: Out[Tensor[N, f32]], n: N): ...
-
     (spec,) = compile_specs(pdl_scale)
-    (plain_spec,) = compile_specs(plain_scale)
 
     # sm_80 is refused before Triton is even invoked (Triton does not reject sm_80 + launch_pdl itself)
     with pytest.raises(TilefishBuildError, match="sm_90"):
@@ -238,7 +234,8 @@ def test_triton_build_pdl_enforces_sm90_and_manifest_roundtrip(tmp_path, monkeyp
 
     # manifest round-trip through Rust NativeManifest + Python Manifest.built_kernel
     out_dir = tmp_path / "m"
-    write_manifest([built], out_dir, cubins=True)
+    out_dir.mkdir()
+    write_manifest([built], out_dir / "manifest.json", cubins=True)
     doc = json.loads((out_dir / "manifest.json").read_text())
     assert doc["kernels"][0]["launch"]["launch_pdl"] is True
     assert doc["kernels"][0]["options"]["launch_pdl"] is True
@@ -258,10 +255,13 @@ def test_triton_build_pdl_enforces_sm90_and_manifest_roundtrip(tmp_path, monkeyp
         build(spec, arch="sm_103", fn=scale_k, cache=False)
     compiler.launch_pdl = None
 
-    # mismatching spec (plain_scale vs pdl_scale manifest) is refused
-    plain_renamed = dataclasses.replace(plain_spec, stem="pdl_scale", op="pdl_scale")
+    # mismatching spec (launch_pdl=False op vs launch_pdl=True manifest) is refused
+    @tilefish.extern(triton=scale_k, num_warps=4, launch_pdl=False, grid=lambda N: (tilefish.cdiv(N, 256),))
+    def pdl_scale(x: Tensor[N, f32], y: Out[Tensor[N, f32]], n: N): ...  # noqa: F811
+
+    (plain_same_name_spec,) = compile_specs(pdl_scale)
     with pytest.raises(TilefishManifestError):
-        loaded.built_kernel(plain_renamed, "sm_103", pinned=True)
+        loaded.built_kernel(plain_same_name_spec, "sm_103", pinned=True)
 
 
 def test_prebuilt_binary_pdl_enforces_sm90_and_manifest_roundtrip(tmp_path, monkeypatch):
@@ -418,9 +418,10 @@ def test_cuda_launch_attributes_for_pdl_plain_and_cluster(monkeypatch):
     assert (cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ) == (8, 1, 1)
 
 
+@pytest.mark.parametrize("edge_fn_name", ["cuGraphGetEdges", "cuGraphGetEdges_v2"])
 @pytest.mark.parametrize("edge_type, want_pdl", [(1, True), (0, False)])
-def test_cute_capture_launch_detects_pdl_from_sentinel_graph_edge(monkeypatch, edge_type, want_pdl):
-    """Mock cuGraphGetEdges_v2 and verify ``_cute.capture_launch`` detects PDL via sentinel->user edge."""
+def test_cute_capture_launch_detects_pdl_from_sentinel_graph_edge(monkeypatch, edge_fn_name, edge_type, want_pdl):
+    """Mock cuGraphGetEdges / cuGraphGetEdges_v2 and verify ``_cute.capture_launch`` detects PDL via sentinel->user edge."""
     param0 = ctypes.c_uint64(0xDEAD_BEEF_0000_0000)
     slots = (ctypes.c_void_p * 1)(ctypes.addressof(param0))
     sentinel_func = 0x1111
@@ -454,12 +455,12 @@ def test_cute_capture_launch_detects_pdl_from_sentinel_graph_edge(monkeypatch, e
             return (0, types.SimpleNamespace(func=sentinel_func, gridDimX=1, gridDimY=1, gridDimZ=1, blockDimX=1, blockDimY=1, blockDimZ=1, sharedMemBytes=0, kernelParams=0))
         return (0, types.SimpleNamespace(func=user_func, gridDimX=4, gridDimY=1, gridDimZ=1, blockDimX=128, blockDimY=1, blockDimZ=1, sharedMemBytes=64, kernelParams=ctypes.addressof(slots)))
 
-    def cuGraphGetEdges_v2(graph, count):
+    def cuGraphGetEdges(graph, count):
         if count == 0:
             return (0, [], [], [], 1)
         return (0, [sentinel_node], [user_node], [types.SimpleNamespace(type=edge_type, from_port=edge_type, to_port=0)], 1)
 
-    drv = types.SimpleNamespace(
+    drv_attrs = dict(
         CUresult=CUresult,
         CUstreamCaptureMode=CUstreamCaptureMode,
         CUgraphNodeType=CUgraphNodeType,
@@ -480,9 +481,10 @@ def test_cute_capture_launch_detects_pdl_from_sentinel_graph_edge(monkeypatch, e
         cuFuncGetParamInfo=lambda f, idx: (0, 0, 8) if idx == 0 else (1, 0, 0),
         # simulate driver returning CUDA_ERROR_INVALID_VALUE for PSS node attribute (the real CUDA behavior)
         cuGraphKernelNodeGetAttribute=lambda n, a: (CUresult.CUDA_ERROR_INVALID_VALUE, None),
-        cuGraphGetEdges_v2=cuGraphGetEdges_v2,
         cuGraphDestroy=lambda g: (0,),
     )
+    drv_attrs[edge_fn_name] = cuGraphGetEdges
+    drv = types.SimpleNamespace(**drv_attrs)
     monkeypatch.setattr(_cute, "_driver", lambda: drv)
     monkeypatch.setattr(_cuda, "_driver", lambda: drv)
     monkeypatch.setattr(_cute, "_sentinels", {})
