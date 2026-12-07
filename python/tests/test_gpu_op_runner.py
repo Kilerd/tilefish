@@ -448,7 +448,7 @@ def test_prepare_op_stream_allocates_outputs_and_scratch_on_target_stream(tmp_pa
 
 @pytest.mark.parametrize("mode", ["A", "B", "C"])
 def test_prepare_op_and_run_shared_scratch_cross_stream_lifetime(tmp_path, mode):
-    """Shared `kernel_scratch` must defer reuse across default-stream and `stream=` launches in both OpRunner and `run`."""
+    """Per-stream `kernel_scratch` buffers stay isolated across default-stream and `stream=` launches in OpRunner and `run`."""
     import numpy as np
     from cuda.bindings import driver as drv
 
@@ -470,12 +470,14 @@ def test_prepare_op_and_run_shared_scratch_cross_stream_lifetime(tmp_path, mode)
         runner(x_med)
         torch.cuda.synchronize()
         alloc_stream = torch.cuda.current_stream()
+        other_stream = s
     else:
         runner(x_med, stream=s)
         s.synchronize()
         alloc_stream = s
+        other_stream = torch.cuda.current_stream()
 
-    ws = _native_runtime._workspaces[(0, "kernel_scratch")]
+    ws = _native_runtime._workspaces[(0, "kernel_scratch", int(alloc_stream.cuda_stream))]
     wptr, wn = ws.data_ptr(), ws.numel()
     del ws
 
@@ -491,6 +493,9 @@ def test_prepare_op_and_run_shared_scratch_cross_stream_lifetime(tmp_path, mode)
         else:
             y = tilefish.run(lk.desc_scale, x_med, mode="replay", manifest=m_dir, pin=m.digest)
         runner(x_big, stream=s)
+
+    ws_other = _native_runtime._workspaces[(0, "kernel_scratch", int(other_stream.cuda_stream))]
+    assert ws_other.data_ptr() != wptr, f"mode {mode}: other stream must not share alloc_stream's scratch buffer"
 
     alloc_stream.synchronize()
     held = []
@@ -523,7 +528,6 @@ def test_prepare_op_and_run_shared_scratch_cross_stream_lifetime(tmp_path, mode)
     finally:
         drv.cuStreamDestroy(h)
 
-    assert v.data_ptr() != wptr, f"mode {mode}: allocator reused old workspace while another stream was still using it"
     assert int((host2 != 0x5A).sum()) == 0, f"mode {mode}: new tensor bytes were overwritten by queued scratch user"
     assert torch.equal(y, x_med * 2.0)
 
@@ -544,7 +548,6 @@ def test_prepare_op_scratch_growth_on_target_stream_does_not_reuse_busy_current_
     runner(x_med, outputs=y_pre, stream=s2)
     s2.synchronize()
     _native_runtime._workspaces.clear()
-    _native_runtime._workspace_streams.clear()
 
     with torch.cuda.stream(s1):
         tmp = torch.ones(1024, dtype=torch.float32, device="cuda")  # 4096 bytes, matching x_med scratch block size
@@ -562,13 +565,165 @@ def test_prepare_op_scratch_growth_on_target_stream_does_not_reuse_busy_current_
         # Launching on idle non-blocking stream `s2` must allocate `kernel_scratch` on `s2` (never stealing `tmp`'s block).
         runner(x_med, outputs=y_pre, stream=s2)
 
-    wptr = _native_runtime._workspaces[(0, "kernel_scratch")].data_ptr()
+    wptr = _native_runtime._workspaces[(0, "kernel_scratch", int(s2.cuda_stream))].data_ptr()
     s2.synchronize()
     assert not ev1.query(), "current stream s1 finished before s2 completed; sleep was too short to test the race"
     torch.cuda.synchronize()
     assert wptr != tptr, "scratch allocation on stream=s2 reused an in-flight block from current stream s1"
     assert torch.equal(out0, torch.full_like(out0, 2.0))
     assert torch.equal(y_pre, x_med * 2.0)
+
+
+@pytest.mark.parametrize("api", ["runner", "run"])
+def test_prepare_op_and_run_concurrent_streams_scratch_isolated(tmp_path, api):
+    """Two streams launching global-scratch kernels concurrently must use disjoint scratch buffers and match exact outputs."""
+    from tilefish import _native_runtime
+
+    m_dir = tmp_path / f"manifest_scratch_conc_{api}"
+    m = runtime.export(lk.desc_scale, m_dir)
+    _native_runtime.clear_caches()
+    runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+
+    n = 60 if api == "runner" else 20
+    rows = 64 * 680
+    xa = torch.randn((rows, 64), dtype=torch.float32, device="cuda")
+    xb = torch.randn((rows, 64), dtype=torch.float32, device="cuda") + 100.0
+    ya = [torch.full_like(xa, float("nan")) for _ in range(n)]
+    yb = [torch.full_like(xb, float("nan")) for _ in range(n)]
+
+    def _launch(x, out, st=None):
+        if api == "runner":
+            return runner(x, outputs=out, stream=st)
+        if st is None:
+            return tilefish.run(lk.desc_scale, x, mode="replay", manifest=m_dir, pin=m.digest, outputs=out)
+        with torch.cuda.stream(st):
+            return tilefish.run(lk.desc_scale, x, mode="replay", manifest=m_dir, pin=m.digest, outputs=out)
+
+    _launch(xa, ya[0])
+    torch.cuda.synchronize()
+
+    s_left, s_right, gate_stream = torch.cuda.Stream(), torch.cuda.Stream(), torch.cuda.Stream()
+    with torch.cuda.stream(gate_stream):
+        torch.cuda._sleep(3_000_000_000 if api == "run" else 1_200_000_000)
+        gate = torch.cuda.Event()
+        gate.record(gate_stream)
+    s_left.wait_event(gate)
+    s_right.wait_event(gate)
+
+    for i in range(n):
+        _launch(xa, ya[i], s_left)
+        _launch(xb, yb[i], s_right)
+    assert not gate.query(), f"api={api}: launches drained before gate opened"
+
+    wl = _native_runtime._workspaces[(0, "kernel_scratch", int(s_left.cuda_stream))]
+    wr = _native_runtime._workspaces[(0, "kernel_scratch", int(s_right.cuda_stream))]
+    assert wl.data_ptr() != wr.data_ptr()
+
+    torch.cuda.synchronize()
+    ea, eb = xa * 2.0, xb * 2.0
+    assert sum(not bool(torch.equal(t, ea)) for t in ya) == 0
+    assert sum(not bool(torch.equal(t, eb)) for t in yb) == 0
+
+
+@pytest.mark.parametrize("api", ["runner", "run"])
+def test_prepare_op_and_run_scratch_two_step_cross_stream_isolation(tmp_path, api):
+    """Scratch allocated on busy stream L (reusing a freed block with a queued read) must never be used by idle stream M."""
+    from tilefish import _native_runtime
+
+    m_dir = tmp_path / f"manifest_scratch_k_{api}"
+    m = runtime.export(lk.desc_scale, m_dir)
+    _native_runtime.clear_caches()
+    runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+
+    s_left, s_right = torch.cuda.Stream(), torch.cuda.Stream()
+    x = torch.randn((1000, 64), dtype=torch.float32, device="cuda")
+    y1, y2 = torch.empty_like(x), torch.empty_like(x)
+
+    def _launch(out, st=None):
+        if api == "runner":
+            return runner(x, outputs=out, stream=st)
+        if st is None:
+            return tilefish.run(lk.desc_scale, x, mode="replay", manifest=m_dir, pin=m.digest, outputs=out)
+        with torch.cuda.stream(st):
+            return tilefish.run(lk.desc_scale, x, mode="replay", manifest=m_dir, pin=m.digest, outputs=out)
+
+    _launch(y1, s_right)
+    s_right.synchronize()
+    _launch(y1, s_left)
+    s_left.synchronize()
+    _native_runtime._workspaces.clear()
+
+    with torch.cuda.stream(s_left):
+        tmp = torch.ones(1024, dtype=torch.float32, device="cuda")
+        out0 = torch.empty_like(tmp)
+        torch.mul(tmp, 2.0, out=out0)
+        s_left.synchronize()
+        tptr = tmp.data_ptr()
+
+        torch.cuda._sleep(1_200_000_000)
+        ev1 = torch.cuda.Event()
+        ev1.record(s_left)
+        torch.mul(tmp, 2.0, out=out0)
+        del tmp
+        _launch(y1)  # current stream s_left: allocates s_left's scratch buffer (FIFO-safe on s_left)
+
+    _launch(y2, s_right)  # idle s_right must allocate its own scratch buffer, never touching s_left's
+    w_right = _native_runtime._workspaces[(0, "kernel_scratch", int(s_right.cuda_stream))].data_ptr()
+    s_right.synchronize()
+    assert not ev1.query(), f"api={api}: s_left finished before s_right completed"
+    torch.cuda.synchronize()
+    assert w_right != tptr
+    assert torch.equal(out0, torch.full_like(out0, 2.0))
+    assert torch.equal(y1, x * 2.0) and torch.equal(y2, x * 2.0)
+
+
+def test_prepare_op_ptds_per_thread_scratch_and_clear_caches_sync(tmp_path):
+    """Per-thread default stream (0x2) isolates scratch per thread, and `clear_caches()` syncs before freeing."""
+    import threading
+
+    from tilefish import _native_runtime
+
+    m_dir = tmp_path / "manifest_ptds_clear"
+    m = runtime.export(lk.desc_scale, m_dir)
+    _native_runtime.clear_caches()
+    runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+
+    x1 = torch.randn((1000, 64), dtype=torch.float32, device="cuda")
+    x2 = torch.randn((1000, 64), dtype=torch.float32, device="cuda") + 5.0
+    y1, y2 = torch.empty_like(x1), torch.empty_like(x2)
+    torch.cuda.synchronize()
+
+    barrier = threading.Barrier(2)
+    tids: list[int] = [0, 0]
+    ptrs: list[int] = [0, 0]
+
+    def _run_ptds(idx, x, y):
+        tids[idx] = threading.get_ident()
+        barrier.wait()
+        runner(x, outputs=y, stream=2)
+        ptrs[idx] = _native_runtime._workspaces[(0, "kernel_scratch", (2, tids[idx]))].data_ptr()
+
+    t0 = threading.Thread(target=_run_ptds, args=(0, x1, y1))
+    t1 = threading.Thread(target=_run_ptds, args=(1, x2, y2))
+    t0.start()
+    t1.start()
+    t0.join()
+    t1.join()
+    torch.cuda.synchronize()
+    assert tids[0] != tids[1] and ptrs[0] != ptrs[1]
+    assert torch.equal(y1, x1 * 2.0) and torch.equal(y2, x2 * 2.0)
+
+    # `clear_caches()` must synchronize devices with cached workspaces before releasing buffers.
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        torch.cuda._sleep(500_000_000)
+    ev = torch.cuda.Event()
+    y3 = runner(x1, stream=s)
+    ev.record(s)
+    _native_runtime.clear_caches()
+    assert ev.query(), "clear_caches() returned before synchronizing the stream using cached workspaces"
+    assert _native_runtime._workspaces == {}
+    assert torch.equal(y3, x1 * 2.0)
 
 
 def test_prepare_op_succeeds_before_torch_cuda_init_in_fresh_process(tmp_path, helper_mod):
