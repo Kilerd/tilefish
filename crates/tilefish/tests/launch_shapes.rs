@@ -422,7 +422,7 @@ fn pdl_and_global_scratch_are_mutually_exclusive() {
     assert!(e.contains("global_scratch_size=256"), "{e}");
 
     // LaunchAttributes::blockers reports the combination directly even with valid alignment
-    let attrs: tilefish::manifest::LaunchAttributes = serde_json::from_value(json!({
+    let attrs: tilefish::LaunchAttributes = serde_json::from_value(json!({
         "global_scratch_size": 256,
         "global_scratch_align": 128,
         "profile_scratch_size": 0,
