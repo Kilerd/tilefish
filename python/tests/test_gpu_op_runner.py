@@ -58,7 +58,7 @@ def k_add_scale(x: Tensor[N_DYN, f32], y: Tensor[N_DYN, f32]) -> Tensor[N_DYN, f
 @tilefish.extern(
     triton="op_runner_test_kernels:scale_kernel",
     grid=lambda M: (tilefish.cdiv(M * 64, 128),),
-    num_warps=4,
+    by_bucket=lambda M: tilefish.config(num_warps=2 if M == 16 else 4),
 )
 def ext_multi_bucket(
     x: Tensor[M_BKT, D_FIX, f32],
