@@ -420,8 +420,7 @@ impl Plan {
             )));
         }
         let launch_pdl = source.launch.is_some_and(|l| l.launch_pdl);
-        if launch_pdl
-            && crate::Arch::parse(source.arch).is_ok_and(|a| a.capability() < crate::manifest::MIN_PDL_ARCH)
+        if launch_pdl && !crate::Arch::parse(source.arch).is_ok_and(|a| a.capability() >= crate::manifest::MIN_PDL_ARCH)
         {
             return Err(Error::Unsupported(format!(
                 "{who}: programmatic dependent launch (launch_pdl=true) requires sm_{} or newer",

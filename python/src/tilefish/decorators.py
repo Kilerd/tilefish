@@ -1097,6 +1097,11 @@ class ExternOp(Op):
             raise TilefishDeclarationError(
                 f"extern '{name}': launch_pdl= is not an argument of a CuTe DSL kernel; the build reads it from the host function's launch"
             )
+        if launch_pdl and global_scratch:
+            raise TilefishDeclarationError(
+                f"extern '{name}': launch_pdl=True cannot be combined with global_scratch={global_scratch}: "
+                "programmatic dependent launch overlaps with earlier kernels on the stream and cannot share the host's global scratch or plan workspace"
+            )
         # programmatic dependent launch (sm_90+): host launches via cuLaunchKernelEx with CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
         self.launch_pdl: bool = launch_pdl
         # by_bucket=: one compile-time configuration per bucket combination of the dimensions it names (_bucket_configs), and the grid of each
@@ -1545,6 +1550,11 @@ def impl(
         return Implementation(None, "cute", 0, 0, None, None, {}, None, stub, name, cute=(cute, cute_args, cute_options))
     if not isinstance(launch_pdl, bool):
         raise TilefishDeclarationError(f"tilefish.impl: launch_pdl must be a bool, got {launch_pdl!r}")
+    if launch_pdl and isinstance(global_scratch, int) and not isinstance(global_scratch, bool) and global_scratch > 0:
+        raise TilefishDeclarationError(
+            f"tilefish.impl: launch_pdl=True cannot be combined with global_scratch={global_scratch}: "
+            "programmatic dependent launch overlaps with earlier kernels on the stream and cannot share the host's global scratch or plan workspace"
+        )
     if language in ("ptx", "cubin"):
         for key, value in (("num_warps", num_warps), ("num_stages", num_stages)):
             if value is not _UNSET:
@@ -2138,10 +2148,11 @@ def extern(
       ``global_scratch * CTAs`` bytes (a plan from its arena).
     * ``launch_pdl=True`` (``sm_90`` and newer, for ``triton=``, ``gluon=``, ``ptx=`` and ``cubin=``; for ``cute=``, the build reads ``use_pdl=True``
       from the compiled host function's launch): launch with ``cuLaunchKernelEx`` and ``CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`` so the
-      kernel may overlap its launch and static setup with the preceding kernel on the same stream (including non-tilefish kernels, both eagerly and inside
-      a captured CUDA graph). The kernel author must issue ``tl.extra.cuda.gdc_wait()`` (or PTX ``griddepcontrol.wait`` / CUDA
-      ``cudaGridDependencySynchronize()``) before reading any output of the preceding kernel, and must not annotate pointers to upstream outputs with
-      ``const __restrict__`` (or load them through ``ld.global.nc``), which allows ``nvcc``/``ptxas`` to hoist loads ahead of the wait.
+      kernel may overlap its launch and global-memory-write-free setup with earlier kernels on the same stream (including non-tilefish kernels, both
+      eagerly and inside a captured CUDA graph). Cannot be combined with ``global_scratch``. Before calling ``tl.extra.cuda.gdc_wait()`` (or PTX
+      ``griddepcontrol.wait`` / CUDA ``cudaGridDependencySynchronize()``), the kernel must not read any upstream kernel output and must not write any
+      global memory (including outputs, arena buffers, or implicit scratch writes such as ``tl.make_tensor_descriptor``); do not annotate pointers to
+      upstream outputs with ``const __restrict__`` (or load them through ``ld.global.nc``).
     * ``by_bucket=lambda T: tilefish.config(num_warps=8, BLOCK=128) if T > 256 else tilefish.config(num_warps=2, BLOCK=32)``: one compile-time
       configuration per bucket of the dimensions the callable names (each a ``Dim(..., buckets=[...])`` of the signature): the warps, stages and
       CTAs of that bucket's binary and the values of const parameters compiled into it (tile sizes), the grid evaluated with them. Each binary is

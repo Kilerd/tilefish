@@ -162,7 +162,7 @@ default_partition, worker_args, worker_partitions, worker_num_warps, worker_num_
 * `shared`：Triton 的 `metadata.shared`，即动态共享内存；
 * `launch`：`cluster_dims`、`num_ctas`、scratch 大小、PDL 以及协作启动。
 
-cluster（第 4.5 节）和全局 scratch（第 4.6 节）自 tilefish 0.0.7 和 crate 0.0.5 起可以启动；在 `sm_90` 及更新的架构上，programmatic dependent launch（`launch_pdl: true`）通过 `cuLaunchKernelEx` 和 `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` 启动（`sm_90` 以下拒绝；对 `triton` 条目，`options.launch_pdl` 恰好在 `launch.launch_pdl` 为 `true` 时存在且为 `true`）。两个 host 都不设置的东西，在加载二进制文件时仍被拒绝：profile scratch 以及协作启动。每次启动都使用这些值，在 Python 和 Rust 中都是如此：单次启动、plan 的一个步骤，以及在 CUDA graph（CUDA 图）中 capture（捕获）的启动。
+cluster（第 4.5 节）和全局 scratch（第 4.6 节）自 tilefish 0.0.7 和 crate 0.0.5 起可以启动；programmatic dependent launch（`launch_pdl: true`，仅限 `sm_90` 及更新的架构；新增于未发布 / next 版本）通过 `cuLaunchKernelEx` 和 `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` 启动（`sm_90` 以下拒绝，与 `global_scratch_size > 0` 组合时拒绝；对 `triton` 条目，`options.launch_pdl` 恰好在 `launch.launch_pdl` 为 `true` 时存在且为 `true`；`<= 0.0.23` 的旧版 Rust crate 读取带 `options.launch_pdl: true` 的 Triton 条目时会报未知字段错误，而 `launch_pdl: false` 的条目逐字节不变、可正常读取）。两个 host 都不设置的东西，在加载二进制文件时仍被拒绝：profile scratch、协作启动，以及 `launch_pdl: true` 与 `global_scratch_size > 0` 的组合。每次启动都使用这些值，在 Python 和 Rust 中都是如此：单次启动、plan 的一个步骤，以及在 CUDA graph（CUDA 图）中 capture（捕获）的启动。
 
 **构建**（`_build.build`）检查 Triton 做了什么：
 * TTGIR 中没有 `ttg.warp_specialize` 区域的 kernel 必须恰好有声明的 `num_warps`。悄悄的改变会被拒绝："the compile
@@ -237,7 +237,7 @@ by_bucket=...)`）。
 
 **条目。** `launch.global_scratch_size` 是每个 CTA 的字节数，`launch.global_scratch_align`（新增，一个 int，2 的幂）是其对齐；tilefish 为每个全局 scratch 都写入它，读取器拒绝没有它的全局 scratch：其他每个条目的 `launch` 仍是一直以来的六个字段（tilefish 0.0.6 中带全局 scratch 的条目没有对齐，会像以前一样被读取，并在加载其二进制文件时被拒绝）。预构建二进制文件没有全局 scratch（它只用它的 C 参数启动）。
 
-**启动**给 kernel `global_scratch_size * (CTAs of its grid)` 字节，即该次启动时持久化 grid 的 program 数乘以 `num_ctas`，起始地址按 256 字节对齐（Triton 记录的每种对齐都能整除它），放在 `global_scratch` 槽位（profile scratch 槽位保持为空）。Python 的单次启动在启动的 stream 上分配它（torch 的缓存分配器，启动后释放，按 stream 排序；在 `torch.cuda.graph` capture 中从 graph 的内存池分配）；Rust host 从调用者获取它，作为**一次启动的最后一个张量**（一个可写的 `u8` 张量，至少 `Prepared::scratch_bytes` 字节，256 字节对齐，不与任何其他张量重叠：`Plan::tensor_names()` 以 `global_scratch` 结尾），这样启动中不分配任何内存，启动也可以被 capture；launch plan 把 plan 的 workspace 给每个带全局 scratch 的 kernel 步骤（plan schema 1，第 6 和第 7 节）。两个 host 都在加载时拒绝带全局 scratch 的 tilefish 0.0.6 manifest（它没有记录对齐：请重新导出）。profile scratch 仍被拒绝。
+**启动**给 kernel `global_scratch_size * (CTAs of its grid)` 字节，即该次启动时持久化 grid 的 program 数乘以 `num_ctas`，起始地址按 256 字节对齐（Triton 记录的每种对齐都能整除它），放在 `global_scratch` 槽位（profile scratch 槽位保持为空）。Python 的单次启动在启动的 stream 上分配它（torch 的缓存分配器，启动后释放，按 stream 排序；在 `torch.cuda.graph` capture 中从 graph 的内存池分配）；Rust host 从调用者获取它，作为**一次启动的最后一个张量**（一个可写的 `u8` 张量，至少 `Prepared::scratch_bytes` 字节，256 字节对齐，不与任何其他张量重叠：`Plan::tensor_names()` 以 `global_scratch` 结尾），这样启动中不分配任何内存，启动也可以被 capture；launch plan 把 plan 的 workspace 给每个带全局 scratch 的 kernel 步骤（plan schema 1，第 6 和第 7 节）。两个 host 都在加载时拒绝带全局 scratch 的 tilefish 0.0.6 manifest（它没有记录对齐：请重新导出）。两个 host 也拒绝将 `global_scratch_size > 0` 与 `launch_pdl: true` 组合（共享的 scratch / plan workspace 不能在 PDL 重叠执行间安全复用）。profile scratch 仍被拒绝。
 
 ### 4.7 生成的 kernel 所用的 CUDA 数学函数：`cuda_math`（tilefish 0.0.7，crate 0.0.5）
 
@@ -290,7 +290,7 @@ tilefish 生成的 kernel 中，有些算子按照数值语义契约（contract�
 | `ptx_target` | PTX 的 `.target`，`sm_<arch>` 加上一个可选字母（`sm_103a`），属于条目的架构 |
 | `grid` | 只有整数（没有维度名称：形状是静态的），即启动的 program 数：其块的 grid 逐轴除以其 cluster（第 4.5 节） |
 | `block`, `shared` | 编译后 kernel 的块和动态共享内存 |
-| `launch` | 除了编译后启动的 cluster 之外都是零值（至多 8 个 CTA，像每个 cluster 一样以 spread 调度策略启动） |
+| `launch` | 除了编译后启动的 cluster（至多 8 个 CTA，像每个 cluster 一样以 spread 调度策略启动）以及 `sm_90+` 上（未发布 / next）当 host 函数以 `use_pdl=True` 启动时的 `launch_pdl: true` 之外，其余均为零值 |
 | `persistent`, `options`, `num_warps`, `num_stages`, `source_sha256` | 不存在 |
 | `abi.params` | 只有种类 `pointer`（稠密：没有 `strides`、`offset` 或 `alias`）、`tensormap` 和 `bytes`，每个一个槽位；算子的每个张量恰好出现在一个 `pointer` 或 `tensormap` 中，按声明的顺序；`scratch` 为空，`scratch_slots` 为 0 |
 

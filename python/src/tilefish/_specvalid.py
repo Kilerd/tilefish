@@ -621,6 +621,11 @@ def check_launch_shapes(d: "dict[str, Any]") -> None:
         bad(f"global_scratch is an int from 1 to {MAX_GLOBAL_SCRATCH} (bytes per CTA; not written when it is 0), got {d['global_scratch']!r}")
     if "launch_pdl" in d and d["launch_pdl"] is not True:
         bad(f"launch_pdl is true (not written when it is false), got {d['launch_pdl']!r}")
+    if d.get("launch_pdl") is True and "global_scratch" in d:
+        bad(
+            f"launch_pdl cannot be combined with global_scratch ({d['global_scratch']} bytes per CTA): "
+            "programmatic dependent launch overlaps with earlier kernels on the stream and cannot share the host's global scratch or plan workspace"
+        )
 
 
 CUTE_REF = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_<>][A-Za-z0-9_<>]*)*(?:\(\))?\Z")

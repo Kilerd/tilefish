@@ -574,9 +574,10 @@ pub(crate) const MIN_PDL_ARCH: u32 = 90;
 
 impl LaunchAttributes {
     /// The attributes this host does not set up, as `name=value` strings (Python's `replay_blockers`): profile scratch, a cooperative launch, a
-    /// cluster that is not `num_ctas` CTAs or is larger than the portable 8, and a global scratch whose alignment the manifest does not record or
-    /// does not divide 256 bytes. (A cluster of `num_ctas` CTAs and programmatic dependent launch on `sm_90+` are launched with
-    /// `cuLaunchKernelEx`, and a global scratch is given from the caller's memory or a plan's workspace: manifest schema 3, sections 4.5 and 4.6.)
+    /// cluster that is not `num_ctas` CTAs or is larger than the portable 8, a global scratch whose alignment the manifest does not record or
+    /// does not divide 256 bytes, and programmatic dependent launch combined with a global scratch (shared across launches on the stream). (A
+    /// cluster of `num_ctas` CTAs and programmatic dependent launch without global scratch on `sm_90+` are launched with `cuLaunchKernelEx`, and
+    /// a non-PDL global scratch is given from the caller's memory or a plan's workspace: manifest schema 3, sections 4.5 and 4.6.)
     pub fn blockers(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.global_scratch_size != 0 {
@@ -593,6 +594,9 @@ impl LaunchAttributes {
         }
         if self.profile_scratch_size != 0 {
             out.push(format!("profile_scratch_size={}", self.profile_scratch_size));
+        }
+        if self.launch_pdl && self.global_scratch_size != 0 {
+            out.push(format!("launch_pdl=True with global_scratch_size={}", self.global_scratch_size));
         }
         let product = self.cluster_dims.iter().map(|c| u64::from(*c)).product::<u64>();
         if product != u64::from(self.num_ctas) || self.num_ctas > MAX_CLUSTER || self.cluster_dims.contains(&0) {
@@ -2645,6 +2649,13 @@ impl Entry {
             return Err(format!(
                 "programmatic dependent launch (launch_pdl=true) requires sm_{MIN_PDL_ARCH} or newer, got {}",
                 raw.arch
+            ));
+        }
+        if raw.launch.launch_pdl && raw.launch.global_scratch_size != 0 {
+            return Err(format!(
+                "programmatic dependent launch (launch_pdl=true) cannot be combined with global_scratch_size={}: \
+                 PDL overlaps with earlier kernels on the stream and cannot share the host's global scratch or plan workspace",
+                raw.launch.global_scratch_size
             ));
         }
         if raw.launch.cluster_dims.contains(&0) || raw.launch.num_ctas == 0 {

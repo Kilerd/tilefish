@@ -495,3 +495,95 @@ def test_cute_capture_launch_detects_pdl_from_sentinel_graph_edge(monkeypatch, e
     assert cap.grid == (4, 1, 1) and cap.block == (128, 1, 1) and cap.shared == 64
     assert cap.pdl is want_pdl
     assert cap.cooperative is False
+
+
+def test_launch_pdl_and_global_scratch_are_mutually_exclusive(tmp_path, monkeypatch):
+    # 1. Declaration refusals (@tilefish.extern and tilefish.impl)
+    with pytest.raises(TilefishDeclarationError, match="global_scratch=256"):
+
+        @tilefish.extern(triton="pdl_mod:scale", num_warps=4, global_scratch=256, launch_pdl=True, grid=lambda N: (tilefish.cdiv(N, 256),))
+        def bad_decl(x: Tensor[N, f32], y: Out[Tensor[N, f32]], n: N): ...
+
+    with pytest.raises(TilefishDeclarationError, match="global_scratch=256"):
+        tilefish.impl(triton="pdl_mod:scale", num_warps=4, global_scratch=256, launch_pdl=True)
+
+    # 2. Spec validation refusal (hand-crafted JSON with both launch_pdl and global_scratch)
+    @tilefish.extern(triton="pdl_mod:scale", num_warps=4, launch_pdl=True, grid=lambda N: (tilefish.cdiv(N, 256),))
+    def pdl_op(x: Tensor[N, f32], y: Out[Tensor[N, f32]], n: N): ...
+
+    (pdl_spec,) = compile_specs(pdl_op)
+    with pytest.raises(TilefishSpecError, match="launch_pdl cannot be combined with global_scratch"):
+        CompileSpec.from_dict(dict(pdl_spec.to_dict(), global_scratch=256))
+
+    # 3. Build refusals: pre-compile option override AND compiled metadata reporting global_scratch_size > 0
+    compiler = fake_compile.install(monkeypatch)
+    triton = fake_compile.fake_triton.triton
+
+    @triton.jit
+    def scratch_k(x, y, n):
+        pass
+
+    @tilefish.extern(triton=scratch_k, num_warps=4, global_scratch=256, grid=lambda N: (tilefish.cdiv(N, 256),))
+    def scratch_only(x: Tensor[N, f32], y: Out[Tensor[N, f32]], n: N): ...
+
+    @tilefish.extern(triton=scratch_k, num_warps=4, launch_pdl=True, grid=lambda N: (tilefish.cdiv(N, 256),))
+    def pdl_only(x: Tensor[N, f32], y: Out[Tensor[N, f32]], n: N): ...
+
+    (scratch_spec,) = compile_specs(scratch_only)
+    with pytest.raises(TilefishBuildError, match="global_scratch=256"):
+        build(scratch_spec, arch="sm_103", fn=scratch_k, options={"launch_pdl": True}, cache=False)
+    assert compiler.count == 0
+
+    (pdl_only_spec,) = compile_specs(pdl_only)
+    compiler.global_scratch = 256
+    compiler.global_scratch_align = 128
+    with pytest.raises(TilefishBuildError, match="cannot be combined with launch_pdl=True") as err:
+        build(pdl_only_spec, arch="sm_103", fn=scratch_k, cache=False)
+    assert "declare global_scratch=" not in str(err.value)
+    compiler.global_scratch = 0
+    compiler.global_scratch_align = 1
+
+    # 4. Manifest load, built_kernel, and _cuda.refuse_unsupported refusals
+    built = build(pdl_only_spec, arch="sm_103", fn=scratch_k, cache=False)
+    out_dir = tmp_path / "m_pdl_scratch"
+    out_dir.mkdir()
+    write_manifest([built], out_dir / "manifest.json", cubins=True)
+
+    # Mutate the written manifest to combine launch_pdl=True with global_scratch_size=256
+    mpath = out_dir / "manifest.json"
+    doc = json.loads(mpath.read_text())
+    doc["kernels"][0]["launch"]["global_scratch_size"] = 256
+    doc["kernels"][0]["launch"]["global_scratch_align"] = 128
+    mpath.write_text(json.dumps(doc))
+
+    with pytest.raises(TilefishManifestError, match="global_scratch_size=256"):
+        Manifest.load(out_dir, trust_directory=True)
+
+    # Python Manifest.built_kernel also refuses it directly if bypassed
+    clean_dir = tmp_path / "m_pdl_clean"
+    clean_dir.mkdir()
+    write_manifest([built], clean_dir / "manifest.json", cubins=True)
+    loaded_clean = Manifest.load(clean_dir)
+    loaded_clean._entries[("pdl_only", "sm_103")]["launch"]["global_scratch_size"] = 256
+    loaded_clean._entries[("pdl_only", "sm_103")]["launch"]["global_scratch_align"] = 128
+    with pytest.raises(TilefishManifestError):
+        loaded_clean.built_kernel(pdl_only_spec, "sm_103", pinned=True)
+
+    # LaunchAttributes.replay_blockers and _cuda.refuse_unsupported also refuse it
+    bad_launch = LaunchAttributes(256, 0, True, (1, 1, 1), 1, False, 128)
+    assert bad_launch.replay_blockers() == ["launch_pdl=True with global_scratch_size=256"]
+    with pytest.raises(TilefishRuntimeError, match="launch_pdl=True with global_scratch_size=256"):
+        _cuda.refuse_unsupported(dataclasses.replace(built, launch=bad_launch))
+
+
+def test_cute_edge_is_pdl_refuses_missing_or_legacy_edge_api():
+    class CUresult:
+        CUDA_SUCCESS = 0
+
+    drv_missing = types.SimpleNamespace(CUresult=CUresult)
+    with pytest.raises(TilefishBuildError, match="neither cuGraphGetEdges_v2 nor cuGraphGetEdges"):
+        _cute._edge_is_pdl(drv_missing, 1, 2, 3, "cute_op")
+
+    drv_legacy = types.SimpleNamespace(CUresult=CUresult, cuGraphGetEdges=lambda g, c: (0, [], [], 0))
+    with pytest.raises(TilefishBuildError, match="did not return edge dependency data"):
+        _cute._edge_is_pdl(drv_legacy, 1, 2, 3, "cute_op")

@@ -377,6 +377,12 @@ class Manifest:
                 f"the manifest entry for '{spec.stem}' ({arch}) enables programmatic dependent launch (launch_pdl=True), which requires "
                 f"sm_{MIN_PDL_ARCH} or newer"
             )
+        if launch.launch_pdl and launch.global_scratch_size:
+            raise TilefishManifestError(
+                f"the manifest entry for '{spec.stem}' ({arch}) combines programmatic dependent launch (launch_pdl=True) with "
+                f"global_scratch_size={launch.global_scratch_size}: PDL overlaps with earlier kernels on the stream and cannot share the host's "
+                "global scratch or plan workspace"
+            )
         try:
             return BuiltKernel(
                 spec=spec,

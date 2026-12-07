@@ -33,7 +33,7 @@ import launch_kernels as lk  # noqa: E402
 from gpu_util import randn, same_bytes  # noqa: E402
 
 import tilefish  # noqa: E402
-from tilefish import Dim, Out, Tensor, const, f32, runtime  # noqa: E402
+from tilefish import Dim, Out, Tensor, TilefishBuildError, TilefishDeclarationError, const, f32, runtime  # noqa: E402
 from tilefish import _cuda  # noqa: E402
 
 F32 = torch.float32
@@ -501,3 +501,101 @@ def test_cute_dsl_pdl_detection_edges_and_replay(tmp_path, monkeypatch):
         assert edges_on == [(1, 0, 1)]
     finally:
         sys.modules.pop("cute_pdl_fixture", None)
+
+
+# -- PDL + global scratch (device-side TMA descriptors) refused; non-PDL control stays clean ---------------------------------------------
+
+
+@triton.jit
+def _scratch_prod_k(x, y, n_rows, BM: tl.constexpr, SPIN: tl.constexpr):
+    dx = tl.make_tensor_descriptor(x, shape=[n_rows, 64], strides=[64, 1], block_shape=[BM, 64])
+    dy = tl.make_tensor_descriptor(y, shape=[n_rows, 64], strides=[64, 1], block_shape=[BM, 64])
+    row = tl.program_id(0) * BM
+    tl.extra.cuda.gdc_launch_dependents()
+    t = row
+    for _ in range(SPIN):
+        t = tl.inline_asm_elementwise("nanosleep.u32 20000; mov.b32 $0, $1;", "=r,r", [t], dtype=tl.int32, is_pure=False, pack=1)
+    dy.store([row + t * 0, 0], dx.load([row + t * 0, 0]) * 2.0)
+
+
+@triton.jit
+def _scratch_cons_k(x, y, n_rows, BM: tl.constexpr):
+    dx = tl.make_tensor_descriptor(x, shape=[n_rows, 64], strides=[64, 1], block_shape=[BM, 64])
+    dy = tl.make_tensor_descriptor(y, shape=[n_rows, 64], strides=[64, 1], block_shape=[BM, 64])
+    tl.extra.cuda.gdc_wait()
+    row = tl.program_id(0) * BM
+    dy.store([row, 0], dx.load([row, 0]) * 3.0)
+
+
+M_SCRATCH = Dim("M_scratch")
+M_SCRATCH_B = Dim("M_scratch_b", buckets=[512])
+
+
+@tilefish.extern(triton=_scratch_prod_k, num_warps=4, grid=lambda M_scratch, BM: (tilefish.cdiv(M_scratch, BM),), global_scratch=256)
+def scratch_prod(x: Tensor[M_SCRATCH, 64, f32], y: Out[Tensor[M_SCRATCH, 64, f32]], n_rows: M_SCRATCH, BM: const = 64, SPIN: const = 100): ...
+
+
+@tilefish.extern(
+    triton=_scratch_cons_k, num_warps=4, grid=lambda M_scratch, BM: (tilefish.cdiv(M_scratch, BM),), global_scratch=256, launch_pdl=False
+)
+def scratch_cons_nopdl(x: Tensor[M_SCRATCH, 64, f32], y: Out[Tensor[M_SCRATCH, 64, f32]], n_rows: M_SCRATCH, BM: const = 64): ...
+
+
+@tilefish.extern(triton=_scratch_cons_k, num_warps=4, grid=lambda M_scratch, BM: (tilefish.cdiv(M_scratch, BM),), launch_pdl=True)
+def scratch_cons_implicit_pdl(x: Tensor[M_SCRATCH, 64, f32], y: Out[Tensor[M_SCRATCH, 64, f32]], n_rows: M_SCRATCH, BM: const = 64): ...
+
+
+@tilefish.extern(triton=_scratch_prod_k, num_warps=4, grid=lambda M_scratch_b, BM: (tilefish.cdiv(M_scratch_b, BM),), global_scratch=256)
+def scratch_prod_b(x: Tensor[M_SCRATCH_B, 64, f32], y: Out[Tensor[M_SCRATCH_B, 64, f32]], n_rows: M_SCRATCH_B, BM: const = 64, SPIN: const = 100): ...
+
+
+@tilefish.extern(
+    triton=_scratch_cons_k, num_warps=4, grid=lambda M_scratch_b, BM: (tilefish.cdiv(M_scratch_b, BM),), global_scratch=256, launch_pdl=False
+)
+def scratch_cons_nopdl_b(x: Tensor[M_SCRATCH_B, 64, f32], y: Out[Tensor[M_SCRATCH_B, 64, f32]], n_rows: M_SCRATCH_B, BM: const = 64): ...
+
+
+@tilefish.graph
+def scratch_chain_nopdl(x: Tensor[M_SCRATCH_B, 64, f32]):
+    return scratch_cons_nopdl_b(scratch_prod_b(x))
+
+
+def test_pdl_global_scratch_refused_and_non_pdl_control_clean(tmp_path):
+    # 1. Explicit launch_pdl=True + global_scratch=256 is refused at declaration
+    with pytest.raises(TilefishDeclarationError, match="global_scratch=256"):
+
+        @tilefish.extern(
+            triton=_scratch_cons_k, num_warps=4, grid=lambda M_scratch, BM: (tilefish.cdiv(M_scratch, BM),), global_scratch=256, launch_pdl=True
+        )
+        def _bad_pdl_scratch(x: Tensor[M_SCRATCH, 64, f32], y: Out[Tensor[M_SCRATCH, 64, f32]], n_rows: M_SCRATCH, BM: const = 64): ...
+
+    # 2. Implicit global scratch (tl.make_tensor_descriptor without global_scratch=) with launch_pdl=True is refused at build
+    with pytest.raises(TilefishBuildError, match="cannot be combined with launch_pdl=True"):
+        runtime.export([scratch_cons_implicit_pdl], tmp_path / "m_bad")
+
+    # 3. Control: launch_pdl=False + global_scratch=256 runs cleanly in jit, replay, and a 2-step plan (0/20 byte errors)
+    m_dir = tmp_path / "m_ok"
+    manifest = runtime.export([scratch_prod, scratch_cons_nopdl], m_dir)
+    for kw in ({}, {"mode": "replay", "manifest": m_dir, "pin": manifest.digest}):
+        for it in range(21):
+            xa = randn((512, 64), F32, seed=100 + it)
+            xb = randn((512, 64), F32, seed=200 + it) + 100.0
+            ya = torch.zeros_like(xa)
+            yb = torch.zeros_like(xb)
+            torch.cuda.synchronize()
+            tilefish.run(scratch_prod, xa, outputs=(ya,), **kw)
+            tilefish.run(scratch_cons_nopdl, xb, outputs=(yb,), **kw)
+            torch.cuda.synchronize()
+            if it > 0:
+                assert same_bytes(ya, xa * 2.0), f"prod corrupted at iter {it} ({kw})"
+                assert same_bytes(yb, xb * 3.0), f"cons corrupted at iter {it} ({kw})"
+
+    plan_dir = tmp_path / "plan_ok"
+    plan_res = runtime.export(scratch_chain_nopdl, plan_dir)
+    for kw in ({}, {"mode": "replay", "plan": plan_dir, "pin": plan_res.digest}):
+        for it in range(21):
+            x = randn((512, 64), F32, seed=300 + it)
+            y = tilefish.run(scratch_chain_nopdl, x, **kw)
+            torch.cuda.synchronize()
+            if it > 0:
+                assert same_bytes(y, x * 6.0), f"plan corrupted at iter {it} ({kw})"

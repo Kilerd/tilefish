@@ -393,3 +393,44 @@ fn pdl_is_refused_below_sm90_and_when_options_disagree() {
         assert!(e.contains(want), "{e}");
     }
 }
+
+#[test]
+fn pdl_and_global_scratch_are_mutually_exclusive() {
+    let mut k = pdl_triton(103, true, Some(true), 1);
+    k.entry["launch"]["global_scratch_size"] = 256.into();
+    k.entry["launch"]["global_scratch_align"] = 128.into();
+    let e = refusal(&[k], &[]);
+    assert!(e.contains("global_scratch_size=256"), "{e}");
+    assert!(e.contains("launch_pdl"), "{e}");
+
+    let mut bin = Kernel::new(
+        "binary",
+        "swap",
+        103,
+        vec![
+            common::synthetic::pointer(0, "x", "f32", "in", json!(["N"]), None),
+            common::synthetic::pointer(1, "y", "f32", "out", json!(["N"]), None),
+        ],
+        vec![alignment(0, "x", 16), alignment(1, "y", 16)],
+        json!({"N": {}}),
+        "(cdiv(N, 256),)",
+    );
+    bin.entry["launch"]["launch_pdl"] = true.into();
+    bin.entry["launch"]["global_scratch_size"] = 256.into();
+    bin.entry["launch"]["global_scratch_align"] = 128.into();
+    let e = refusal(&[bin], &[]);
+    assert!(e.contains("global_scratch_size=256"), "{e}");
+
+    // LaunchAttributes::blockers reports the combination directly even with valid alignment
+    let attrs: tilefish::manifest::LaunchAttributes = serde_json::from_value(json!({
+        "global_scratch_size": 256,
+        "global_scratch_align": 128,
+        "profile_scratch_size": 0,
+        "launch_pdl": true,
+        "cluster_dims": [1, 1, 1],
+        "num_ctas": 1,
+        "cooperative": false
+    }))
+    .unwrap();
+    assert_eq!(attrs.blockers(), ["launch_pdl=True with global_scratch_size=256"]);
+}

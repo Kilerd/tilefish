@@ -284,11 +284,14 @@ own, and Triton 3.5.1 reports the total after warp specialisation (`ttg.total-nu
 * `shared`: Triton's `metadata.shared`, the dynamic shared memory;
 * `launch`: `cluster_dims`, `num_ctas`, the scratch sizes, PDL and a cooperative launch.
 
-A thread-block cluster (section 4.5) and a global scratch (section 4.6) are launched since tilefish 0.0.7 and crate 0.0.5, and programmatic
-dependent launch (`launch_pdl: true`, on `sm_90` and newer) is launched with `cuLaunchKernelEx` and
-`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` (refused below `sm_90`, and for a `triton` entry `options.launch_pdl` must be `true`
-exactly when `launch.launch_pdl` is `true`). What neither host sets up is still refused when the binary is loaded: profile scratch and a cooperative
-launch. Every launch uses these values, in Python and in Rust: a single launch, a step of a plan, and a launch captured in a CUDA graph.
+A thread-block cluster (section 4.5) and a global scratch (section 4.6) are launched since tilefish 0.0.7 and crate 0.0.5. Programmatic
+dependent launch (`launch_pdl: true`, on `sm_90` and newer; added in unreleased / next) is launched with `cuLaunchKernelEx` and
+`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` (refused below `sm_90`, refused when combined with `global_scratch_size > 0`, and for a
+`triton` entry `options.launch_pdl` must be `true` exactly when `launch.launch_pdl` is `true`; older Rust crate versions `<= 0.0.23` reject Triton
+entries with `options.launch_pdl: true` as an unknown field, while entries with `launch_pdl: false` are byte-identical and load unchanged). What
+neither host sets up is still refused when the binary is loaded: profile scratch, a cooperative launch, and `launch_pdl: true` combined with
+`global_scratch_size > 0`. Every launch uses these values, in Python and in Rust: a single launch, a step of a plan, and a launch captured in a CUDA
+graph.
 
 **The build** (`_build.build`) checks what Triton did:
 * a kernel whose TTGIR has no `ttg.warp_specialize` region must have exactly the declared `num_warps`. A silent change is refused: "the compile
@@ -428,7 +431,9 @@ allocates it on the launch's stream (torch's caching allocator, freed after the 
 pool); the Rust host takes it from the caller, **the last tensor of a launch** (a writable `u8` tensor of at least `Prepared::scratch_bytes` bytes,
 256-byte aligned, overlapping no other tensor: `Plan::tensor_names()` ends with `global_scratch`), so that nothing is allocated in a launch and a launch
 can be captured; a launch plan gives every kernel step with a global scratch the plan's workspace (plan schema 1, sections 6 and 7). Both hosts refuse at
-load a manifest of tilefish 0.0.6 that has a global scratch (it did not record the alignment: export it again). Profile scratch stays refused.
+load a manifest of tilefish 0.0.6 that has a global scratch (it did not record the alignment: export it again). Combining `global_scratch_size > 0`
+with `launch_pdl: true` is refused by both hosts because shared scratch / plan workspace buffers cannot overlap safely across PDL launches. Profile
+scratch stays refused.
 
 ### 4.7 The CUDA math functions of a generated kernel: `cuda_math` (tilefish 0.0.7, crate 0.0.5)
 
@@ -511,7 +516,7 @@ dynamic shared memory and the bytes of every kernel parameter. Its entry is a `b
 | `ptx_target` | the `.target` of the PTX, `sm_<arch>` with an optional letter (`sm_103a`), of the entry's architecture |
 | `grid` | integers only (no dimension name: the shapes are static), the programs of the launch: its grid of blocks divided by its cluster, axis by axis (section 4.5) |
 | `block`, `shared` | the compiled kernel's block and dynamic shared memory |
-| `launch` | the zero value but for the cluster of the compiled launch (at most 8 CTAs, launched with the spread scheduling policy as every cluster is) |
+| `launch` | the zero value but for the cluster of the compiled launch (at most 8 CTAs, launched with the spread scheduling policy as every cluster is) and, on `sm_90+` (unreleased / next), `launch_pdl: true` when the host function launches with `use_pdl=True` |
 | `persistent`, `options`, `num_warps`, `num_stages`, `source_sha256` | absent |
 | `abi.params` | kinds `pointer` (dense: no `strides`, `offset` or `alias`), `tensormap` and `bytes` only, one slot each; every tensor of the operator in exactly one `pointer` or `tensormap`, in the order of the declaration; `scratch` empty, `scratch_slots` 0 |
 

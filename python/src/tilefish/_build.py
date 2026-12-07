@@ -346,8 +346,9 @@ class LaunchAttributes:
 
     def replay_blockers(self) -> "list[str]":
         """The attributes neither host sets up, as ``name=value`` strings: profile scratch, a cooperative launch, a cluster that is not ``num_ctas``
-        CTAs or is larger than the portable 8, and a global scratch aligned to more than the 256 bytes every scratch a host gives starts on. (A
-        cluster of ``num_ctas`` CTAs and programmatic dependent launch are launched with ``cuLaunchKernelEx``, and a global scratch of the size a
+        CTAs or is larger than the portable 8, a global scratch aligned to more than the 256 bytes every scratch a host gives starts on, and
+        programmatic dependent launch combined with a global scratch (shared across launches on the stream). (A cluster of ``num_ctas`` CTAs and
+        programmatic dependent launch without global scratch are launched with ``cuLaunchKernelEx``, and a non-PDL global scratch of the size a
         launch needs is given from the caller's memory or a plan's arena: manifest schema 3, sections 4.5 and 4.6.)"""
         out = []
         if self.global_scratch_size and self.global_scratch_align < 1:
@@ -356,6 +357,8 @@ class LaunchAttributes:
             out.append(f"global_scratch_size={self.global_scratch_size} aligned to {self.global_scratch_align} bytes")
         if self.profile_scratch_size:
             out.append(f"profile_scratch_size={self.profile_scratch_size}")
+        if self.launch_pdl and self.global_scratch_size:
+            out.append(f"launch_pdl=True with global_scratch_size={self.global_scratch_size}")
         if math.prod(self.cluster_dims) != self.num_ctas or self.num_ctas > MAX_CLUSTER or min(self.cluster_dims) < 1:
             out.append(f"cluster_dims={tuple(self.cluster_dims)}, num_ctas={self.num_ctas}")
         if self.cooperative:
@@ -645,7 +648,14 @@ def check_launch_attributes(spec: "CompileSpec", launch: LaunchAttributes, *, ca
     """What the compiled kernel asks of a launch must be what its spec declares and what both hosts set up: the global scratch its declaration
     states (``extern(global_scratch=)``: Triton's ``global_scratch_size``, per CTA), aligned to a divisor of 256 bytes; a cluster of exactly
     ``num_ctas`` CTAs (Triton's ``cluster_dims``, whose product is its ``num_ctas``), at most 8; programmatic dependent launch matching the declaration
-    on ``sm_90`` and newer; no profile scratch or cooperative launch."""
+    on ``sm_90`` and newer and never combined with global scratch; no profile scratch or cooperative launch."""
+    if (launch.launch_pdl or spec.launch_pdl) and (launch.global_scratch_size or spec.global_scratch):
+        size = launch.global_scratch_size or spec.global_scratch
+        raise TilefishBuildError(
+            f"'{spec.stem}': the compiled kernel uses {size} bytes of global scratch per CTA "
+            "(for example from tl.make_tensor_descriptor), which cannot be combined with launch_pdl=True "
+            "(programmatic dependent launch overlaps with earlier kernels on the stream and cannot share the host's global scratch or plan workspace)"
+        )
     if launch.global_scratch_size != spec.global_scratch:
         if spec.global_scratch == 0:
             hint = f"declare global_scratch={launch.global_scratch_size} on the extern (bytes per CTA; device-side tensor descriptors write theirs there)"
@@ -1163,6 +1173,11 @@ def build(
     if (spec.launch_pdl or bool(opts.get("launch_pdl"))) and cap < MIN_PDL_ARCH:
         raise TilefishBuildError(
             f"'{spec.stem}': programmatic dependent launch (launch_pdl=True) requires sm_{MIN_PDL_ARCH} or newer, got sm_{cap}"
+        )
+    if (spec.launch_pdl or bool(opts.get("launch_pdl"))) and spec.global_scratch > 0:
+        raise TilefishBuildError(
+            f"'{spec.stem}': launch_pdl=True cannot be combined with global_scratch={spec.global_scratch}: "
+            "programmatic dependent launch overlaps with earlier kernels on the stream and cannot share the host's global scratch or plan workspace"
         )
     triton = _import_triton()
     jit = fn if fn is not None else resolve_triton(spec.triton)

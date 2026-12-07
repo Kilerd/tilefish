@@ -150,8 +150,8 @@ def _check(result: Any, what: str) -> "tuple[Any, ...]":
 
 def refuse_unsupported(built: "BuiltKernel") -> None:
     """Raise unless this host can launch the binary: no profile scratch or cooperative launch, a cluster of ``num_ctas`` CTAs (at most 8), a
-    global scratch of an alignment that divides 256 bytes (:meth:`~tilefish.aot.LaunchAttributes.replay_blockers`), and ``sm_90`` or newer for
-    programmatic dependent launch."""
+    global scratch of an alignment that divides 256 bytes, no programmatic dependent launch combined with a global scratch
+    (:meth:`~tilefish.aot.LaunchAttributes.replay_blockers`), and ``sm_90`` or newer for programmatic dependent launch."""
     from ._build import MIN_PDL_ARCH, parse_arch
 
     blockers = built.launch.replay_blockers()

@@ -509,6 +509,13 @@ impl Manifest {
                 ctx.ordinal()
             )));
         }
+        if entry.launch.launch_pdl && entry.launch.global_scratch_size != 0 {
+            return Err(Error::Unsupported(format!(
+                "'{}' ({}) combines programmatic dependent launch (launch_pdl=true) with global_scratch_size={}: \
+                 PDL overlaps with earlier kernels on the stream and cannot share the host's global scratch or plan workspace",
+                entry.stem, entry.arch, entry.launch.global_scratch_size
+            )));
+        }
         let attribute =
             |a: CUdevice_attribute, call: &'static str| ctx.attribute(a).map(i64::from).map_err(Error::driver(call));
         // a persistent kernel: the SMs its grid is resolved for, the partition the host said it runs on or the device's (a green context reports

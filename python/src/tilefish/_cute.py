@@ -582,7 +582,7 @@ def _sentinel_function(drv: Any) -> Any:
     return func
 
 
-def _edge_is_pdl(drv: Any, graph: Any, src_node: Any, dst_node: Any) -> bool:
+def _edge_is_pdl(drv: Any, graph: Any, src_node: Any, dst_node: Any, stem: str) -> bool:
     """Whether ``graph`` has a ``CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC`` edge from ``src_node`` to ``dst_node``."""
     # cuda-python 13 exposes the edge-data query as ``cuGraphGetEdges`` (5-tuple with edgeData);
     # older bindings may expose ``cuGraphGetEdges_v2`` explicitly.
@@ -592,10 +592,16 @@ def _edge_is_pdl(drv: Any, graph: Any, src_node: Any, dst_node: Any) -> bool:
         get_edges = getattr(drv, "cuGraphGetEdges", None)
         what = "cuGraphGetEdges"
     if get_edges is None:
-        return False
+        raise TilefishBuildError(
+            f"'{stem}': the installed cuda-python binding has neither cuGraphGetEdges_v2 nor cuGraphGetEdges, "
+            "so programmatic dependent launch cannot be inspected on the captured CuTe launch"
+        )
     res0 = _check(get_edges(graph, 0), what)
     if len(res0) != 4:  # older 3-element (froms, tos, count) binding without edgeData
-        return False
+        raise TilefishBuildError(
+            f"'{stem}': {what} did not return edge dependency data (got {len(res0)} values), "
+            "so programmatic dependent launch cannot be inspected on the captured CuTe launch (upgrade cuda-python>=12.8)"
+        )
     _, _, _, edge_count = res0
     if not edge_count:
         return False
@@ -655,7 +661,7 @@ def capture_launch(run: Callable[[], Any], stream: int, stem: str) -> Capture:
         params = tuple(ctypes.string_at(slots[j], sizes[j]) for j in range(len(sizes)))
         cluster = _node_attribute(drv, node, "CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION")
         policy = _node_attribute(drv, node, "CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE")
-        pdl = _edge_is_pdl(drv, graph, sentinel_node, node)
+        pdl = _edge_is_pdl(drv, graph, sentinel_node, node, stem)
         coop = _node_attribute(drv, node, "CU_LAUNCH_ATTRIBUTE_COOPERATIVE")
         return Capture(
             name=name,
