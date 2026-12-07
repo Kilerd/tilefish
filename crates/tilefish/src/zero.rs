@@ -167,17 +167,45 @@ impl<T, C> ZeroCacheEntry<T, C> {
     }
 }
 
+enum DeferredZeroHandle {
+    Library { _lib: Arc<LoadedLibrary> },
+    Module { _module: Arc<CudaModule> },
+}
+
 type ZeroLibraryCache = HashMap<i32, Weak<LoadedLibrary>>;
 type ZeroKernelCache = HashMap<usize, ZeroCacheEntry<ZeroKernels, CudaContext>>;
 
 static ZERO_LIBRARIES: LazyLock<Mutex<ZeroLibraryCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static ZERO_KERNELS: LazyLock<Mutex<ZeroKernelCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Partially loaded zeroing libraries/modules whose cleanup is deferred until [`ZeroKernels::unload_deferred`]
+/// (outside capture) so failed PTX JIT loads never call `cuLibraryUnload` / `cuModuleUnload` while any stream on
+/// this thread is capturing a CUDA graph.
+static DEFERRED_ZERO_UNLOADS: LazyLock<Mutex<Vec<DeferredZeroHandle>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn defer_zero_unload(handle: DeferredZeroHandle) {
+    DEFERRED_ZERO_UNLOADS.lock().unwrap_or_else(|p| p.into_inner()).push(handle);
+}
+
+fn defer_duplicate_kernels(prev: &Arc<ZeroKernels>, duplicate: Arc<ZeroKernels>) {
+    if !prev.shares_library(&duplicate) {
+        match &duplicate.functions {
+            ZeroFunctions::Library { v4, .. } => {
+                defer_zero_unload(DeferredZeroHandle::Library { _lib: Arc::clone(v4.library()) });
+            }
+            ZeroFunctions::Module { _module, .. } => {
+                defer_zero_unload(DeferredZeroHandle::Module { _module: Arc::clone(_module) });
+            }
+        }
+    }
+    drop(duplicate);
+}
 
 fn try_load_cached<T, C>(
     cache: &Mutex<HashMap<usize, ZeroCacheEntry<T, C>>>,
     ctx_key: usize,
     ctx: &Arc<C>,
     loader: impl FnOnce() -> Result<Arc<T>>,
+    defer_duplicate: impl FnOnce(&Arc<T>, Arc<T>),
 ) -> Result<Option<Arc<T>>> {
     {
         let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -209,7 +237,7 @@ fn try_load_cached<T, C>(
             };
             match existing {
                 Some(prev) => {
-                    drop(loaded);
+                    defer_duplicate(&prev, loaded);
                     Ok(Some(prev))
                 }
                 None => Ok(Some(loaded)),
@@ -229,56 +257,68 @@ fn try_load_cached<T, C>(
     }
 }
 
-fn load_zero_library_cached(device_ordinal: i32) -> Result<Arc<LoadedLibrary>> {
-    {
-        let mut libs = ZERO_LIBRARIES.lock().unwrap_or_else(|p| p.into_inner());
-        libs.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(found) = libs.get(&device_ordinal).and_then(Weak::upgrade) {
-            return Ok(found);
-        }
-    }
-    let loaded = LoadedLibrary::load_ptx(ZERO_PTX)?;
-    let existing = {
-        let mut libs = ZERO_LIBRARIES.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(prev) = libs.get(&device_ordinal).and_then(Weak::upgrade) {
-            Some(prev)
-        } else {
-            libs.insert(device_ordinal, Arc::downgrade(&loaded));
-            None
-        }
-    };
-    match existing {
-        Some(prev) => {
-            drop(loaded);
-            Ok(prev)
-        }
-        None => Ok(loaded),
-    }
-}
-
 impl ZeroKernels {
     fn load_uncached(ctx: &Arc<CudaContext>) -> Result<Arc<Self>> {
         let functions = match ffi::green::device_cache_domain(ctx) {
             DeviceCacheDomain::PrimaryVa { device_ordinal } => {
-                let library = load_zero_library_cached(device_ordinal)?;
-                let k_v4 = library.get_kernel(FN_V4)?;
-                let k_bytes = library.get_kernel(FN_BYTES)?;
-                let v4 = library.kernel_function(ctx, k_v4)?;
-                let bytes = library.kernel_function(ctx, k_bytes)?;
-                ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
-                ffi::plan::load_function(v4.cu_function())?;
-                ffi::plan::load_function(bytes.cu_function())?;
-                ZeroFunctions::Library { v4, bytes }
+                let (library, created_new) = {
+                    let mut libs = ZERO_LIBRARIES.lock().unwrap_or_else(|p| p.into_inner());
+                    libs.retain(|_, weak| weak.strong_count() > 0);
+                    match libs.get(&device_ordinal).and_then(Weak::upgrade) {
+                        Some(found) => (found, false),
+                        None => {
+                            drop(libs);
+                            (LoadedLibrary::load_ptx(ZERO_PTX)?, true)
+                        }
+                    }
+                };
+                let res = (|| -> Result<ZeroFunctions> {
+                    let k_v4 = library.get_kernel(FN_V4)?;
+                    let k_bytes = library.get_kernel(FN_BYTES)?;
+                    let v4 = library.kernel_function(ctx, k_v4)?;
+                    let bytes = library.kernel_function(ctx, k_bytes)?;
+                    ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
+                    ffi::plan::load_function(v4.cu_function())?;
+                    ffi::plan::load_function(bytes.cu_function())?;
+                    Ok(ZeroFunctions::Library { v4, bytes })
+                })();
+                match res {
+                    Ok(funcs) => {
+                        if created_new {
+                            let mut libs = ZERO_LIBRARIES.lock().unwrap_or_else(|p| p.into_inner());
+                            if libs.get(&device_ordinal).and_then(Weak::upgrade).is_none() {
+                                libs.insert(device_ordinal, Arc::downgrade(&library));
+                            }
+                        }
+                        funcs
+                    }
+                    Err(err) => {
+                        // Never drop `library` synchronously on failure: calling `cuLibraryUnload` while any
+                        // stream on this thread is capturing returns STREAM_CAPTURE_UNSUPPORTED and invalidates
+                        // the capture. Retain the handle until `ZeroKernels::unload_deferred()`.
+                        defer_zero_unload(DeferredZeroHandle::Library { _lib: library });
+                        return Err(err);
+                    }
+                }
             }
             DeviceCacheDomain::IsolatedContext(_) => {
                 let module =
                     ctx.load_module(Ptx::from_src(ZERO_PTX)).map_err(Error::driver("cuModuleLoadData(zero.ptx)"))?;
-                let v4 = module.load_function(FN_V4).map_err(Error::driver("cuModuleGetFunction"))?;
-                let bytes = module.load_function(FN_BYTES).map_err(Error::driver("cuModuleGetFunction"))?;
-                ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
-                ffi::plan::load_function(v4.cu_function())?;
-                ffi::plan::load_function(bytes.cu_function())?;
-                ZeroFunctions::Module { v4, bytes, _module: module }
+                let res = (|| -> Result<ZeroFunctions> {
+                    let v4 = module.load_function(FN_V4).map_err(Error::driver("cuModuleGetFunction"))?;
+                    let bytes = module.load_function(FN_BYTES).map_err(Error::driver("cuModuleGetFunction"))?;
+                    ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
+                    ffi::plan::load_function(v4.cu_function())?;
+                    ffi::plan::load_function(bytes.cu_function())?;
+                    Ok(ZeroFunctions::Module { v4, bytes, _module: Arc::clone(&module) })
+                })();
+                match res {
+                    Ok(funcs) => funcs,
+                    Err(err) => {
+                        defer_zero_unload(DeferredZeroHandle::Module { _module: module });
+                        return Err(err);
+                    }
+                }
             }
         };
         Ok(Arc::new(Self { functions, context: Arc::clone(ctx) }))
@@ -312,7 +352,7 @@ impl ZeroKernels {
         };
         match existing {
             Some(prev) => {
-                drop(loaded);
+                defer_duplicate_kernels(&prev, loaded);
                 Ok(prev)
             }
             None => Ok(loaded),
@@ -323,14 +363,36 @@ impl ZeroKernels {
     /// (for example under `CUDA_DISABLE_PTX_JIT=1` with a cold JIT cache) so plan execution falls back to
     /// `cuMemsetD8Async`.
     ///
-    /// Must be called outside any active CUDA graph capture (e.g. during [`crate::LaunchPlan::instantiate`]), as
-    /// unloading a partially loaded `CUlibrary` on failure is forbidden during stream capture. A PTX JIT fallback is
-    /// cached per context so subsequent instantiations do not retry JIT compilation. The `tilefish` crate has no
-    /// logging dependency, so callers that want to observe fallback programmatically can inspect the `Ok(None)`
-    /// return value (while non-JIT driver errors such as `CUDA_ERROR_INVALID_CONTEXT` or `CUDA_ERROR_OUT_OF_MEMORY`
-    /// are always returned as `Err`).
+    /// If loading fails partway (for example `cuLibraryLoadData` succeeds and `cuLibraryGetKernel` fails with
+    /// `CUDA_ERROR_JIT_COMPILATION_DISABLED`), unloading the partially loaded `CUlibrary` / `CUmodule` is deferred
+    /// until [`Self::unload_deferred`] (or process teardown) so calling `try_load` on a thread that is actively
+    /// capturing a CUDA graph (such as [`crate::LaunchPlan::instantiate_in`] with a shared arena) never invokes
+    /// `cuLibraryUnload` / `cuModuleUnload` during capture. A PTX JIT fallback is cached per context so subsequent
+    /// instantiations do not retry JIT compilation. The `tilefish` crate has no logging dependency, so callers that
+    /// want to observe fallback programmatically can inspect the `Ok(None)` return value (while non-JIT driver errors
+    /// such as `CUDA_ERROR_INVALID_CONTEXT` or `CUDA_ERROR_OUT_OF_MEMORY` are always returned as `Err`).
     pub fn try_load(ctx: &Arc<CudaContext>) -> Result<Option<Arc<Self>>> {
-        try_load_cached(&ZERO_KERNELS, ctx.cu_ctx() as usize, ctx, || Self::load_uncached(ctx))
+        try_load_cached(&ZERO_KERNELS, ctx.cu_ctx() as usize, ctx, || Self::load_uncached(ctx), defer_duplicate_kernels)
+    }
+
+    /// Unload any zeroing `CUlibrary` / `CUmodule` handles whose cleanup was deferred on failed PTX JIT loads
+    /// (or concurrent load races) so `cuLibraryUnload` / `cuModuleUnload` never runs while a thread is capturing a
+    /// CUDA graph.
+    ///
+    /// Must be called outside any active CUDA graph capture. Returns the number of deferred handles unloaded.
+    pub fn unload_deferred() -> usize {
+        let handles = {
+            let mut guard = DEFERRED_ZERO_UNLOADS.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let count = handles.len();
+        drop(handles);
+        count
+    }
+
+    /// Number of deferred zeroing library/module handles currently awaiting [`Self::unload_deferred`].
+    pub fn deferred_unload_count() -> usize {
+        DEFERRED_ZERO_UNLOADS.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     /// Whether `self` and `other` share the same underlying loaded `CUlibrary` (or `CUmodule`).
@@ -471,42 +533,67 @@ mod tests {
         let ctx_a = Arc::new(1u8);
         let ctx_b = Arc::new(2u8);
         let calls = AtomicUsize::new(0);
+        let noop_defer = |_: &Arc<u32>, dup: Arc<u32>| drop(dup);
 
         // 1. Non-JIT error propagates and is NOT cached as fallback.
-        let err = try_load_cached(&cache, 10, &ctx_a, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Err(Error::driver("cuLibraryLoadData")(cudarc::driver::DriverError(
-                sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY,
-            )))
-        })
+        let err = try_load_cached(
+            &cache,
+            10,
+            &ctx_a,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(Error::driver("cuLibraryLoadData")(cudarc::driver::DriverError(
+                    sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY,
+                )))
+            },
+            noop_defer,
+        )
         .unwrap_err();
         assert!(matches!(err, Error::Driver { .. }));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // 2. PTX JIT disabled returns Ok(None) and caches fallback for ctx_a (no retry on subsequent calls).
-        let r1 = try_load_cached(&cache, 10, &ctx_a, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Err(Error::driver("cuLibraryGetKernel")(cudarc::driver::DriverError(
-                sys::CUresult::CUDA_ERROR_JIT_COMPILATION_DISABLED,
-            )))
-        })
+        let r1 = try_load_cached(
+            &cache,
+            10,
+            &ctx_a,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(Error::driver("cuLibraryGetKernel")(cudarc::driver::DriverError(
+                    sys::CUresult::CUDA_ERROR_JIT_COMPILATION_DISABLED,
+                )))
+            },
+            noop_defer,
+        )
         .unwrap();
         assert!(r1.is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        let r2 = try_load_cached(&cache, 10, &ctx_a, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Arc::new(99))
-        })
+        let r2 = try_load_cached(
+            &cache,
+            10,
+            &ctx_a,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(99))
+            },
+            noop_defer,
+        )
         .unwrap();
         assert!(r2.is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 2, "must not retry JIT for the same live context");
 
         // 3. A distinct context still loads independently and caches its Loaded handle.
-        let rb = try_load_cached(&cache, 20, &ctx_b, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Arc::new(42))
-        })
+        let rb = try_load_cached(
+            &cache,
+            20,
+            &ctx_b,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(42))
+            },
+            noop_defer,
+        )
         .unwrap()
         .expect("ctx_b should load");
         assert_eq!(*rb, 42);
@@ -515,13 +602,57 @@ mod tests {
         // 4. Once ctx_a is dropped, a new context reusing key 10 gets a fresh attempt.
         drop(ctx_a);
         let ctx_a_new = Arc::new(3u8);
-        let r3 = try_load_cached(&cache, 10, &ctx_a_new, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Arc::new(77))
-        })
+        let r3 = try_load_cached(
+            &cache,
+            10,
+            &ctx_a_new,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(77))
+            },
+            noop_defer,
+        )
         .unwrap()
         .expect("fresh context at recycled key must retry");
         assert_eq!(*r3, 77);
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn try_load_cached_defers_duplicate_handle_on_concurrent_race() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Tracked(Arc<AtomicUsize>);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let cache: Mutex<HashMap<usize, ZeroCacheEntry<Tracked, u8>>> = Mutex::new(HashMap::new());
+        let ctx = Arc::new(1u8);
+        let winner = Arc::new(Tracked(Arc::clone(&drops)));
+        let deferred: Mutex<Vec<Arc<Tracked>>> = Mutex::new(Vec::new());
+
+        // Simulate another thread inserting `winner` while `loader` was running.
+        let got = try_load_cached(
+            &cache,
+            10,
+            &ctx,
+            || {
+                cache.lock().unwrap().insert(10, ZeroCacheEntry::Loaded(Arc::downgrade(&winner)));
+                Ok(Arc::new(Tracked(Arc::clone(&drops))))
+            },
+            |_prev, dup| deferred.lock().unwrap().push(dup),
+        )
+        .unwrap()
+        .expect("race winner returned");
+
+        assert!(Arc::ptr_eq(&got, &winner));
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "duplicate handle must not drop synchronously");
+        assert_eq!(deferred.lock().unwrap().len(), 1);
+        deferred.lock().unwrap().clear();
+        assert_eq!(drops.load(Ordering::SeqCst), 1, "deferred handle drops only on explicit drain");
     }
 }

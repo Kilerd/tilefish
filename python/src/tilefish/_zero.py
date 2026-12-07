@@ -92,6 +92,10 @@ _libraries: "dict[int, tuple[Any, Any, Any]]" = {}
 _ctx_funcs: "dict[int, tuple[Any, Any, Any, Any]]" = {}
 # ctx_key values where PTX JIT failed with a fallback code (do not retry JIT in this context)
 _fallback_ctxs: "set[int]" = set()
+# Partially loaded handles whose unload is deferred to unload_all() so failed loads never call
+# cuLibraryUnload / cuModuleUnload synchronously while another stream on this thread is capturing.
+_deferred_unload_libs: "list[Any]" = []
+_deferred_unload_mods: "list[tuple[Any, Any]]" = []
 # Lock-free hot-path lookup: ctx_key -> (fn_v4, fn_bytes) or None (PTX JIT fallback).
 # Mutated only under _lock; CPython dict.get() reads are atomic.
 _ctx_fast: "dict[int, Any]" = {}
@@ -232,18 +236,21 @@ def _load_for_current_context() -> "tuple[Any, Any] | None":
             if created_lib is not None:
                 _libraries[device_ordinal] = lib_entry
         except _PtxJitFallbackError as exc:
+            # Defer unloading partially loaded handles until unload_all(): calling cuLibraryUnload /
+            # cuModuleUnload synchronously returns STREAM_CAPTURE_UNSUPPORTED and invalidates an active
+            # CUDA graph capture on this thread (even when capturing a different stream).
             if created_lib is not None:
-                drv.cuLibraryUnload(created_lib)
+                _deferred_unload_libs.append(created_lib)
             if owned_mod is not None:
-                drv.cuModuleUnload(owned_mod)
+                _deferred_unload_mods.append((ctx, owned_mod))
             _fallback_ctxs.add(ctx_key)
             _ctx_fast[ctx_key] = None
             fallback_info = (exc.what, exc.code, exc.name)
         except BaseException:
             if created_lib is not None:
-                drv.cuLibraryUnload(created_lib)
+                _deferred_unload_libs.append(created_lib)
             if owned_mod is not None:
-                drv.cuModuleUnload(owned_mod)
+                _deferred_unload_mods.append((ctx, owned_mod))
             raise
         else:
             pair = (fn_v4, fn_bytes)
@@ -340,16 +347,29 @@ def zero_async(dst: int, nbytes: int, stream: int) -> None:
         cuda_mod._check(res, "cuLaunchKernel(tilefish_zero_v4)" if use_v4 else "cuLaunchKernel(tilefish_zero_bytes)")
 
 
+def _unload_rust_deferred() -> None:
+    try:
+        from . import _native as _nat
+    except Exception:  # noqa: BLE001
+        return
+    fn = getattr(_nat, "unload_deferred_zero_kernels", None)
+    if fn is not None:
+        fn()
+
+
 def unload_all() -> None:
-    """Synchronize every live device context that loaded zeroing kernels and unload all cached zeroing libraries/modules."""
+    """Synchronize every live device context that loaded zeroing kernels and unload all cached and deferred
+    zeroing libraries/modules (outside any active CUDA graph capture)."""
     with _lock:
         entries = list(_ctx_funcs.items())
         libs = list(_libraries.items())
+        has_deferred = bool(_deferred_unload_libs) or bool(_deferred_unload_mods)
         has_fallback = bool(_fallback_ctxs)
-        if not entries and not libs:
+        if not entries and not libs and not has_deferred:
             if has_fallback:
                 _fallback_ctxs.clear()
                 _ctx_fast.clear()
+            _unload_rust_deferred()
             return
     cuda_mod = _get_cuda_mod()
     drv = cuda_mod._driver()
@@ -395,10 +415,24 @@ def unload_all() -> None:
             if _libraries.get(dev) is entry:
                 del _libraries[dev]
             drv.cuLibraryUnload(entry[0])
+        deferred_libs = list(_deferred_unload_libs)
+        _deferred_unload_libs.clear()
+        deferred_mods = list(_deferred_unload_mods)
+        _deferred_unload_mods.clear()
+        for lib in deferred_libs:
+            drv.cuLibraryUnload(lib)
+        for ctx, mod in deferred_mods:
+            if int(ctx) in synced_ptrs:
+                cuda_mod._check(drv.cuCtxPushCurrent(ctx), "cuCtxPushCurrent")
+                try:
+                    drv.cuModuleUnload(mod)
+                finally:
+                    drv.cuCtxPopCurrent()
         for key in list(_fallback_ctxs):
             _fallback_ctxs.discard(key)
             if _ctx_fast.get(key) is None:
                 _ctx_fast.pop(key, None)
+    _unload_rust_deferred()
 
 
 # the crate's src/zero.ptx, character for character (test_plan_memset.py holds them equal)

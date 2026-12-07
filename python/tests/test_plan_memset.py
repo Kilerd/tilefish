@@ -420,12 +420,14 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
             _zero._libraries.clear()
             _zero._ctx_funcs.clear()
             _zero._fallback_ctxs.clear()
+            _zero._deferred_unload_libs.clear()
+            _zero._deferred_unload_mods.clear()
             _zero._ctx_fast.clear()
         _zero._cached_drv = None
 
     try:
-        # 1. JIT disabled at cuLibraryGetKernel -> unloads partial CUlibrary, emits 1 RuntimeWarning,
-        #    caches fallback per ctx, no retries and no repeat warnings.
+        # 1. JIT disabled at cuLibraryGetKernel -> defers unloading partial CUlibrary until unload_all(),
+        #    emits 1 RuntimeWarning, caches fallback per ctx, no retries and no repeat warnings.
         reset_zero_state()
         fake = FakeDriver(fail_at="get_kernel", fail_code=FakeCUresult.CUDA_ERROR_JIT_COMPILATION_DISABLED)
         monkeypatch.setattr(_cuda, "_driver", lambda: fake)
@@ -437,7 +439,8 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
             assert "CUDA_ERROR_JIT_COMPILATION_DISABLED" in str(caught[0].message)
             assert "223" in str(caught[0].message)
             assert fake.load_attempts == 1
-            assert fake.unloaded_libs == 1
+            assert fake.unloaded_libs == 0, "must defer cuLibraryUnload so concurrent thread captures stay valid"
+            assert len(_zero._deferred_unload_libs) == 1
             assert not _zero._libraries
             assert 1001 in _zero._fallback_ctxs
 
@@ -446,6 +449,7 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
             _cuda.warm_zero()
             assert len(caught) == 1, "must warn only once per context"
             assert fake.load_attempts == 1, "must not retry PTX JIT in the same context"
+            assert fake.unloaded_libs == 0
             assert fake.launch_calls == 0
             assert fake.memset_calls == [(0x4000, 512, 7), (0x4000, 4096, 7)]
 
@@ -455,20 +459,28 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
             _cuda.memset_async(0x5000, 256, 8)
             assert len(caught) == 2
             assert fake.load_attempts == 2
-            assert fake.unloaded_libs == 2
+            assert fake.unloaded_libs == 0
+            assert len(_zero._deferred_unload_libs) == 2
             assert 2002 in _zero._fallback_ctxs
 
-        # Under -W error, fallback still succeeds (logs instead of breaking execution).
+        # unload_all drains deferred handles and clears negative cache cleanly.
         _zero.unload_all()
+        assert fake.unloaded_libs == 2
+        assert not _zero._deferred_unload_libs
         assert not _zero._fallback_ctxs and not _zero._ctx_fast
+
+        # Under -W error, fallback still succeeds (logs instead of breaking execution).
         with warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
             _cuda.memset_async(0x5500, 128, 8)
         assert 2002 in _zero._fallback_ctxs
         assert fake.memset_calls[-1] == (0x5500, 128, 8)
+        assert len(_zero._deferred_unload_libs) == 1
 
-        # unload_all clears negative cache cleanly.
+        # unload_all clears deferred handles and negative cache cleanly.
         _zero.unload_all()
+        assert fake.unloaded_libs == 3
+        assert not _zero._deferred_unload_libs
         assert not _zero._fallback_ctxs and not _zero._ctx_fast
 
         # 2. Unwarmed capturing stream -> skips load/unload completely and emits cuMemsetD8Async directly
@@ -484,18 +496,39 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
         assert cap_warns == []
         assert fake_cap.load_attempts == 0 and fake_cap.unloaded_libs == 0
         assert fake_cap.memset_calls == [(0x5800, 1000, 12)]
-        assert not _zero._fallback_ctxs and not _zero._ctx_fast
+        assert not _zero._fallback_ctxs and not _zero._ctx_fast and not _zero._deferred_unload_libs
 
-        # 3. JIT disabled at cuFuncLoad (CUlibrary path) -> unloads partial CUlibrary, falls back cleanly.
+        # 3. Eager fallback on a non-capturing stream B while stream A is capturing on this thread:
+        #    cuLibraryUnload must NOT be called synchronously (which would invalidate stream A's capture),
+        #    and is only unloaded later on unload_all().
+        reset_zero_state()
+        fake_cross = FakeDriver(
+            fail_at="get_kernel", fail_code=FakeCUresult.CUDA_ERROR_JIT_COMPILATION_DISABLED, capturing=False
+        )
+        monkeypatch.setattr(_cuda, "_driver", lambda: fake_cross)
+        with pytest.warns(RuntimeWarning, match="223"):
+            _cuda.memset_async(0x5900, 256, 13)
+        assert fake_cross.load_attempts == 1
+        assert fake_cross.unloaded_libs == 0
+        assert len(_zero._deferred_unload_libs) == 1
+        assert fake_cross.memset_calls == [(0x5900, 256, 13)]
+        _zero.unload_all()
+        assert fake_cross.unloaded_libs == 1
+        assert not _zero._deferred_unload_libs
+
+        # 4. JIT disabled at cuFuncLoad (CUlibrary path) -> defers partial CUlibrary unload, falls back cleanly.
         reset_zero_state()
         fake_fl = FakeDriver(fail_at="func_load", fail_code=FakeCUresult.CUDA_ERROR_UNSUPPORTED_PTX_VERSION)
         monkeypatch.setattr(_cuda, "_driver", lambda: fake_fl)
         with pytest.warns(RuntimeWarning, match="222"):
             _cuda.memset_async(0x6000, 128, 9)
-        assert fake_fl.load_attempts == 1 and fake_fl.unloaded_libs == 1
+        assert fake_fl.load_attempts == 1 and fake_fl.unloaded_libs == 0
+        assert len(_zero._deferred_unload_libs) == 1
         assert fake_fl.memset_calls == [(0x6000, 128, 9)]
+        _zero.unload_all()
+        assert fake_fl.unloaded_libs == 1
 
-        # 4. JIT disabled on legacy CUmodule path -> unloads partial CUmodule, falls back cleanly.
+        # 5. JIT disabled on legacy CUmodule path -> defers partial CUmodule unload, falls back cleanly.
         reset_zero_state()
         fake_mod = FakeDriver(
             fail_at="func_load", fail_code=FakeCUresult.CUDA_ERROR_JIT_COMPILATION_DISABLED, use_library=False
@@ -503,21 +536,31 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
         monkeypatch.setattr(_cuda, "_driver", lambda: fake_mod)
         with pytest.warns(RuntimeWarning, match="223"):
             _cuda.memset_async(0x7000, 64, 10)
-        assert fake_mod.load_attempts == 1 and fake_mod.unloaded_mods == 1
+        assert fake_mod.load_attempts == 1 and fake_mod.unloaded_mods == 0
+        assert len(_zero._deferred_unload_mods) == 1
         assert fake_mod.memset_calls == [(0x7000, 64, 10)]
+        _zero.unload_all()
+        assert fake_mod.unloaded_mods == 1
+        assert not _zero._deferred_unload_mods
 
-        # 5. Non-JIT error (OOM / INVALID_CONTEXT) MUST propagate and MUST NOT be cached as fallback.
+        # 6. Non-JIT error (OOM / INVALID_CONTEXT) MUST propagate, defer partial unload, and NOT cache fallback.
         for fatal in (FakeCUresult.CUDA_ERROR_OUT_OF_MEMORY, FakeCUresult.CUDA_ERROR_INVALID_CONTEXT):
             reset_zero_state()
             fake_err = FakeDriver(fail_at="get_kernel", fail_code=fatal)
             monkeypatch.setattr(_cuda, "_driver", lambda: fake_err)
             with pytest.raises(TilefishRuntimeError):
                 _cuda.warm_zero()
-            assert fake_err.unloaded_libs == 1
+            assert fake_err.unloaded_libs == 0
+            assert len(_zero._deferred_unload_libs) == 1
             assert not _zero._fallback_ctxs and not _zero._ctx_fast
             with pytest.raises(TilefishRuntimeError):
                 _cuda.memset_async(0x8000, 512, 11)
             assert fake_err.load_attempts == 2, "fatal non-JIT error must not be cached as fallback"
+            assert fake_err.unloaded_libs == 0
+            assert len(_zero._deferred_unload_libs) == 2
             assert fake_err.memset_calls == []
+            _zero.unload_all()
+            assert fake_err.unloaded_libs == 2
+            assert not _zero._deferred_unload_libs
     finally:
         reset_zero_state()

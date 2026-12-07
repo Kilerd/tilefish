@@ -302,7 +302,9 @@ cold JIT cache, returning `CUDA_ERROR_JIT_COMPILATION_DISABLED`, `CUDA_ERROR_UNS
 On the first fallback in a context, Python emits a one-time `RuntimeWarning` naming the driver call and status code (logged to `tilefish.zero` if warning filters turn warnings
 into exceptions); the Rust crate has no logging dependency, and callers can observe fallback programmatically via `ZeroKernels::try_load(&ctx)?` returning `Ok(None)`. If a
 small memset is invoked on an unwarmed context while its stream is actively capturing a CUDA graph, Python emits `cuMemsetD8Async` directly without loading or unloading any
-library during capture (and without poisoning the context cache).
+library during capture (and without poisoning the context cache); on both hosts, when a PTX JIT load fails partway, unloading the partially loaded library/module is deferred
+(`tilefish._zero.unload_all()` in Python, `ZeroKernels::unload_deferred()` in Rust) so a fallback triggered on a capturing thread (including on a different stream) never
+invalidates an active CUDA graph capture.
 Buffers larger than 1 MiB always use `cuMemsetD8Async` (a memset node in a captured graph). The plan document, manifest, and lock files are unchanged; every replay zeroes again.
 
 **Where they come from.** `tilefish.zeros_like(x, dtype=None)` in a graph body: a new tensor of the shape of `x` (nothing of `x` is read) and its dtype or `dtype`,

@@ -680,7 +680,7 @@ with tempfile.TemporaryDirectory() as tmp:
     #    must not invalidate the outer capture and must replay with exact sentinel boundaries.
     for cap_mode in ("global", "thread_local"):
         _zero.unload_all()
-        assert not _zero._fallback_ctxs and not _zero._ctx_fast and not _zero._libraries
+        assert not _zero._fallback_ctxs and not _zero._ctx_fast and not _zero._libraries and not _zero._deferred_unload_libs
         buf = torch.full((4096,), 0x5A, dtype=torch.uint8, device="cuda")
         cs = torch.cuda.Stream()
         cg = torch.cuda.CUDAGraph(keep_graph=True)
@@ -696,6 +696,40 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (buf[:3] == 0x5A).all().item()
         assert (buf[3:1003] == 0).all().item()
         assert (buf[1003:] == 0x5A).all().item()
+
+    # 4. Capturing on stream A while triggering first PTX JIT fallback on a DIFFERENT non-capturing stream B
+    #    (unwarmed context, global & thread_local) must NOT invalidate stream A's capture: partial CUlibrary
+    #    unload is deferred until unload_all().
+    for cap_mode in ("thread_local", "global"):
+        _zero.unload_all()
+        assert not _zero._fallback_ctxs and not _zero._ctx_fast and not _zero._libraries and not _zero._deferred_unload_libs
+        buf_a = torch.full((4096,), 0x5A, dtype=torch.uint8, device="cuda")
+        buf_b = torch.full((4096,), 0x5A, dtype=torch.uint8, device="cuda")
+        cap_s = torch.cuda.Stream()
+        other_s = torch.cuda.Stream()
+        cg = torch.cuda.CUDAGraph(keep_graph=True)
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            with torch.cuda.graph(cg, stream=cap_s, capture_error_mode=cap_mode):
+                _cuda.memset_async(int(buf_a.data_ptr()) + 3, 1000, int(cap_s.cuda_stream))
+                _cuda.memset_async(int(buf_b.data_ptr()) + 5, 1000, int(other_s.cuda_stream))
+        assert node_counts(cg) == Counter({"MEMSET": 1})
+        assert len(_zero._deferred_unload_libs) == 1
+        assert len(_zero._fallback_ctxs) == 1
+        other_s.synchronize()
+        assert (buf_b[:5] == 0x5A).all().item()
+        assert (buf_b[5:1005] == 0).all().item()
+        assert (buf_b[1005:] == 0x5A).all().item()
+        buf_a.fill_(0x5A)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(cap_s):
+            cg.replay()
+        cap_s.synchronize()
+        assert (buf_a[:3] == 0x5A).all().item()
+        assert (buf_a[3:1003] == 0).all().item()
+        assert (buf_a[1003:] == 0x5A).all().item()
+        _zero.unload_all()
+        assert not _zero._deferred_unload_libs and not _zero._fallback_ctxs and not _zero._ctx_fast
 print("NO_JIT_FALLBACK_OK")
 """
     env = dict(os.environ)

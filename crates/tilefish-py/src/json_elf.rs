@@ -239,3 +239,9 @@ pub(crate) fn plan_zero(dst: u64, nbytes: usize) -> (&'static str, u32, u32, u64
 pub(crate) fn is_ptx_jit_fallback_code(code: u32) -> bool {
     tilefish::is_ptx_jit_fallback_code(code)
 }
+
+/// Unload any partially loaded Rust zeroing libraries/modules whose cleanup was deferred during PTX JIT fallback.
+#[pyfunction]
+pub(crate) fn unload_deferred_zero_kernels() -> usize {
+    tilefish::ZeroKernels::unload_deferred()
+}

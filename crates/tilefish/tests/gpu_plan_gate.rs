@@ -2142,11 +2142,8 @@ fn small_memset_falls_back_to_cu_memset_when_ptx_jit_disabled() {
             let mut dev = 0i32;
             sys::cuInit(0) == sys::CUresult::CUDA_SUCCESS
                 && sys::cuDeviceGet(&mut dev, 0) == sys::CUresult::CUDA_SUCCESS
-                && sys::cuDeviceGetAttribute(
-                    &mut mode,
-                    sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_MODE,
-                    dev,
-                ) == sys::CUresult::CUDA_SUCCESS
+                && sys::cuDeviceGetAttribute(&mut mode, sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_MODE, dev)
+                    == sys::CUresult::CUDA_SUCCESS
                 && mode == sys::CUcomputemode::CU_COMPUTEMODE_EXCLUSIVE_PROCESS as i32
         };
         if exclusive {
@@ -2271,6 +2268,207 @@ fn small_memset_falls_back_to_cu_memset_when_ptx_jit_disabled() {
     let got_cap = gpu.stream.clone_dtoh(&cap.external("out0").unwrap()).unwrap();
     assert!(got_cap.iter().all(|&b| b == 0), "captured fallback replay did not zero output");
     drop(cap);
+    drop(run);
+    assert!(ZeroKernels::unload_deferred() >= 1, "expected deferred partial zero library to unload cleanly");
+    assert_eq!(ZeroKernels::deferred_unload_count(), 0);
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// With `CUDA_DISABLE_PTX_JIT=1` and a cold JIT cache, if stream A is actively capturing a CUDA graph
+/// (`thread_local` or `global`) on this thread and an unwarmed shared-arena `instantiate_all_in` + eager launch on
+/// another non-capturing stream B triggers the first PTX JIT fallback, unloading the partially loaded `CUlibrary`
+/// must be deferred so stream A's capture is never invalidated.
+#[test]
+fn small_memset_fallback_on_capturing_thread_does_not_invalidate_capture() {
+    use std::process::Command;
+    use tilefish::{Arch, Manifest, SharedArena, ZeroKernels};
+
+    const MODE_ENV: &str = "TILEFISH_TEST_NO_JIT_CAPTURE_MODE";
+    let Some(mode_name) = std::env::var(MODE_ENV).ok() else {
+        // Check whether device 0 is in Exclusive_Process compute mode without activating a CUDA context.
+        // SAFETY: `cuInit` + `cuDeviceGet` + `cuDeviceGetAttribute` do not create a CUDA context.
+        let exclusive = unsafe {
+            let mut mode = 0i32;
+            let mut dev = 0i32;
+            sys::cuInit(0) == sys::CUresult::CUDA_SUCCESS
+                && sys::cuDeviceGet(&mut dev, 0) == sys::CUresult::CUDA_SUCCESS
+                && sys::cuDeviceGetAttribute(&mut mode, sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_MODE, dev)
+                    == sys::CUresult::CUDA_SUCCESS
+                && mode == sys::CUcomputemode::CU_COMPUTEMODE_EXCLUSIVE_PROCESS as i32
+        };
+        if exclusive {
+            // SAFETY: checking primary ctx state does not activate it.
+            let active = unsafe {
+                let mut dev = 0i32;
+                let mut flags = 0u32;
+                let mut act = 0i32;
+                sys::cuDeviceGet(&mut dev, 0) == sys::CUresult::CUDA_SUCCESS
+                    && sys::cuDevicePrimaryCtxGetState(dev, &mut flags, &mut act) == sys::CUresult::CUDA_SUCCESS
+                    && act != 0
+            };
+            if active {
+                eprintln!(
+                    "skipping subprocess no-JIT capture test: GPU is in Exclusive_Process mode with active parent ctx"
+                );
+                return;
+            }
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        for cap_mode in ["thread_local", "global"] {
+            let cache_dir =
+                std::env::temp_dir().join(format!("tilefish-nojit-cap-cache-{}-{cap_mode}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            std::fs::create_dir_all(&cache_dir).unwrap();
+            let output = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "small_memset_fallback_on_capturing_thread_does_not_invalidate_capture",
+                    "--nocapture",
+                ])
+                .env(MODE_ENV, cap_mode)
+                .env("CUDA_DISABLE_PTX_JIT", "1")
+                .env("CUDA_CACHE_DISABLE", "1")
+                .env("CUDA_CACHE_PATH", &cache_dir)
+                .output()
+                .expect("spawn no-JIT capture child");
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            assert!(
+                output.status.success(),
+                "no-JIT capture child ({cap_mode}) failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+        return;
+    };
+
+    let capture_mode = match mode_name.as_str() {
+        "thread_local" => sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+        "global" => sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_GLOBAL,
+        other => panic!("unexpected capture mode {other:?}"),
+    };
+
+    let gpu = Gpu::new();
+    let cap_stream = gpu.ctx.new_stream().unwrap();
+    let other_stream = gpu.ctx.new_stream().unwrap();
+
+    // Build a minimal 2048-byte (<= 1 MiB) small-memset plan and a SharedArena BEFORE capture starts.
+    let arch = Arch::of_context(&gpu.ctx).unwrap().to_string();
+    let work = std::env::temp_dir().join(format!("tilefish-nojit-cap-plan-{}-{mode_name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+
+    let manifest_json = serde_json::json!({
+        "schema": 3,
+        "tilefish": "0.0.23",
+        "kernels": [],
+        "library": [],
+    });
+    std::fs::write(work.join("manifest.json"), serde_json::to_string_pretty(&manifest_json).unwrap()).unwrap();
+    let manifest = Manifest::load(&work, Pin::TrustDirectory).expect("load empty manifest");
+
+    let mut plan_doc = serde_json::json!({
+        "schema": "tilefish.plan.v1",
+        "tilefish": "0.0.23",
+        "graph": "zero_only_shared",
+        "arch": arch,
+        "manifest_digest": manifest.digest(),
+        "dims": {},
+        "reuse": false,
+        "arena_alignment": 256,
+        "arena_bytes": 0,
+        "buffers": [
+            {"name": "x", "role": "weight", "dtype": "f32", "shape": [512], "offset": null, "bytes": 2048},
+            {"name": "out0", "role": "output", "dtype": "f32", "shape": [512], "offset": null, "bytes": 2048}
+        ],
+        "outputs": ["out0"],
+        "buckets": [
+            {
+                "values": {},
+                "steps": [
+                    {"kind": "memset", "args": [{"name": "dst", "binding": "out0"}]}
+                ]
+            }
+        ]
+    });
+    let digest = plan_digest(&plan_doc);
+    plan_doc["plan_digest"] = Value::String(digest.clone());
+    std::fs::write(work.join("plan.json"), serde_json::to_string_pretty(&plan_doc).unwrap()).unwrap();
+
+    let plan = LaunchPlan::load(&work, Pin::Digest(&digest)).expect("load small-memset plan");
+    let shared = SharedArena::new(&other_stream, &[&plan]).expect("create shared arena");
+
+    let fill = vec![0x5Au8; 2048];
+    let x_slice = other_stream.alloc_zeros::<u8>(2048).unwrap();
+    let mut buf_a = cap_stream.alloc_zeros::<u8>(2048).unwrap();
+    let mut buf_b = other_stream.alloc_zeros::<u8>(2048).unwrap();
+    cap_stream.memcpy_htod(&fill, &mut buf_a).unwrap();
+    other_stream.memcpy_htod(&fill, &mut buf_b).unwrap();
+    cap_stream.synchronize().unwrap();
+    other_stream.synchronize().unwrap();
+    assert_eq!(ZeroKernels::deferred_unload_count(), 0);
+
+    // Resolve `buf_a`'s raw device pointer before capture so cudarc's event tracking does not record a
+    // wait on an external pre-capture event inside stream A's capture.
+    let ptr_a = {
+        let (p, _guard) = buf_a.device_ptr(&cap_stream);
+        p
+    };
+    cap_stream.synchronize().unwrap();
+
+    // Begin CUDA graph capture on stream A (cap_stream).
+    cap_stream.begin_capture(capture_mode).expect("begin_capture on stream A");
+    gpu.ctx.bind_to_thread().unwrap();
+    // SAFETY: `buf_a` is a live 2048-byte device buffer on `gpu.ctx` and `cap_stream` is live.
+    unsafe { cudarc::driver::result::memset_d8_async(ptr_a, 0, 2048, cap_stream.cu_stream()) }
+        .expect("captured memset on stream A");
+
+    // While stream A is actively capturing on this thread, instantiate the unwarmed small-memset plan in the
+    // shared arena (triggering the FIRST ZeroKernels::try_load PTX JIT fallback!) and launch eagerly on stream B.
+    let run =
+        plan.instantiate_all_in(&shared).expect("instantiate_all_in during capture on another stream must not fail");
+    assert_eq!(
+        ZeroKernels::deferred_unload_count(),
+        1,
+        "partial zero CUlibrary unload must be deferred during capture ({mode_name})"
+    );
+    let shape = [512usize];
+    let x_ref = TensorRef::<F32>::from_cuda(&x_slice, &shape).unwrap();
+    let out_b_mut = TensorMut::<F32>::from_cuda(&mut buf_b, &shape).unwrap();
+    run.launch(&other_stream, &mut [("x", x_ref.into_arg()), ("out0", out_b_mut.into_arg())], &[])
+        .expect("eager launch on non-capturing stream B while stream A captures");
+
+    assert_eq!(
+        cap_stream.capture_status().unwrap(),
+        sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE,
+        "stream A capture must stay ACTIVE ({mode_name})"
+    );
+    let graph = cap_stream
+        .end_capture(sys::CUgraphInstantiate_flags(0))
+        .expect("end_capture on stream A must succeed after cross-stream fallback")
+        .expect("captured graph on stream A");
+
+    // Verify stream B's eager fallback zeroed buf_b.
+    other_stream.synchronize().unwrap();
+    let got_b = other_stream.clone_dtoh(&buf_b).unwrap();
+    assert!(got_b.iter().all(|&b| b == 0), "eager stream B fallback did not zero buf_b ({mode_name})");
+
+    // Verify stream A's captured graph replays and zeroes buf_a.
+    cap_stream.memcpy_htod(&fill, &mut buf_a).unwrap();
+    cap_stream.synchronize().unwrap();
+    graph.launch().expect("replay captured graph on stream A");
+    cap_stream.synchronize().unwrap();
+    let got_a = cap_stream.clone_dtoh(&buf_a).unwrap();
+    assert!(got_a.iter().all(|&b| b == 0), "captured stream A graph did not zero buf_a ({mode_name})");
+
+    // Outside capture, explicit unload_deferred drains the deferred handle cleanly.
+    drop(graph);
+    drop(run);
+    drop(shared);
+    assert_eq!(ZeroKernels::unload_deferred(), 1, "unload_deferred must unload the deferred CUlibrary ({mode_name})");
+    assert_eq!(ZeroKernels::deferred_unload_count(), 0);
 
     let _ = std::fs::remove_dir_all(&work);
 }
