@@ -323,9 +323,12 @@ impl ZeroKernels {
     /// (for example under `CUDA_DISABLE_PTX_JIT=1` with a cold JIT cache) so plan execution falls back to
     /// `cuMemsetD8Async`.
     ///
-    /// A PTX JIT fallback is cached per context for the lifetime of `ctx` so subsequent instantiations do not
-    /// retry JIT compilation. Non-JIT driver errors (such as `CUDA_ERROR_INVALID_CONTEXT` or `CUDA_ERROR_OUT_OF_MEMORY`)
-    /// are never swallowed or cached.
+    /// Must be called outside any active CUDA graph capture (e.g. during [`crate::LaunchPlan::instantiate`]), as
+    /// unloading a partially loaded `CUlibrary` on failure is forbidden during stream capture. A PTX JIT fallback is
+    /// cached per context so subsequent instantiations do not retry JIT compilation. The `tilefish` crate has no
+    /// logging dependency, so callers that want to observe fallback programmatically can inspect the `Ok(None)`
+    /// return value (while non-JIT driver errors such as `CUDA_ERROR_INVALID_CONTEXT` or `CUDA_ERROR_OUT_OF_MEMORY`
+    /// are always returned as `Err`).
     pub fn try_load(ctx: &Arc<CudaContext>) -> Result<Option<Arc<Self>>> {
         try_load_cached(&ZERO_KERNELS, ctx.cu_ctx() as usize, ctx, || Self::load_uncached(ctx))
     }

@@ -17,7 +17,9 @@ kernel to a zeroing step preserves a ``DEFAULT`` dependency edge and never overl
 from __future__ import annotations
 
 import ctypes
+import logging
 import threading
+import warnings
 from typing import Any
 
 ZERO_KERNEL_MAX_BYTES = 1 << 20  # 1 MiB (same threshold for eager and CUDA graph capture)
@@ -29,10 +31,11 @@ ZERO_WARP_SIZE = 32
 # Matches Rust's `tilefish::is_ptx_jit_fallback_code` (held equal by unit tests):
 #   209 = CUDA_ERROR_NO_BINARY_FOR_GPU
 #   218 = CUDA_ERROR_INVALID_PTX
-#   221 = CUDA_ERROR_JIT_COMPILATION_DISABLED
+#   221 = CUDA_ERROR_JIT_COMPILER_NOT_FOUND
 #   222 = CUDA_ERROR_UNSUPPORTED_PTX_VERSION
-#   223 = CUDA_ERROR_JIT_COMPILER_NOT_FOUND
+#   223 = CUDA_ERROR_JIT_COMPILATION_DISABLED
 PTX_JIT_FALLBACK_CODES: "frozenset[int]" = frozenset({209, 218, 221, 222, 223})
+_log = logging.getLogger("tilefish.zero")
 
 
 def is_ptx_jit_fallback_code(code: int) -> bool:
@@ -42,6 +45,27 @@ def is_ptx_jit_fallback_code(code: int) -> bool:
 
 class _PtxJitFallbackError(Exception):
     """Internal signal that PTX JIT failed with an expected fallback CUresult code."""
+
+    def __init__(self, what: str, code: int, name: str) -> None:
+        super().__init__(what)
+        self.what = what
+        self.code = code
+        self.name = name
+
+
+def _warn_fallback(what: str, code: int, name: str) -> None:
+    """Emit a one-time RuntimeWarning per context when small-memset PTX JIT falls back to cuMemsetD8Async."""
+    msg = (
+        f"embedded zeroing kernel PTX JIT unavailable during {what} ({name}, code {code}); "
+        f"falling back to cuMemsetD8Async for small plan memset steps on this CUDA context"
+    )
+    try:
+        warnings.warn(msg, RuntimeWarning, stacklevel=4)
+    except Exception:  # noqa: BLE001 - an "error" filter must not break the cuMemsetD8Async fallback
+        try:
+            _log.warning("%s", msg)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def plan_zero(dst: int, nbytes: int) -> "tuple[str, int, int, int]":
@@ -125,8 +149,23 @@ def _check_zero_load(res: Any, what: str) -> Any:
     except (TypeError, ValueError):
         code = -1
     if code in PTX_JIT_FALLBACK_CODES:
-        raise _PtxJitFallbackError(what)
+        name = getattr(err, "name", str(err))
+        raise _PtxJitFallbackError(what, code, name)
     return cuda_mod._check(res, what)
+
+
+def _is_stream_capturing(drv: Any, stream: int) -> bool:
+    """Return True if ``stream`` is currently in CUDA graph capture (or implicitly blocked by one)."""
+    fn = getattr(drv, "cuStreamIsCapturing", None)
+    if fn is None:
+        return False
+    res = fn(drv.CUstream(stream))
+    if not isinstance(res, tuple) or len(res) < 2:
+        return False
+    if res[0] != drv.CUresult.CUDA_SUCCESS:
+        implicit = getattr(drv.CUresult, "CUDA_ERROR_STREAM_CAPTURE_IMPLICIT", None)
+        return implicit is not None and res[0] == implicit
+    return res[1] != drv.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_NONE
 
 
 def _current_context_and_key(drv: Any) -> "tuple[Any, int, int]":
@@ -153,6 +192,7 @@ def _load_for_current_context() -> "tuple[Any, Any] | None":
     is unavailable for this context (in which case callers fall back to ``cuMemsetD8Async``)."""
     drv = _get_cuda_mod()._driver()
     ctx, ctx_key, device_ordinal = _current_context_and_key(drv)
+    fallback_info: "tuple[str, int, str] | None" = None
     with _lock:
         found = _ctx_funcs.get(ctx_key)
         if found is not None:
@@ -191,38 +231,44 @@ def _load_for_current_context() -> "tuple[Any, Any] | None":
 
             if created_lib is not None:
                 _libraries[device_ordinal] = lib_entry
-        except _PtxJitFallbackError:
+        except _PtxJitFallbackError as exc:
             if created_lib is not None:
                 drv.cuLibraryUnload(created_lib)
             if owned_mod is not None:
                 drv.cuModuleUnload(owned_mod)
             _fallback_ctxs.add(ctx_key)
             _ctx_fast[ctx_key] = None
-            return None
+            fallback_info = (exc.what, exc.code, exc.name)
         except BaseException:
             if created_lib is not None:
                 drv.cuLibraryUnload(created_lib)
             if owned_mod is not None:
                 drv.cuModuleUnload(owned_mod)
             raise
+        else:
+            pair = (fn_v4, fn_bytes)
+            _ctx_funcs[ctx_key] = (ctx, fn_v4, fn_bytes, owned_mod)
+            _ctx_fast[ctx_key] = pair
+            return pair
 
-        pair = (fn_v4, fn_bytes)
-        _ctx_funcs[ctx_key] = (ctx, fn_v4, fn_bytes, owned_mod)
-        _ctx_fast[ctx_key] = pair
-        return pair
+    if fallback_info is not None:
+        _warn_fallback(*fallback_info)
+    return None
 
 
 def warm() -> None:
     """Eagerly load and ``cuFuncLoad`` the zeroing kernels in the thread's current CUDA context (outside capture).
 
-    Falls back silently to ``cuMemsetD8Async`` for this context if PTX JIT is disabled or fails with a JIT error.
+    If PTX JIT is disabled or fails with a JIT error code, emits a one-time ``RuntimeWarning`` for this context and
+    caches a fallback to ``cuMemsetD8Async``.
     """
     _load_for_current_context()
 
 
 def zero_async(dst: int, nbytes: int, stream: int) -> None:
     """Zero ``nbytes`` bytes at ``dst`` on ``stream`` using the zeroing kernel up to :data:`ZERO_KERNEL_MAX_BYTES`,
-    else ``cuMemsetD8Async`` (also used if PTX JIT is unavailable in the current context)."""
+    else ``cuMemsetD8Async`` (also used if PTX JIT is unavailable in the current context, or if ``stream`` is
+    actively capturing on an unwarmed context so module load/unload never runs during capture)."""
     if nbytes <= 0:
         return
     cuda_mod = _cuda_mod
@@ -242,7 +288,19 @@ def zero_async(dst: int, nbytes: int, stream: int) -> None:
         res_id = _drv_cuCtxGetId(_drv_null_ctx)
         if res_id[0] == _drv_ok:
             fns = _ctx_fast.get(res_id[1], _MISSING)
+    else:
+        res_ctx = drv.cuCtxGetCurrent()
+        if isinstance(res_ctx, tuple) and res_ctx[0] == _drv_ok and int(res_ctx[1]):
+            fns = _ctx_fast.get(int(res_ctx[1]), _MISSING)
     if fns is _MISSING:
+        if _is_stream_capturing(drv, stream):
+            # Never load or unload CUlibrary/CUmodule inside an active CUDA graph capture:
+            # cuLibraryUnload on a PTX JIT failure returns STREAM_CAPTURE_UNSUPPORTED and
+            # invalidates the outer capture. Fall back to cuMemsetD8Async directly without caching.
+            res = _drv_cuMemsetD8Async(_drv_CUdeviceptr(dst), 0, nbytes, _drv_CUstream(stream))
+            if res != _drv_ok_tuple and res != _drv_ok:
+                cuda_mod._check(res, "cuMemsetD8Async")
+            return
         fns = _load_for_current_context()
     if fns is None:
         res = _drv_cuMemsetD8Async(_drv_CUdeviceptr(dst), 0, nbytes, _drv_CUstream(stream))

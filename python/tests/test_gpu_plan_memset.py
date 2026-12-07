@@ -618,7 +618,7 @@ def test_small_memset_falls_back_to_cuMemsetD8Async_when_ptx_jit_disabled(tmp_pa
     cache_dir = tmp_path / "empty_jit_cache"
     cache_dir.mkdir()
     code = """
-import pathlib, tempfile
+import pathlib, tempfile, warnings
 from collections import Counter
 import torch, tilefish
 from cuda.bindings import driver as drv
@@ -628,42 +628,74 @@ from tilefish import Tensor, _cuda, _zero, f32, runtime
 def zero_buf(x: Tensor[8, 64, f32]):
     return tilefish.zeros_like(x)
 
+def node_counts(graph):
+    cu_g = drv.CUgraph(graph.raw_cuda_graph())
+    _, n = _cuda._check(drv.cuGraphGetNodes(cu_g, 0), "cuGraphGetNodes(count)")
+    nodes, _ = _cuda._check(drv.cuGraphGetNodes(cu_g, n), "cuGraphGetNodes")
+    return Counter(
+        _cuda._check(drv.cuGraphNodeGetType(nd), "cuGraphNodeGetType")[0].name.replace("CU_GRAPH_NODE_TYPE_", "")
+        for nd in nodes
+    )
+
 with tempfile.TemporaryDirectory() as tmp:
     pdir = pathlib.Path(tmp) / "p"
     p = runtime.export(zero_buf, pdir)
     runtime.clear_caches()
-    runtime.prepare(zero_buf, mode="replay", plan=pdir, pin=p.digest)
 
-    # Fallback must be recorded for this context with no cached zeroing library.
-    _ctx, ctx_key, _dev = _zero._current_context_and_key(_cuda._driver())
-    assert ctx_key in _zero._fallback_ctxs, f"expected fallback ctx, got {_zero._fallback_ctxs}"
-    assert not _zero._libraries, f"expected empty zero libraries, got {_zero._libraries}"
+    # 1. First prepare emits exactly one RuntimeWarning for this context and records fallback.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        runtime.prepare(zero_buf, mode="replay", plan=pdir, pin=p.digest)
+        zero_warns = [w for w in caught if issubclass(w.category, RuntimeWarning) and "cuMemsetD8Async" in str(w.message)]
+        assert len(zero_warns) == 1, f"expected 1 RuntimeWarning, got {zero_warns}"
+        assert "223" in str(zero_warns[0].message) or "JIT_COMPILATION_DISABLED" in str(zero_warns[0].message)
 
-    # Eager replay zeroes correctly.
-    x = torch.empty((8, 64), dtype=torch.float32, device="cuda")
-    out = torch.full((8, 64), float("nan"), dtype=torch.float32, device="cuda")
-    tilefish.run(zero_buf, x, outputs=out, mode="replay", plan=pdir, pin=p.digest)
-    torch.cuda.synchronize()
-    assert not out.any().item()
+        _ctx, ctx_key, _dev = _zero._current_context_and_key(_cuda._driver())
+        assert ctx_key in _zero._fallback_ctxs, f"expected fallback ctx, got {_zero._fallback_ctxs}"
+        assert not _zero._libraries, f"expected empty zero libraries, got {_zero._libraries}"
 
-    # CUDA graph capture falls back to a MEMSET node (0 KERNEL nodes) and zeroes on every replay.
+        # Eager replay zeroes correctly with no repeat warning.
+        x = torch.empty((8, 64), dtype=torch.float32, device="cuda")
+        out = torch.full((8, 64), float("nan"), dtype=torch.float32, device="cuda")
+        tilefish.run(zero_buf, x, outputs=out, mode="replay", plan=pdir, pin=p.digest)
+        torch.cuda.synchronize()
+        assert not out.any().item()
+        zero_warns_after = [w for w in caught if issubclass(w.category, RuntimeWarning) and "cuMemsetD8Async" in str(w.message)]
+        assert len(zero_warns_after) == 1, "must not re-warn on subsequent runs in the same context"
+
+    # 2. CUDA graph capture after prepare falls back to a MEMSET node (0 KERNEL nodes) and zeroes on replay.
     s = torch.cuda.Stream()
     g = torch.cuda.CUDAGraph(keep_graph=True)
     with torch.cuda.graph(g, stream=s):
         tilefish.run(zero_buf, x, outputs=out, mode="replay", plan=pdir, pin=p.digest)
-    cu_g = drv.CUgraph(g.raw_cuda_graph())
-    _, n = _cuda._check(drv.cuGraphGetNodes(cu_g, 0), "cuGraphGetNodes(count)")
-    nodes, _ = _cuda._check(drv.cuGraphGetNodes(cu_g, n), "cuGraphGetNodes")
-    counts = Counter(
-        _cuda._check(drv.cuGraphNodeGetType(nd), "cuGraphNodeGetType")[0].name.replace("CU_GRAPH_NODE_TYPE_", "")
-        for nd in nodes
-    )
+    counts = node_counts(g)
     assert counts["MEMSET"] == 1 and counts["KERNEL"] == 0, f"expected MEMSET fallback node, got {counts}"
     out.fill_(float("nan"))
     with torch.cuda.stream(s):
         g.replay()
     s.synchronize()
     assert not out.any().item()
+
+    # 3. First small memset on an unwarmed context INSIDE an active capture (global & thread_local)
+    #    must not invalidate the outer capture and must replay with exact sentinel boundaries.
+    for cap_mode in ("global", "thread_local"):
+        _zero.unload_all()
+        assert not _zero._fallback_ctxs and not _zero._ctx_fast and not _zero._libraries
+        buf = torch.full((4096,), 0x5A, dtype=torch.uint8, device="cuda")
+        cs = torch.cuda.Stream()
+        cg = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(cg, stream=cs, capture_error_mode=cap_mode):
+            _cuda.memset_async(int(buf.data_ptr()) + 3, 1000, int(cs.cuda_stream))
+        cc = node_counts(cg)
+        assert cc == Counter({"MEMSET": 1}), f"{cap_mode}: expected single MEMSET node, got {cc}"
+        buf.fill_(0x5A)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(cs):
+            cg.replay()
+        cs.synchronize()
+        assert (buf[:3] == 0x5A).all().item()
+        assert (buf[3:1003] == 0).all().item()
+        assert (buf[1003:] == 0x5A).all().item()
 print("NO_JIT_FALLBACK_OK")
 """
     env = dict(os.environ)

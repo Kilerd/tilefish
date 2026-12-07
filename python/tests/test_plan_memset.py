@@ -284,8 +284,10 @@ def test_ptx_jit_fallback_codes_match_rust_crate():
 
 def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(monkeypatch):
     """When PTX JIT fails with a JIT error code, Python falls back to cuMemsetD8Async, unloads any partial
-    library/module, remembers the fallback per context without retrying, and still raises on non-JIT errors."""
+    library/module, emits a one-time RuntimeWarning per context without retrying, skips loading/unloading
+    when called on an unwarmed capturing stream, and still raises on non-JIT errors."""
     import enum
+    import warnings
     from tilefish import TilefishRuntimeError, _cuda
 
     class FakeCUresult(enum.IntEnum):
@@ -294,19 +296,25 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
         CUDA_ERROR_INVALID_CONTEXT = 201
         CUDA_ERROR_NO_BINARY_FOR_GPU = 209
         CUDA_ERROR_INVALID_PTX = 218
-        CUDA_ERROR_JIT_COMPILATION_DISABLED = 221
+        CUDA_ERROR_JIT_COMPILER_NOT_FOUND = 221
         CUDA_ERROR_UNSUPPORTED_PTX_VERSION = 222
-        CUDA_ERROR_JIT_COMPILER_NOT_FOUND = 223
+        CUDA_ERROR_JIT_COMPILATION_DISABLED = 223
+
+    class FakeCaptureStatus(enum.IntEnum):
+        CU_STREAM_CAPTURE_STATUS_NONE = 0
+        CU_STREAM_CAPTURE_STATUS_ACTIVE = 1
 
     class FakeDriver:
         CUresult = FakeCUresult
+        CUstreamCaptureStatus = FakeCaptureStatus
         CUcontext = int
         CUdeviceptr = int
         CUstream = int
 
-        def __init__(self, *, fail_at: str, fail_code: FakeCUresult, use_library: bool = True):
+        def __init__(self, *, fail_at: str, fail_code: FakeCUresult, use_library: bool = True, capturing: bool = False):
             self.fail_at = fail_at
             self.fail_code = fail_code
+            self.capturing = capturing
             self.cur_ctx = 0x100
             self.cur_ctx_id = 1001
             self.load_attempts = 0
@@ -322,6 +330,14 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
             if name in ("cuLibraryLoadData", "cuLibraryGetKernel", "cuKernelGetFunction") and val is None:
                 raise AttributeError(name)
             return val
+
+        def cuStreamIsCapturing(self, stream):
+            status = (
+                FakeCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
+                if self.capturing
+                else FakeCaptureStatus.CU_STREAM_CAPTURE_STATUS_NONE
+            )
+            return (FakeCUresult.CUDA_SUCCESS, status)
 
         def cuCtxGetCurrent(self):
             return (FakeCUresult.CUDA_SUCCESS, self.cur_ctx)
@@ -408,52 +424,89 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
         _zero._cached_drv = None
 
     try:
-        # 1. JIT disabled at cuLibraryGetKernel -> unloads partial CUlibrary, caches fallback per ctx, no retries.
+        # 1. JIT disabled at cuLibraryGetKernel -> unloads partial CUlibrary, emits 1 RuntimeWarning,
+        #    caches fallback per ctx, no retries and no repeat warnings.
         reset_zero_state()
         fake = FakeDriver(fail_at="get_kernel", fail_code=FakeCUresult.CUDA_ERROR_JIT_COMPILATION_DISABLED)
         monkeypatch.setattr(_cuda, "_driver", lambda: fake)
-        _cuda.warm_zero()
-        assert fake.load_attempts == 1
-        assert fake.unloaded_libs == 1
-        assert not _zero._libraries
-        assert 1001 in _zero._fallback_ctxs
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            _cuda.warm_zero()
+            assert len(caught) == 1
+            assert issubclass(caught[0].category, RuntimeWarning)
+            assert "CUDA_ERROR_JIT_COMPILATION_DISABLED" in str(caught[0].message)
+            assert "223" in str(caught[0].message)
+            assert fake.load_attempts == 1
+            assert fake.unloaded_libs == 1
+            assert not _zero._libraries
+            assert 1001 in _zero._fallback_ctxs
 
-        _cuda.memset_async(0x4000, 512, 7)
-        _cuda.memset_async(0x4000, 4096, 7)
-        _cuda.warm_zero()
-        assert fake.load_attempts == 1, "must not retry PTX JIT in the same context"
-        assert fake.launch_calls == 0
-        assert fake.memset_calls == [(0x4000, 512, 7), (0x4000, 4096, 7)]
+            _cuda.memset_async(0x4000, 512, 7)
+            _cuda.memset_async(0x4000, 4096, 7)
+            _cuda.warm_zero()
+            assert len(caught) == 1, "must warn only once per context"
+            assert fake.load_attempts == 1, "must not retry PTX JIT in the same context"
+            assert fake.launch_calls == 0
+            assert fake.memset_calls == [(0x4000, 512, 7), (0x4000, 4096, 7)]
 
-        # Distinct context still attempts its own load.
-        fake.cur_ctx = 0x200
-        fake.cur_ctx_id = 2002
-        _cuda.memset_async(0x5000, 256, 8)
-        assert fake.load_attempts == 2
-        assert fake.unloaded_libs == 2
+            # Distinct context attempts its own load and emits its own one-time warning.
+            fake.cur_ctx = 0x200
+            fake.cur_ctx_id = 2002
+            _cuda.memset_async(0x5000, 256, 8)
+            assert len(caught) == 2
+            assert fake.load_attempts == 2
+            assert fake.unloaded_libs == 2
+            assert 2002 in _zero._fallback_ctxs
+
+        # Under -W error, fallback still succeeds (logs instead of breaking execution).
+        _zero.unload_all()
+        assert not _zero._fallback_ctxs and not _zero._ctx_fast
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            _cuda.memset_async(0x5500, 128, 8)
         assert 2002 in _zero._fallback_ctxs
+        assert fake.memset_calls[-1] == (0x5500, 128, 8)
 
         # unload_all clears negative cache cleanly.
         _zero.unload_all()
         assert not _zero._fallback_ctxs and not _zero._ctx_fast
 
-        # 2. JIT disabled at cuFuncLoad (CUlibrary path) -> unloads partial CUlibrary, falls back cleanly.
+        # 2. Unwarmed capturing stream -> skips load/unload completely and emits cuMemsetD8Async directly
+        #    so outer capture is never invalidated and the context cache is untouched.
+        reset_zero_state()
+        fake_cap = FakeDriver(
+            fail_at="get_kernel", fail_code=FakeCUresult.CUDA_ERROR_JIT_COMPILATION_DISABLED, capturing=True
+        )
+        monkeypatch.setattr(_cuda, "_driver", lambda: fake_cap)
+        with warnings.catch_warnings(record=True) as cap_warns:
+            warnings.simplefilter("always")
+            _cuda.memset_async(0x5800, 1000, 12)
+        assert cap_warns == []
+        assert fake_cap.load_attempts == 0 and fake_cap.unloaded_libs == 0
+        assert fake_cap.memset_calls == [(0x5800, 1000, 12)]
+        assert not _zero._fallback_ctxs and not _zero._ctx_fast
+
+        # 3. JIT disabled at cuFuncLoad (CUlibrary path) -> unloads partial CUlibrary, falls back cleanly.
         reset_zero_state()
         fake_fl = FakeDriver(fail_at="func_load", fail_code=FakeCUresult.CUDA_ERROR_UNSUPPORTED_PTX_VERSION)
         monkeypatch.setattr(_cuda, "_driver", lambda: fake_fl)
-        _cuda.memset_async(0x6000, 128, 9)
+        with pytest.warns(RuntimeWarning, match="222"):
+            _cuda.memset_async(0x6000, 128, 9)
         assert fake_fl.load_attempts == 1 and fake_fl.unloaded_libs == 1
         assert fake_fl.memset_calls == [(0x6000, 128, 9)]
 
-        # 3. JIT disabled on legacy CUmodule path -> unloads partial CUmodule, falls back cleanly.
+        # 4. JIT disabled on legacy CUmodule path -> unloads partial CUmodule, falls back cleanly.
         reset_zero_state()
-        fake_mod = FakeDriver(fail_at="func_load", fail_code=FakeCUresult.CUDA_ERROR_JIT_COMPILATION_DISABLED, use_library=False)
+        fake_mod = FakeDriver(
+            fail_at="func_load", fail_code=FakeCUresult.CUDA_ERROR_JIT_COMPILATION_DISABLED, use_library=False
+        )
         monkeypatch.setattr(_cuda, "_driver", lambda: fake_mod)
-        _cuda.memset_async(0x7000, 64, 10)
+        with pytest.warns(RuntimeWarning, match="223"):
+            _cuda.memset_async(0x7000, 64, 10)
         assert fake_mod.load_attempts == 1 and fake_mod.unloaded_mods == 1
         assert fake_mod.memset_calls == [(0x7000, 64, 10)]
 
-        # 4. Non-JIT error (OOM / INVALID_CONTEXT) MUST propagate and MUST NOT be cached as fallback.
+        # 5. Non-JIT error (OOM / INVALID_CONTEXT) MUST propagate and MUST NOT be cached as fallback.
         for fatal in (FakeCUresult.CUDA_ERROR_OUT_OF_MEMORY, FakeCUresult.CUDA_ERROR_INVALID_CONTEXT):
             reset_zero_state()
             fake_err = FakeDriver(fail_at="get_kernel", fail_code=fatal)

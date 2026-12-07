@@ -299,6 +299,10 @@ overhead). Loading the embedded PTX uses the CUDA driver's PTX JIT compiler; if 
 cold JIT cache, returning `CUDA_ERROR_JIT_COMPILATION_DISABLED`, `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`, `CUDA_ERROR_NO_BINARY_FOR_GPU`, `CUDA_ERROR_INVALID_PTX`, or
 `CUDA_ERROR_JIT_COMPILER_NOT_FOUND`), both hosts record the fallback for that context (without retrying JIT on every launch or instantiation) and fall back to
 `cuMemsetD8Async` (a memset node in a captured graph), while still propagating all other driver errors (such as `CUDA_ERROR_INVALID_CONTEXT` or `CUDA_ERROR_OUT_OF_MEMORY`).
+On the first fallback in a context, Python emits a one-time `RuntimeWarning` naming the driver call and status code (logged to `tilefish.zero` if warning filters turn warnings
+into exceptions); the Rust crate has no logging dependency, and callers can observe fallback programmatically via `ZeroKernels::try_load(&ctx)?` returning `Ok(None)`. If a
+small memset is invoked on an unwarmed context while its stream is actively capturing a CUDA graph, Python emits `cuMemsetD8Async` directly without loading or unloading any
+library during capture (and without poisoning the context cache).
 Buffers larger than 1 MiB always use `cuMemsetD8Async` (a memset node in a captured graph). The plan document, manifest, and lock files are unchanged; every replay zeroes again.
 
 **Where they come from.** `tilefish.zeros_like(x, dtype=None)` in a graph body: a new tensor of the shape of `x` (nothing of `x` is read) and its dtype or `dtype`,
