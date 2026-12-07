@@ -11,11 +11,12 @@ import json
 import gpu_kernels_plans as k
 import plan_fakes
 import pytest
+from conftest import REPO_ROOT
 from fake_torch import FakeTensor
 from test_planrun import ARENA, FakeBackend, FakeProvider
 
 import tilefish
-from tilefish import Dim, InOut, Tensor, TilefishManifestError, TilefishTypeError, _plan, bf16, f32, i32
+from tilefish import Dim, InOut, Tensor, TilefishManifestError, TilefishTypeError, _native, _plan, _zero, bf16, f32, i32
 from tilefish._planrun import PlanRunner
 
 Rb = Dim("Rb", buckets=[8, 24])
@@ -204,3 +205,68 @@ def test_a_memset_in_one_bucket_only_is_refused():
     doc["buckets"][1]["steps"].insert(1, {"kind": "memset", "args": [{"name": "dst", "binding": "t0"}]})
     with pytest.raises(TilefishManifestError, match="every bucket must have the same number of steps"):
         _plan.validate_doc(doc, made=True)
+
+
+# -- embedded zeroing kernel parity between Python and Rust hosts (no GPU needed) ----------------------------------------------------------
+
+
+def test_zero_ptx_matches_rust_crate():
+    """The embedded zeroing PTX is identical character for character in Python and Rust."""
+    rust_ptx = (REPO_ROOT / "crates" / "tilefish" / "src" / "zero.ptx").read_text()
+    assert _zero.ZERO_PTX == rust_ptx
+    assert ".version 7.0" in _zero.ZERO_PTX
+    assert ".target sm_70" in _zero.ZERO_PTX
+    assert ".visible .entry tilefish_zero_v4(" in _zero.ZERO_PTX
+    assert ".visible .entry tilefish_zero_bytes(" in _zero.ZERO_PTX
+
+
+def test_zero_threshold_and_launch_geometry_match_rust():
+    """Threshold constant and (mode, grid_x, block_x, count) launch geometry match Rust exactly."""
+    assert _zero.ZERO_KERNEL_MAX_BYTES == _native.ZERO_KERNEL_MAX_BYTES == (1 << 20)
+    limit = _zero.ZERO_KERNEL_MAX_BYTES
+    addrs = [0, 0x1000, 0x1001, 0x1002, 0x1004, 0x1007, 0x1008, 0x100F, (1 << 40) + 0x100, (1 << 40) + 0x103]
+    sizes = [
+        0, 1, 2, 3, 4, 7, 15, 16, 17, 31, 32, 33, 64, 512, 528, 4096, 4097, 4112,
+        65536, limit - 16, limit - 1, limit, limit + 1, limit + 16, 4 * limit,
+    ]
+    for dst in addrs:
+        for nbytes in sizes:
+            py_plan = _zero.plan_zero(dst, nbytes)
+            rs_plan = _native.plan_zero(dst, nbytes)
+            assert py_plan == rs_plan, f"mismatch at dst={dst:#x}, nbytes={nbytes}: py={py_plan} rs={rs_plan}"
+            mode, grid_x, block_x, count = py_plan
+            if nbytes == 0:
+                assert mode == "noop"
+            elif nbytes > limit:
+                assert mode == "memset" and count == nbytes
+            else:
+                expected_mode = "v4" if ((dst | nbytes) & 15) == 0 else "bytes"
+                assert mode == expected_mode
+                assert 1 <= grid_x <= _zero.ZERO_MAX_BLOCKS
+                assert 32 <= block_x <= _zero.ZERO_MAX_THREADS and block_x % 32 == 0
+
+
+def test_plan_runner_warms_memset_only_for_small_buffers():
+    """PlanRunner._build calls Backend.warm_memset iff a memset step is <= ZERO_KERNEL_MAX_BYTES."""
+
+    class CountingBackend(Backend):
+        def __init__(self):
+            super().__init__()
+            self.warm_memset_calls = []
+
+        def warm_memset(self, index):
+            self.warm_memset_calls.append(index)
+
+    small_plan = tilefish.plan(zeroed_scratch)
+    be_small = CountingBackend()
+    PlanRunner(small_plan, FakeProvider(), be_small).prepare(0)
+    assert len(be_small.warm_memset_calls) == len(small_plan.buckets())
+
+    @tilefish.graph
+    def large_zero(x: Tensor[512, 1024, f32]):
+        return tilefish.zeros_like(x)  # 512 * 1024 * 4 = 2 MiB > 1 MiB threshold
+
+    large_plan = tilefish.plan(large_zero)
+    be_large = CountingBackend()
+    PlanRunner(large_plan, FakeProvider(), be_large).prepare(0)
+    assert be_large.warm_memset_calls == []

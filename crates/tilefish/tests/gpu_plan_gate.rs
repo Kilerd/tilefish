@@ -1899,3 +1899,228 @@ fn two_lanes_of_the_carried_set_each_on_its_own_arena_from_two_threads_give_pyth
         rounds * calls.len()
     );
 }
+
+#[test]
+fn zero_kernels_handle_unaligned_sentinels_graph_nodes_and_green_context_sharing() {
+    use cudarc::driver::DevicePtrMut;
+    use tilefish::{GreenContext, ZERO_KERNEL_MAX_BYTES, ZeroKernels};
+
+    let gpu = Gpu::new();
+    let zk = ZeroKernels::load(&gpu.ctx).expect("load zero kernels");
+
+    // 1. Sentinel sweep across aligned v4, arbitrary-alignment byte path, 1 MiB ceiling, and > 1 MiB fallback.
+    let sentinel = 0xA5u8;
+    let total = ZERO_KERNEL_MAX_BYTES + 4096;
+    let mut buf = gpu.stream.alloc_zeros::<u8>(total).unwrap();
+    let cases: &[(usize, usize)] = &[
+        (0, 0),
+        (0, 1),
+        (1, 1),
+        (3, 17),
+        (7, 33),
+        (0, 512),
+        (4, 512),
+        (15, 4097),
+        (0, ZERO_KERNEL_MAX_BYTES),
+        (1, ZERO_KERNEL_MAX_BYTES - 1),
+        (0, ZERO_KERNEL_MAX_BYTES + 16),
+    ];
+    for &(off, n) in cases {
+        let guard_lo = 64 + off;
+        let span = guard_lo + n + 64;
+        let fill = vec![sentinel; span];
+        gpu.stream.memcpy_htod(&fill, &mut buf.slice_mut(..span)).unwrap();
+        {
+            let (base, _g) = buf.device_ptr_mut(&gpu.stream);
+            // SAFETY: `[base + guard_lo, base + guard_lo + n)` lies within `buf`, owned on `gpu.stream`.
+            unsafe { zk.launch_raw(gpu.stream.cu_stream(), base + guard_lo as u64, n) }.unwrap();
+        }
+        let host = gpu.stream.clone_dtoh(&buf.slice(..span)).unwrap();
+        assert!(host[..guard_lo].iter().all(|&b| b == sentinel), "underflow off={off} n={n}");
+        assert!(host[guard_lo..guard_lo + n].iter().all(|&b| b == 0), "unzeroed off={off} n={n}");
+        assert!(host[guard_lo + n..].iter().all(|&b| b == sentinel), "overflow off={off} n={n}");
+    }
+
+    // 2. CUDA graph node type: KERNEL for <= 1 MiB, MEMSET for > 1 MiB.
+    for &(n, expect_type) in &[
+        (512usize, sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL),
+        (ZERO_KERNEL_MAX_BYTES, sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL),
+        (ZERO_KERNEL_MAX_BYTES + 16, sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEMSET),
+    ] {
+        let cap_stream = gpu.ctx.new_stream().unwrap();
+        let (base, _g) = buf.device_ptr_mut(&cap_stream);
+        gpu.ctx.bind_to_thread().unwrap();
+        let raw_s = cap_stream.cu_stream();
+        // SAFETY: capturing one zero launch on a dedicated non-blocking stream of `gpu.ctx`.
+        unsafe {
+            sys::cuStreamBeginCapture_v2(raw_s, sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                .result()
+                .unwrap();
+            zk.launch_raw(raw_s, base, n).unwrap();
+            let mut graph: sys::CUgraph = std::ptr::null_mut();
+            sys::cuStreamEndCapture(raw_s, &mut graph).result().unwrap();
+            let mut count: usize = 0;
+            sys::cuGraphGetNodes(graph, std::ptr::null_mut(), &mut count).result().unwrap();
+            assert_eq!(count, 1, "expected 1 captured node for n={n}");
+            let mut nodes = vec![std::ptr::null_mut(); count];
+            sys::cuGraphGetNodes(graph, nodes.as_mut_ptr(), &mut count).result().unwrap();
+            let mut ntype = sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
+            sys::cuGraphNodeGetType(nodes[0], &mut ntype).result().unwrap();
+            sys::cuGraphDestroy(graph).result().unwrap();
+            assert_eq!(ntype, expect_type, "node type mismatch for n={n}");
+        }
+    }
+
+    // 3. Same-device GreenContext shares the underlying CUlibrary with the primary context.
+    if let Ok((gctx, _rem)) = GreenContext::split_with_remainder(0, 8) {
+        {
+            let zk_green = ZeroKernels::load(gctx.context()).expect("load zero kernels in green context");
+            assert!(zk.shares_library(&zk_green), "primary and green contexts must share one CUlibrary");
+            let gstream = gctx.new_stream().unwrap();
+            let mut gbuf = gstream.alloc_zeros::<u8>(1024).unwrap();
+            let fill = vec![sentinel; 1024];
+            gstream.memcpy_htod(&fill, &mut gbuf).unwrap();
+            {
+                let (base, _g) = gbuf.device_ptr_mut(&gstream);
+                // SAFETY: `[base + 3, base + 512)` lies inside `gbuf`, owned on `gstream`.
+                unsafe { zk_green.launch_raw(gstream.cu_stream(), base + 3, 509) }.unwrap();
+            }
+            let host = gstream.clone_dtoh(&gbuf).unwrap();
+            assert!(host[..3].iter().all(|&b| b == sentinel));
+            assert!(host[3..512].iter().all(|&b| b == 0));
+            assert!(host[512..].iter().all(|&b| b == sentinel));
+        }
+        // Dropping `zk_green`, `gstream`, and `gbuf` must release all refs so `try_destroy` succeeds cleanly.
+        gctx.try_destroy().expect("zero kernels released green context refs").expect("cuGreenCtxDestroy");
+    }
+
+    // 4. On sm_90+: upstream PDL -> ZeroKernels keeps a DEFAULT edge, while ZeroKernels (<= 1 MiB) -> downstream PDL
+    //    forms a PROGRAMMATIC edge, and large (> 1 MiB) cuMemsetD8Async -> downstream PDL stays DEFAULT.
+    let major = gpu
+        .ctx
+        .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+        .unwrap();
+    if major >= 9 {
+        const PDL_PTX: &str = "\
+.version 8.0
+.target sm_90
+.address_size 64
+.visible .entry tilefish_test_pdl_add7(.param .u64 p_in, .param .u64 p_out) {
+    .reg .b32 %r<3>;
+    .reg .b64 %rd<5>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    cvta.to.global.u64 %rd1, %rd1;
+    cvta.to.global.u64 %rd2, %rd2;
+    griddepcontrol.wait;
+    mov.u32 %r1, %tid.x;
+    cvt.u64.u32 %rd3, %r1;
+    shl.b64 %rd3, %rd3, 2;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.u32 %r2, [%rd4];
+    add.u32 %r2, %r2, 7;
+    add.u64 %rd4, %rd2, %rd3;
+    st.global.u32 [%rd4], %r2;
+    ret;
+}
+";
+        let pdl_mod = gpu.ctx.load_module(cudarc::nvrtc::Ptx::from_src(PDL_PTX)).unwrap();
+        let pdl_fn = pdl_mod.load_function("tilefish_test_pdl_add7").unwrap();
+        gpu.ctx.bind_to_thread().unwrap();
+        // SAFETY: eager `cuFuncLoad` outside capture so LAZY loading does not fire during stream capture.
+        unsafe { sys::cuFuncLoad(pdl_fn.cu_function()).result().unwrap() };
+
+        let launch_pdl = |raw_s: sys::CUstream, p_in: u64, p_out: u64| {
+            let mut a0 = p_in;
+            let mut a1 = p_out;
+            let mut params: [*mut std::ffi::c_void; 2] = [(&raw mut a0).cast(), (&raw mut a1).cast()];
+            let mut attr = sys::CUlaunchAttribute {
+                id: sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+                pad: [0; 4],
+                value: sys::CUlaunchAttributeValue { programmaticStreamSerializationAllowed: 1 },
+            };
+            let cfg = sys::CUlaunchConfig {
+                gridDimX: 1,
+                gridDimY: 1,
+                gridDimZ: 1,
+                blockDimX: 32,
+                blockDimY: 1,
+                blockDimZ: 1,
+                sharedMemBytes: 0,
+                hStream: raw_s,
+                attrs: &raw mut attr,
+                numAttrs: 1,
+            };
+            // SAFETY: `pdl_fn` is loaded in `gpu.ctx`, `raw_s` belongs to `gpu.ctx`, and `[p_in, p_out]` are valid buffers.
+            unsafe { sys::cuLaunchKernelEx(&raw const cfg, pdl_fn.cu_function(), params.as_mut_ptr(), std::ptr::null_mut()) }
+                .result()
+                .unwrap();
+        };
+
+        let capture_single_edge = |f: &dyn Fn(sys::CUstream)| -> sys::CUgraphEdgeData {
+            let cap_stream = gpu.ctx.new_stream().unwrap();
+            gpu.ctx.bind_to_thread().unwrap();
+            let raw_s = cap_stream.cu_stream();
+            // SAFETY: thread-local stream capture on a dedicated stream of `gpu.ctx`.
+            unsafe {
+                sys::cuStreamBeginCapture_v2(raw_s, sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                    .result()
+                    .unwrap();
+                f(raw_s);
+                let mut graph: sys::CUgraph = std::ptr::null_mut();
+                sys::cuStreamEndCapture(raw_s, &mut graph).result().unwrap();
+                let mut num_edges: usize = 0;
+                sys::cuGraphGetEdges_v2(
+                    graph,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut num_edges,
+                )
+                .result()
+                .unwrap();
+                assert_eq!(num_edges, 1, "expected 1 edge between two sequential launches");
+                let mut from = vec![std::ptr::null_mut(); num_edges];
+                let mut to = vec![std::ptr::null_mut(); num_edges];
+                let mut edata = vec![
+                    sys::CUgraphEdgeData { from_port: 0, to_port: 0, type_: 0, reserved: [0; 5] };
+                    num_edges
+                ];
+                sys::cuGraphGetEdges_v2(graph, from.as_mut_ptr(), to.as_mut_ptr(), edata.as_mut_ptr(), &mut num_edges)
+                    .result()
+                    .unwrap();
+                sys::cuGraphDestroy(graph).result().unwrap();
+                edata[0]
+            }
+        };
+
+        let mut pdl_out = gpu.stream.alloc_zeros::<u8>(512).unwrap();
+        let (base_in, _g1) = buf.device_ptr_mut(&gpu.stream);
+        let (base_out, _g2) = pdl_out.device_ptr_mut(&gpu.stream);
+
+        let e_up = capture_single_edge(&|s| {
+            launch_pdl(s, base_in, base_out);
+            // SAFETY: `[base_in, base_in + 512)` lies in `buf`.
+            unsafe { zk.launch_raw(s, base_in, 512) }.unwrap();
+        });
+        assert_eq!(e_up.type_, sys::CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_DEFAULT as u8);
+        assert_eq!(e_up.from_port, sys::CU_GRAPH_KERNEL_NODE_PORT_DEFAULT as u8);
+        assert_eq!(e_up.to_port, sys::CU_GRAPH_KERNEL_NODE_PORT_DEFAULT as u8);
+
+        let e_down_small = capture_single_edge(&|s| {
+            // SAFETY: `[base_in, base_in + 512)` lies in `buf`.
+            unsafe { zk.launch_raw(s, base_in, 512) }.unwrap();
+            launch_pdl(s, base_in, base_out);
+        });
+        assert_eq!(e_down_small.type_, sys::CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC as u8);
+        assert_eq!(e_down_small.from_port, sys::CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC as u8);
+        assert_eq!(e_down_small.to_port, sys::CU_GRAPH_KERNEL_NODE_PORT_DEFAULT as u8);
+
+        let e_down_large = capture_single_edge(&|s| {
+            // SAFETY: `[base_in, base_in + ZERO_KERNEL_MAX_BYTES + 16)` lies in `buf`.
+            unsafe { zk.launch_raw(s, base_in, ZERO_KERNEL_MAX_BYTES + 16) }.unwrap();
+            launch_pdl(s, base_in, base_out);
+        });
+        assert_eq!(e_down_large.type_, sys::CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_DEFAULT as u8);
+    }
+}

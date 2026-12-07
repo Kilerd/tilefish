@@ -182,7 +182,7 @@ kind 为 `"copy"` 的步骤是 `{"kind": "copy", "args": [{"name": "src", ...}, 
 
 kind 为 `"memset"` 的步骤是 `{"kind": "memset", "args": [{"name": "dst", ...}]}`：恰好这两个字段（没有 `entry`：它不启动任何二进制文件；没有 `workspace`），恰好一个参数，名为 `dst`，是一个缓冲区，可选地带它的一个视图，与任何参数一样。在每个 bucket 中，`dst` 是 **稠密** 的（整个缓冲区，或者其大小不为 1 的轴具有行主序步长的视图：从视图的 `offset` 开始的一段连续元素），并且是步骤可以写的缓冲区（`intermediate`、`output`、`inout`、`carried`）。它写 `dst`（第 7.3 节），并像任何参数一样计入其缓冲区的存活区间（第 8 节）。
 
-**host 做什么。** memset 是在 plan 的 stream 上、在步骤序列中它所在的位置执行的 `cuMemsetD8Async(address(dst) + dst.offset * itemsize, 0, count * itemsize)`：这段区域的每个字节都为零（浮点数为 `+0.0`，整数为 `0`）。正在被 capture 的 stream 把它记录为一个 memset 节点，所以带 memset 步骤的 plan 照常可以 capture 进 CUDA graph，并且每次 replay 都会重新置零。
+**host 做什么。** 在 plan 的 stream 上、在步骤序列中它所在的位置，host 将从 `address(dst) + dst.offset * itemsize` 起的 `count * itemsize` 字节清零：这段区域的每个字节都为零（浮点数为 `+0.0`，整数为 `0`）。对于不超过 1 MiB（`ZERO_KERNEL_MAX_BYTES = 1_048_576`，eager 与 CUDA graph 捕获统一阈值）的缓冲区，Python 和 Rust 两个 host 均通过普通 `cuLaunchKernel` 启动内嵌 PTX 清零 kernel（不启用 programmatic dependent launch，从而上游步骤到清零步骤保持 `DEFAULT` 依赖边，绝不在复用 arena 上抢跑；在捕获的 CUDA graph 中为 kernel 节点，避免小 buffer 的 compute↔memset 切换开销）。超过 1 MiB 的缓冲区继续使用 `cuMemsetD8Async`（在捕获图中为 memset 节点）。plan 文档、manifest 和 lock 文件字节均不变；每次 replay 都会重新置零。
 
 **它们从哪里来。** graph 函数体中的 `tilefish.zeros_like(x, dtype=None)`：一个形状与 `x` 相同（不读取 `x` 的任何内容）、dtype 为 `x` 的 dtype 或 `dtype` 的新张量，全为零，之后原地调用可以更新它（一个累加器），graph 也可以返回它（此时 memset 写的是调用方的输出缓冲区）。对 `InOut`（或 `carried`）参数的 `param[...] = tilefish.zeros_like(param)` 是对该缓冲区的一次 memset：当之后没有任何东西再读取这个置零后的值时，memset 直接写它，没有中间张量也没有复制。kernel 函数体中没有 memset（在那里 `zeros_like` 被拒绝）。该步骤是增量的：没有 memset 步骤的 plan 与以往完全相同，包括 digest；早于 memset 步骤的读取方（已发布的 crate 0.0.4、tilefish 0.0.6）拒绝带有 memset 步骤的 plan。
 
@@ -212,7 +212,7 @@ host 可以按 bucket 缓存第 1 至 3 步中不依赖地址的一切（维度�
 
 ## 10. CUDA graph
 
-plan 在执行期间不做任何 stream capture 所禁止的事：不分配（GEMM 的 workspace、中间张量和设备标量都在 arena 中），不同步 host（arena 的顺序事件在 stream 上被等待和记录，作为事件节点：第 7 项），除了设备标量的复制之外没有 host 对设备内存的写入，不加载模块，不创建句柄，每次启动都在同一个 stream 上（copy 步骤是一个 memcpy 节点，memset 步骤是一个 memset 节点）。因此 **plan 可以按每个 bucket 一次、在固定地址上被 capture，并且该 graph 的 replay 逐字节一致**（Python 门禁：`test_gpu_plan.py`，与未被 capture 的 replay 以及逐算子 eager 执行逐字节一致，capture 内 0 次分配）。
+plan 在执行期间不做任何 stream capture 所禁止的事：不分配（GEMM 的 workspace、中间张量和设备标量都在 arena 中），不同步 host（arena 的顺序事件在 stream 上被等待和记录，作为事件节点：第 7 项），除了设备标量的复制之外没有 host 对设备内存的写入，不加载模块，不创建句柄，每次启动都在同一个 stream 上（copy 步骤是一个 memcpy 节点；不超过 1 MiB 的 memset 步骤是不带 PDL 的 kernel 节点，超过 1 MiB 为 memset 节点）。因此 **plan 可以按每个 bucket 一次、在固定地址上被 capture，并且该 graph 的 replay 逐字节一致**（Python 门禁：`test_gpu_plan.py`，与未被 capture 的 replay 以及逐算子 eager 执行逐字节一致，capture 内 0 次分配）。
 
 plan 被 capture 进两种 graph 之一。**host 拥有的 graph**（Python：`tilefish.capture`，返回一个 `CapturedPlan`；Rust：`PlanRun::capture`，一个 `CapturedPlan`）只持有各步骤的启动，别无其他，并且只通过 host 的 replay 来回放，host 的 replay 完全像一次执行那样为它排序（第 9 节第 1 步：在持有 arena 的锁时，stream 等待顺序，从所设置的值写入设备标量，启动 graph，之后记录顺序），所以它的 replay 与该 plan 的每次执行和每次其他 replay 一起排序，无论来自哪个线程、在哪个 stream 上。**调用方拥有的 graph**（Python：在调用方的 `torch.cuda.graph(...)` 中调用 `tilefish.run`）由持有它的人回放，不持有 host 的任何锁：第 7 项说明了它的事件节点为什么排序、不为什么排序。必须满足的条件：
 

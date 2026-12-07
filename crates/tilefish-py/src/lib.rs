@@ -33,6 +33,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(json_elf::validate_library_entry, m)?)?;
     m.add_function(wrap_pyfunction!(json_elf::swizzle_scales_128x4, m)?)?;
     m.add_function(wrap_pyfunction!(json_elf::unswizzle_scales_128x4, m)?)?;
+    m.add_function(wrap_pyfunction!(json_elf::plan_zero, m)?)?;
+    m.add("ZERO_KERNEL_MAX_BYTES", tilefish::ZERO_KERNEL_MAX_BYTES)?;
 
     // Phase 2: CUDA context & library queries
     m.add_function(wrap_pyfunction!(context::driver_available, m)?)?;

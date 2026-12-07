@@ -537,29 +537,31 @@ def unload_all() -> None:
     made current for the call), and a failure to synchronize (a stream of it is being captured, the context is broken) raises before anything is
     unloaded or forgotten. Nothing is imported or synchronized when no module is loaded.
     """
+    from . import _zero
+
     with _lock:
         loaded = list(_loaded.items())
-    if not loaded:
-        return
-    drv = _driver()
-    contexts: "dict[int, Any]" = {}
-    for _, k in loaded:
-        contexts.setdefault(int(k.context), k.context)
-    for ctx in contexts.values():
-        _check(drv.cuCtxPushCurrent(ctx), "cuCtxPushCurrent")
-        try:
-            _check(drv.cuCtxSynchronize(), "cuCtxSynchronize")  # every launch from these modules, on every stream of the context, has finished
-        finally:
-            drv.cuCtxPopCurrent()
-    with _lock:
-        for key, k in loaded:
-            if _loaded.get(key) is k:
-                del _loaded[key]
-            _check(drv.cuCtxPushCurrent(k.context), "cuCtxPushCurrent")  # a module is unloaded from its own context
+    if loaded:
+        drv = _driver()
+        contexts: "dict[int, Any]" = {}
+        for _, k in loaded:
+            contexts.setdefault(int(k.context), k.context)
+        for ctx in contexts.values():
+            _check(drv.cuCtxPushCurrent(ctx), "cuCtxPushCurrent")
             try:
-                drv.cuModuleUnload(k.module)
+                _check(drv.cuCtxSynchronize(), "cuCtxSynchronize")  # every launch from these modules, on every stream of the context, has finished
             finally:
                 drv.cuCtxPopCurrent()
+        with _lock:
+            for key, k in loaded:
+                if _loaded.get(key) is k:
+                    del _loaded[key]
+                _check(drv.cuCtxPushCurrent(k.context), "cuCtxPushCurrent")  # a module is unloaded from its own context
+                try:
+                    drv.cuModuleUnload(k.module)
+                finally:
+                    drv.cuCtxPopCurrent()
+    _zero.unload_all()
 
 
 # -- the events that order the runs of a launch plan on one arena (tilefish._planrun) ---------------------------------------------------
@@ -627,11 +629,20 @@ def copy_async(dst: int, src: int, nbytes: int, stream: int) -> None:
     _check(drv.cuMemcpyDtoDAsync(drv.CUdeviceptr(dst), drv.CUdeviceptr(src), nbytes, drv.CUstream(stream)), "cuMemcpyDtoDAsync")
 
 
+def warm_zero() -> None:
+    """Eagerly load and ``cuFuncLoad`` the embedded zeroing kernels for the thread's current CUDA context."""
+    from . import _zero
+
+    _zero.warm()
+
+
 def memset_async(dst: int, nbytes: int, stream: int) -> None:
-    """Set ``nbytes`` bytes of device memory at ``dst`` to zero on ``stream`` (``cuMemsetD8Async``: stream-ordered, and a memset node of the graph when
-    the stream is being captured). The memset step of a launch plan."""
-    drv = _driver()
-    _check(drv.cuMemsetD8Async(drv.CUdeviceptr(dst), 0, nbytes, drv.CUstream(stream)), "cuMemsetD8Async")
+    """Set ``nbytes`` bytes of device memory at ``dst`` to zero on ``stream``: launches the embedded zeroing kernel
+    (a kernel node in a captured graph, without PDL) when ``0 < nbytes <= _zero.ZERO_KERNEL_MAX_BYTES``, and falls
+    back to ``cuMemsetD8Async`` (a memset node) for larger buffers. The memset step of a launch plan."""
+    from . import _zero
+
+    _zero.zero_async(dst, nbytes, stream)
 
 
 def synchronize_stream(stream: int) -> None:

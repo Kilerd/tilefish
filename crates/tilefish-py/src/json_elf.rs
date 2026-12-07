@@ -221,3 +221,15 @@ pub(crate) fn unswizzle_scales_128x4<'py>(
     let out = tilefish::unswizzle_scales_128x4(swizzled, rows, k_blocks).map_err(|e| crate::error::to_py_err(py, e))?;
     Ok(PyBytes::new(py, &out))
 }
+
+/// Compute Rust's zeroing dispatch and launch geometry `(mode, grid_x, block_x, count)` for parity tests.
+#[pyfunction]
+pub(crate) fn plan_zero(dst: u64, nbytes: usize) -> (&'static str, u32, u32, u64) {
+    match tilefish::plan_zero(dst, nbytes) {
+        tilefish::ZeroDispatch::Noop => ("noop", 0, 0, 0),
+        tilefish::ZeroDispatch::Memset => ("memset", 0, 0, nbytes as u64),
+        tilefish::ZeroDispatch::Kernel { use_v4, grid_x, block_x, count } => {
+            (if use_v4 { "v4" } else { "bytes" }, grid_x, block_x, count)
+        }
+    }
+}

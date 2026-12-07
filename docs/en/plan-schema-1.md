@@ -291,9 +291,12 @@ and exactly one argument, named `dst`, a buffer and optionally a view of it, as 
 axes of a size other than 1 have the row-major strides: one run of elements from the view's `offset`) and is a buffer a step may write (`intermediate`, `output`,
 `inout`, `carried`). It writes `dst` (section 7.3), and counts in the live range of its buffer like any argument (section 8).
 
-**What a host does.** The memset is `cuMemsetD8Async(address(dst) + dst.offset * itemsize, 0, count * itemsize)` on the plan's stream, in its place among the steps:
-every byte of the run is zero (`+0.0` for a float, `0` for an integer). A stream that is being captured records it as a memset node, so a plan with memset steps
-captures in a CUDA graph as before, and every replay zeroes again.
+**What a host does.** On the plan's stream, in its place among the steps, the host zeroes `count * itemsize` bytes starting at `address(dst) + dst.offset * itemsize`:
+every byte of the run is zero (`+0.0` for a float, `0` for an integer). For buffers up to 1 MiB (`ZERO_KERNEL_MAX_BYTES = 1_048_576`, in both eager execution and CUDA graph
+capture), both Python and Rust hosts launch an embedded PTX zeroing kernel via plain `cuLaunchKernel` (never programmatic dependent launch, so an upstream kernel to a zeroing
+step keeps a `DEFAULT` dependency edge and never overlaps an arena reuse boundary; in a captured graph it is a kernel node, avoiding small-buffer compute-to-memset transition
+overhead). Buffers larger than 1 MiB continue to use `cuMemsetD8Async` (a memset node in a captured graph). The plan document, manifest, and lock files are unchanged; every
+replay zeroes again.
 
 **Where they come from.** `tilefish.zeros_like(x, dtype=None)` in a graph body: a new tensor of the shape of `x` (nothing of `x` is read) and its dtype or `dtype`,
 all zero, which an in-place call may then update (an accumulator) or the graph may return (the memset then writes the caller's output buffer). `param[...] =
@@ -408,7 +411,7 @@ its own launches it from the manifest the plan pins (`LaunchPlan::manifest().ker
 
 A plan does nothing during execution that a stream capture forbids: no allocation (the workspace of a GEMM, the intermediates and the device scalars are in the arena), no synchronization of
 the host (the order event of the arena is waited for and recorded on the stream, as event nodes: item 7), no host write to device memory but the copy of a device scalar, no module loading, no
-handle creation, every launch on one stream (a copy step is a memcpy node, a memset step a memset node). So **a plan can be captured once per bucket, at fixed addresses, and the
+handle creation, every launch on one stream (a copy step is a memcpy node; a memset step up to 1 MiB is a kernel node launched without PDL, and above 1 MiB is a memset node). So **a plan can be captured once per bucket, at fixed addresses, and the
 graph replays byte-identically** (Python gate: `test_gpu_plan.py`, byte-identical to the uncaptured replay and to per-op eager execution, with 0 allocations inside the capture).
 
 A plan is captured in one of two kinds of graph. **A graph the host owns** (Python: `tilefish.capture`, which returns a `CapturedPlan`; Rust: `PlanRun::capture`, a `CapturedPlan`) holds

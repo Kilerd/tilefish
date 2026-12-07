@@ -2,9 +2,16 @@
 
 ``gpu_kernels_plans.zero_and_add`` zeroes the buffer of its returned accumulator and updates it in place twice (``(0 + x) + x``), zeroes the caller's
 ``InOut`` tensor before it updates it (one memset of its bytes), and returns an ``i32`` tensor of zeros. The caller's tensors are filled with NaN or
-garbage first, so a missing memset shows. Plan replay, plan jit and the reference mode give the same bytes; the memsets capture as memset nodes, in a
-graph of the plan's own and in a ``torch.cuda.graph``, whose replays zero again.
+garbage first, so a missing memset shows. Plan replay, plan jit and the reference mode give the same bytes; small memsets (up to
+``ZERO_KERNEL_MAX_BYTES``, 1 MiB) launch the embedded zeroing kernel (captured as kernel nodes), while buffers larger than 1 MiB use
+``cuMemsetD8Async`` (captured as memset nodes).
 """
+
+import ctypes
+import os
+import subprocess
+import sys
+from collections import Counter
 
 import pytest
 
@@ -12,15 +19,26 @@ pytestmark = pytest.mark.gpu
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
-pytest.importorskip("cuda.bindings.driver")
+drv = pytest.importorskip("cuda.bindings.driver")
 
 import gpu_kernels_plans as k  # noqa: E402
 from gpu_util import randn, same_bytes  # noqa: E402
 
 import tilefish  # noqa: E402
-from tilefish import runtime  # noqa: E402
+from tilefish import Tensor, _cuda, _zero, f32, runtime  # noqa: E402
 
 F32, I32 = torch.float32, torch.int32
+
+
+def _graph_node_counts(graph: "torch.cuda.CUDAGraph") -> Counter:
+    cu_graph = drv.CUgraph(graph.raw_cuda_graph())
+    _, num_nodes = _cuda._check(drv.cuGraphGetNodes(cu_graph, 0), "cuGraphGetNodes(count)")
+    nodes, num_nodes = _cuda._check(drv.cuGraphGetNodes(cu_graph, num_nodes), "cuGraphGetNodes")
+    counts: Counter = Counter()
+    for node in nodes:
+        (ntype,) = _cuda._check(drv.cuGraphNodeGetType(node), "cuGraphNodeGetType")
+        counts[ntype.name.replace("CU_GRAPH_NODE_TYPE_", "")] += 1
+    return counts
 
 
 @pytest.fixture(scope="module")
@@ -74,3 +92,511 @@ def test_the_memsets_capture_as_memset_nodes_and_zero_again_at_every_replay(expo
     g.replay()
     torch.cuda.synchronize()
     assert same_bytes(acc, x + x) and same_bytes(state, x) and not zeros.any()
+
+
+def test_memset_async_unaligned_offsets_and_sizes_with_sentinels():
+    """Both aligned v4 and arbitrary-alignment byte zeroing paths respect exact bounds without underflow or overflow."""
+    torch.zeros(1, device="cuda")
+    s = torch.cuda.Stream()
+    st = int(s.cuda_stream)
+    limit = _zero.ZERO_KERNEL_MAX_BYTES
+    buf = torch.empty(limit + 4096, dtype=torch.uint8, device="cuda")
+    base = int(buf.data_ptr())
+    sentinel = 0xA5
+
+    small_sizes = (0, 1, 2, 3, 4, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 512, 4096, 4097, 65537)
+    for off in (0, 1, 2, 3, 4, 7, 8, 15, 16, 31):
+        guard_lo = 64 + off
+        for n in small_sizes:
+            span = guard_lo + n + 64
+            sub = buf[:span]
+            sub.fill_(sentinel)
+            s.wait_stream(torch.cuda.current_stream())
+            _cuda.memset_async(base + guard_lo, n, st)
+            s.synchronize()
+            cpu = sub.cpu()
+            assert (cpu[:guard_lo] == sentinel).all(), f"underflow off={off} n={n}"
+            if n > 0:
+                assert (cpu[guard_lo : guard_lo + n] == 0).all(), f"unzeroed off={off} n={n}"
+            assert (cpu[guard_lo + n :] == sentinel).all(), f"overflow off={off} n={n}"
+
+    # Boundary sizes around ZERO_KERNEL_MAX_BYTES (1 MiB): aligned, unaligned, and just above threshold
+    for off, n in ((0, limit), (1, limit - 1), (3, limit), (0, limit + 1), (0, limit + 16)):
+        guard_lo = 64 + off
+        span = guard_lo + n + 64
+        sub = buf[:span]
+        sub.fill_(sentinel)
+        s.wait_stream(torch.cuda.current_stream())
+        _cuda.memset_async(base + guard_lo, n, st)
+        s.synchronize()
+        cpu = sub.cpu()
+        assert (cpu[:guard_lo] == sentinel).all(), f"boundary underflow off={off} n={n}"
+        assert (cpu[guard_lo : guard_lo + n] == 0).all(), f"boundary unzeroed off={off} n={n}"
+        assert (cpu[guard_lo + n :] == sentinel).all(), f"boundary overflow off={off} n={n}"
+
+
+def test_graph_node_type_is_kernel_up_to_threshold_and_memset_above(tmp_path):
+    """Capture emits KERNEL nodes for 0 < nbytes <= 1 MiB and MEMSET nodes for nbytes > 1 MiB."""
+    torch.zeros(1, device="cuda")
+    _cuda.warm_zero()
+    limit = _zero.ZERO_KERNEL_MAX_BYTES
+    buf = torch.empty(limit + 4096, dtype=torch.uint8, device="cuda")
+    base = int(buf.data_ptr())
+    s = torch.cuda.Stream()
+
+    for nbytes, off, expect_kind in (
+        (512, 0, "KERNEL"),
+        (513, 1, "KERNEL"),
+        (limit, 0, "KERNEL"),
+        (limit + 16, 0, "MEMSET"),
+    ):
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g, stream=s):
+            _cuda.memset_async(base + off, nbytes, int(s.cuda_stream))
+        counts = _graph_node_counts(g)
+        assert counts == Counter({expect_kind: 1}), f"nbytes={nbytes}, off={off}: {counts}"
+        buf[: off + nbytes + 64].fill_(0x5A)
+        with torch.cuda.stream(s):
+            g.replay()
+        s.synchronize()
+        assert (buf[off : off + nbytes] == 0).all().item()
+        assert (buf[off + nbytes : off + nbytes + 64] == 0x5A).all().item()
+
+    # Plan-level check: small zeros_like -> KERNEL node (0 MEMSET); > 1 MiB zeros_like -> MEMSET node
+    @tilefish.graph
+    def small_only(x: Tensor[16, 64, f32]):
+        return tilefish.zeros_like(x)
+
+    @tilefish.graph
+    def large_only(x: Tensor[512, 1024, f32]):
+        return tilefish.zeros_like(x)
+
+    p_small = runtime.export(small_only, tmp_path / "small")
+    p_large = runtime.export(large_only, tmp_path / "large")
+    xs = torch.empty((16, 64), dtype=F32, device="cuda")
+    os_ = garbage((16, 64), F32)
+    xl = torch.empty((512, 1024), dtype=F32, device="cuda")
+    ol = garbage((512, 1024), F32)
+
+    runtime.prepare(small_only, mode="replay", plan=tmp_path / "small", pin=p_small.digest)
+    runtime.prepare(large_only, mode="replay", plan=tmp_path / "large", pin=p_large.digest)
+
+    g_small = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(g_small, stream=s):
+        tilefish.run(small_only, xs, outputs=os_, mode="replay", plan=tmp_path / "small", pin=p_small.digest)
+    c_small = _graph_node_counts(g_small)
+    assert c_small.get("KERNEL", 0) == 1 and c_small.get("MEMSET", 0) == 0, c_small
+    os_.fill_(float("nan"))
+    with torch.cuda.stream(s):
+        g_small.replay()
+    s.synchronize()
+    assert not os_.any().item()
+
+    g_large = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(g_large, stream=s):
+        tilefish.run(large_only, xl, outputs=ol, mode="replay", plan=tmp_path / "large", pin=p_large.digest)
+    c_large = _graph_node_counts(g_large)
+    assert c_large.get("MEMSET", 0) == 1 and c_large.get("KERNEL", 0) == 0, c_large
+    ol.fill_(float("nan"))
+    with torch.cuda.stream(s):
+        g_large.replay()
+    s.synchronize()
+    assert not ol.any().item()
+
+
+def test_small_memset_plan_captures_cleanly_under_lazy_loading(tmp_path):
+    """Under CUDA_MODULE_LOADING=LAZY, prepare() eagerly cuFuncLoad-s the zeroing kernel so capture without any eager run succeeds."""
+    @tilefish.graph
+    def zero_buf(x: Tensor[8, 64, f32]):
+        return tilefish.zeros_like(x)
+
+    pdir = tmp_path / "p"
+    p = runtime.export(zero_buf, pdir)
+    runtime.clear_caches()
+    runtime.prepare(zero_buf, mode="replay", plan=pdir, pin=p.digest)
+
+    drv = _cuda._driver()
+    _ctx, ctx_key, dev = _zero._current_context_and_key(drv)
+    assert ctx_key in _zero._ctx_funcs
+    _cached_ctx, fn_v4, fn_bytes, _mod = _zero._ctx_funcs[ctx_key]
+    is_loaded = getattr(drv, "cuFuncIsLoaded", None)
+    if is_loaded is not None:
+        loaded_state = drv.CUfunctionLoadingState.CU_FUNCTION_LOADING_STATE_LOADED
+        (state_v4,) = _cuda._check(is_loaded(fn_v4), "cuFuncIsLoaded(v4)")
+        (state_bytes,) = _cuda._check(is_loaded(fn_bytes), "cuFuncIsLoaded(bytes)")
+        assert state_v4 == loaded_state
+        assert state_bytes == loaded_state
+
+    x = torch.empty((8, 64), dtype=torch.float32, device="cuda")
+    out = torch.full((8, 64), float("nan"), dtype=torch.float32, device="cuda")
+    s = torch.cuda.Stream()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        tilefish.run(zero_buf, x, outputs=out, mode="replay", plan=pdir, pin=p.digest)
+    out.fill_(float("nan"))
+    with torch.cuda.stream(s):
+        g.replay()
+    s.synchronize()
+    assert not out.any().item()
+
+    # Also verify in a fresh process with CUDA_MODULE_LOADING=LAZY explicitly set,
+    # unless the GPU is in Exclusive_Process compute mode (where the parent pytest
+    # process already holds the sole context on this device).
+    (mode,) = _cuda._check(
+        drv.cuDeviceGetAttribute(drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_MODE, dev),
+        "cuDeviceGetAttribute(COMPUTE_MODE)",
+    )
+    if int(mode) == int(drv.CUcomputemode.CU_COMPUTEMODE_EXCLUSIVE_PROCESS):
+        return
+
+    code = """
+import pathlib, tempfile, torch, tilefish
+from tilefish import Tensor, f32, runtime
+
+@tilefish.graph
+def zero_buf(x: Tensor[8, 64, f32]):
+    return tilefish.zeros_like(x)
+
+with tempfile.TemporaryDirectory() as tmp:
+    pdir = pathlib.Path(tmp) / "p"
+    p = runtime.export(zero_buf, pdir)
+    runtime.clear_caches()
+    runtime.prepare(zero_buf, mode="replay", plan=pdir, pin=p.digest)
+    x = torch.empty((8, 64), dtype=torch.float32, device="cuda")
+    out = torch.full((8, 64), float("nan"), dtype=torch.float32, device="cuda")
+    s = torch.cuda.Stream()
+    g = torch.cuda.CUDAGraph()
+    # Capture immediately after prepare() with zero prior eager launches of the zeroing kernel.
+    with torch.cuda.graph(g, stream=s):
+        tilefish.run(zero_buf, x, outputs=out, mode="replay", plan=pdir, pin=p.digest)
+    out.fill_(float("nan"))
+    with torch.cuda.stream(s):
+        g.replay()
+    s.synchronize()
+    assert not out.any().item()
+print("LAZY_CAPTURE_OK")
+"""
+    env = dict(os.environ)
+    env["CUDA_MODULE_LOADING"] = "LAZY"
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "LAZY_CAPTURE_OK" in proc.stdout
+
+
+def test_clear_caches_unloads_and_reloads_zero_kernels(exported):
+    """clear_caches() unloads zeroing libraries/functions cleanly and subsequent runs/captures reload them."""
+    directory, plan = exported
+    opts = {"mode": "replay", "plan": directory, "pin": plan.digest}
+    x = randn((8, 64), F32, seed=11)
+    state = garbage((8, 64), F32)
+    acc, zeros = garbage((8, 64), F32), garbage((8, 64), I32)
+
+    tilefish.run(k.zero_and_add, x, state, outputs=(acc, zeros), **opts)
+    torch.cuda.synchronize()
+    assert _zero._ctx_funcs
+    runtime.clear_caches()
+    assert not _zero._ctx_funcs and not _zero._libraries
+
+    runtime.prepare(k.zero_and_add, **opts)
+    s = torch.cuda.Stream()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        tilefish.run(k.zero_and_add, x, state, outputs=(acc, zeros), **opts)
+    for t in (state, acc):
+        t.fill_(float("nan"))
+    zeros.fill_(-1)
+    with torch.cuda.stream(s):
+        g.replay()
+    s.synchronize()
+    assert same_bytes(acc, x + x) and same_bytes(state, x) and not zeros.any().item()
+
+
+def test_zero_kernels_share_library_across_green_contexts():
+    """Primary context and a same-device green context share one CUlibrary while caching distinct per-context functions."""
+    if not hasattr(drv, "cuGreenCtxCreate"):
+        pytest.skip("driver binding lacks cuGreenCtxCreate")
+    torch.zeros(1, device="cuda")
+    (dev,) = _cuda._check(drv.cuDeviceGet(0), "cuDeviceGet")
+    res_sm = drv.cuDeviceGetDevResource(dev, drv.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM)
+    if res_sm[0] != drv.CUresult.CUDA_SUCCESS:
+        pytest.skip(f"device does not support SM green-context splitting: {res_sm[0]}")
+    dev_res = res_sm[1]
+    split_res = drv.cuDevSmResourceSplitByCount(1, dev_res, 0, 8)
+    if split_res[0] != drv.CUresult.CUDA_SUCCESS:
+        pytest.skip(f"cuDevSmResourceSplitByCount unsupported on this GPU: {split_res[0]}")
+    parts = split_res[1]
+    (desc,) = _cuda._check(drv.cuDevResourceGenerateDesc([parts[0]], 1), "cuDevResourceGenerateDesc")
+    (gctx,) = _cuda._check(
+        drv.cuGreenCtxCreate(desc, dev, drv.CUgreenCtxCreate_flags.CU_GREEN_CTX_DEFAULT_STREAM), "cuGreenCtxCreate"
+    )
+    try:
+        runtime.clear_caches()
+        buf = torch.full((1024,), 0x5A, dtype=torch.uint8, device="cuda")
+        s = torch.cuda.Stream()
+        _cuda.memset_async(int(buf.data_ptr()), 512, int(s.cuda_stream))
+        s.synchronize()
+        assert (buf[:512] == 0).all().item() and (buf[512:] == 0x5A).all().item()
+        assert len(_zero._libraries) == 1
+        primary_lib = _zero._libraries[0][0]
+        primary_ctx_count = len(_zero._ctx_funcs)
+
+        (ctx_from_g,) = _cuda._check(drv.cuCtxFromGreenCtx(gctx), "cuCtxFromGreenCtx")
+        _cuda._check(drv.cuCtxPushCurrent(ctx_from_g), "cuCtxPushCurrent(green)")
+        try:
+            (gs,) = _cuda._check(drv.cuGreenCtxStreamCreate(gctx, drv.CUstream_flags.CU_STREAM_NON_BLOCKING, 0), "cuGreenCtxStreamCreate")
+            try:
+                buf.fill_(0x5A)
+                _cuda.memset_async(int(buf.data_ptr()) + 3, 509, int(gs))
+                _cuda._check(drv.cuStreamSynchronize(gs), "cuStreamSynchronize(green)")
+                assert (buf[:3] == 0x5A).all().item()
+                assert (buf[3:512] == 0).all().item()
+                assert (buf[512:] == 0x5A).all().item()
+                assert len(_zero._libraries) == 1 and _zero._libraries[0][0] is primary_lib
+                assert len(_zero._ctx_funcs) == primary_ctx_count + 1
+            finally:
+                drv.cuStreamDestroy(gs)
+        finally:
+            drv.cuCtxPopCurrent()
+    finally:
+        drv.cuGreenCtxDestroy(gctx)
+    # unload_all must succeed cleanly even after the temporary green context has been destroyed
+    _cuda.unload_all()
+    assert not _zero._ctx_funcs and not _zero._libraries
+
+
+def test_zero_kernel_pdl_graph_edges():
+    """On sm_90+: PDL -> zero keeps a DEFAULT edge (no early launch over reused arena), while zero -> PDL emits PROGRAMMATIC."""
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("programmatic dependent launch requires sm_90 or newer")
+    torch.zeros(1, device="cuda")
+    _cuda.warm_zero()
+
+    pdl_ptx = (
+        b".version 8.0\n.target sm_90\n.address_size 64\n"
+        b".visible .entry test_pdl_consumer(.param .u64 p_in, .param .u64 p_out) {\n"
+        b"  .reg .b32 %r<3>; .reg .b64 %rd<5>;\n"
+        b"  ld.param.u64 %rd1, [p_in]; ld.param.u64 %rd2, [p_out];\n"
+        b"  cvta.to.global.u64 %rd1, %rd1; cvta.to.global.u64 %rd2, %rd2;\n"
+        b"  griddepcontrol.wait;\n"
+        b"  mov.u32 %r1, %tid.x; cvt.u64.u32 %rd3, %r1; shl.b64 %rd3, %rd3, 2;\n"
+        b"  add.u64 %rd4, %rd1, %rd3; ld.global.u32 %r2, [%rd4]; add.u32 %r2, %r2, 7;\n"
+        b"  add.u64 %rd4, %rd2, %rd3; st.global.u32 [%rd4], %r2; ret;\n"
+        b"}\n\x00"
+    )
+    (mod,) = _cuda._check(drv.cuModuleLoadData(pdl_ptx), "cuModuleLoadData(pdl)")
+    try:
+        (fn_pdl,) = _cuda._check(drv.cuModuleGetFunction(mod, b"test_pdl_consumer"), "cuModuleGetFunction")
+        if hasattr(drv, "cuFuncLoad"):
+            _cuda._check(drv.cuFuncLoad(fn_pdl), "cuFuncLoad(pdl)")
+
+        def launch_pdl(a: int, b: int, st: int) -> None:
+            p0, p1 = ctypes.c_uint64(a), ctypes.c_uint64(b)
+            slots = (ctypes.c_void_p * 2)(ctypes.addressof(p0), ctypes.addressof(p1))
+            cfg = drv.CUlaunchConfig()
+            cfg.gridDimX = cfg.gridDimY = cfg.gridDimZ = 1
+            cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 32, 1, 1
+            cfg.sharedMemBytes = 0
+            cfg.hStream = drv.CUstream(st)
+            attr = drv.CUlaunchAttribute()
+            attr.id = drv.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
+            attr.value.programmaticStreamSerializationAllowed = 1
+            cfg.attrs = [attr]
+            cfg.numAttrs = 1
+            _cuda._check(drv.cuLaunchKernelEx(cfg, fn_pdl, ctypes.addressof(slots), 0), "cuLaunchKernelEx")
+
+        def capture_edge_types(fn) -> list[int]:
+            s = torch.cuda.Stream()
+            cu_s = drv.CUstream(int(s.cuda_stream))
+            _cuda._check(drv.cuStreamBeginCapture(cu_s, drv.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL), "begin")
+            try:
+                fn(int(s.cuda_stream))
+            finally:
+                (cu_g,) = _cuda._check(drv.cuStreamEndCapture(cu_s), "end")
+            try:
+                get_edges = getattr(drv, "cuGraphGetEdges_v2", None) or drv.cuGraphGetEdges
+                _, _, _, cnt = _cuda._check(get_edges(cu_g, 0), "cuGraphGetEdges(count)")
+                _, _, edata, cnt = _cuda._check(get_edges(cu_g, cnt), "cuGraphGetEdges")
+                return [int(edata[i].type) for i in range(cnt)]
+            finally:
+                drv.cuGraphDestroy(cu_g)
+
+        buf = torch.empty(512, dtype=torch.uint8, device="cuda")
+        out = torch.empty(512, dtype=torch.uint8, device="cuda")
+        # Upstream PDL -> zeroing kernel must stay DEFAULT (0)
+        assert capture_edge_types(lambda st: (launch_pdl(int(buf.data_ptr()), int(out.data_ptr()), st), _cuda.memset_async(int(buf.data_ptr()), 512, st))) == [0]
+        # Zeroing kernel -> downstream PDL gets PROGRAMMATIC (1)
+        assert capture_edge_types(lambda st: (_cuda.memset_async(int(buf.data_ptr()), 512, st), launch_pdl(int(buf.data_ptr()), int(out.data_ptr()), st))) == [1]
+
+        # Functional replay check
+        s = torch.cuda.Stream()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s):
+            _cuda.memset_async(int(buf.data_ptr()), 512, int(s.cuda_stream))
+            launch_pdl(int(buf.data_ptr()), int(out.data_ptr()), int(s.cuda_stream))
+        buf.fill_(0x5A)
+        out.fill_(0x5A)
+        with torch.cuda.stream(s):
+            g.replay()
+        s.synchronize()
+        assert (out.view(torch.int32)[:32] == 7).all().item()
+    finally:
+        drv.cuModuleUnload(mod)
+
+
+def test_plan_small_memset_pdl_edges_with_launch_pdl_steps(tmp_path):
+    """End-to-end sm_90+ plan with launch_pdl=True steps around tilefish.zeros_like:
+    small memset (<= 1 MiB) becomes a KERNEL node so upstream PDL -> zero stays DEFAULT while
+    zero -> downstream PDL forms a PROGRAMMATIC edge; large memset (> 1 MiB) stays a MEMSET node
+    with DEFAULT edges on both sides."""
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("programmatic dependent launch requires sm_90 or newer")
+
+    import launch_kernels as lk
+
+    @tilefish.graph
+    def pdl_small_memset_pdl(x: Tensor[1024, f32]):
+        y = lk.pdl_scale(x)
+        z = tilefish.zeros_like(y)
+        out = lk.pdl_scale(z)
+        return y, out
+
+    @tilefish.graph
+    def pdl_large_memset_pdl(x: Tensor[512 * 1024, f32]):
+        y = lk.pdl_scale(x)
+        z = tilefish.zeros_like(y)
+        out = lk.pdl_scale(z)
+        return y, out
+
+    def capture_step_chain(stream: "torch.cuda.Stream", fn) -> tuple[list[str], list[tuple[str, str, int, int, int]]]:
+        cu_s = drv.CUstream(int(stream.cuda_stream))
+        _cuda._check(
+            drv.cuStreamBeginCapture(cu_s, drv.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL),
+            "cuStreamBeginCapture",
+        )
+        try:
+            with torch.cuda.stream(stream):
+                fn()
+        finally:
+            (cu_g,) = _cuda._check(drv.cuStreamEndCapture(cu_s), "cuStreamEndCapture")
+        try:
+            get_edges = getattr(drv, "cuGraphGetEdges_v2", None) or drv.cuGraphGetEdges
+            _, _, _, cnt = _cuda._check(get_edges(cu_g, 0), "cuGraphGetEdges(count)")
+            froms, tos, edata, cnt = _cuda._check(get_edges(cu_g, cnt), "cuGraphGetEdges")
+            node_type: dict[int, str] = {}
+            step_edges: dict[int, tuple[int, int, int, int]] = {}
+            in_deg: dict[int, int] = {}
+            for i in range(cnt):
+                u, v = froms[i], tos[i]
+                uid, vid = int(u), int(v)
+                for node, nid in ((u, uid), (v, vid)):
+                    if nid not in node_type:
+                        (nt,) = _cuda._check(drv.cuGraphNodeGetType(node), "cuGraphNodeGetType")
+                        node_type[nid] = nt.name.replace("CU_GRAPH_NODE_TYPE_", "")
+                if node_type[uid] in ("KERNEL", "MEMSET") and node_type[vid] in ("KERNEL", "MEMSET"):
+                    d = edata[i]
+                    step_edges[uid] = (vid, int(d.from_port), int(d.to_port), int(d.type))
+                    in_deg[vid] = in_deg.get(vid, 0) + 1
+                    in_deg.setdefault(uid, 0)
+            roots = [nid for nid, deg in in_deg.items() if deg == 0]
+            assert len(roots) == 1, f"expected single linear step chain, got roots={roots} types={node_type}"
+            cur = roots[0]
+            kinds = [node_type[cur]]
+            chain: list[tuple[str, str, int, int, int]] = []
+            while cur in step_edges:
+                nxt, fp, tp, dt = step_edges[cur]
+                chain.append((node_type[cur], node_type[nxt], fp, tp, dt))
+                kinds.append(node_type[nxt])
+                cur = nxt
+            return kinds, chain
+        finally:
+            drv.cuGraphDestroy(cu_g)
+
+    default_dep = int(drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_DEFAULT)
+    prog_dep = int(drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC)
+    default_port = int(drv.CU_GRAPH_KERNEL_NODE_PORT_DEFAULT)
+    prog_port = int(drv.CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC)
+
+    # 1. Small memset (4 KiB <= 1 MiB): KERNEL -> KERNEL (DEFAULT), KERNEL -> KERNEL (PROGRAMMATIC)
+    small_dir = tmp_path / "pdl_small_memset"
+    small_plan = runtime.export(pdl_small_memset_pdl, small_dir)
+    assert [st["kind"] for st in small_plan.doc["buckets"][0]["steps"]] == ["kernel", "memset", "kernel"]
+
+    x_small = randn((1024,), F32, seed=21)
+    want_y_small = x_small * 2.0 + 1.0
+    want_out_small = torch.ones_like(x_small)
+
+    jit_y, jit_out = tilefish.run(pdl_small_memset_pdl, x_small)
+    assert same_bytes(jit_y, want_y_small) and same_bytes(jit_out, want_out_small)
+
+    runtime.prepare(pdl_small_memset_pdl, mode="replay", plan=small_dir, pin=small_plan.digest)
+    y_small = torch.full_like(x_small, float("nan"))
+    out_small = torch.full_like(x_small, float("nan"))
+    s = torch.cuda.Stream()
+    kinds, chain = capture_step_chain(
+        s,
+        lambda: tilefish.run(
+            pdl_small_memset_pdl, x_small, mode="replay", plan=small_dir, pin=small_plan.digest, outputs=(y_small, out_small)
+        ),
+    )
+    assert kinds == ["KERNEL", "KERNEL", "KERNEL"]
+    assert chain == [
+        ("KERNEL", "KERNEL", default_port, default_port, default_dep),
+        ("KERNEL", "KERNEL", prog_port, default_port, prog_dep),
+    ], f"unexpected small-memset PDL plan edges: {chain}"
+
+    # Verify host-owned tilefish.capture and caller-owned torch.cuda.graph replay produce exact bytes
+    cap = tilefish.capture(
+        pdl_small_memset_pdl, x_small, mode="replay", plan=small_dir, pin=small_plan.digest, outputs=(y_small, out_small)
+    )
+    y_small.fill_(float("nan"))
+    out_small.fill_(float("nan"))
+    cap.replay()
+    torch.cuda.synchronize()
+    assert same_bytes(y_small, want_y_small) and same_bytes(out_small, want_out_small)
+
+    g_small = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_small, stream=s):
+        tilefish.run(
+            pdl_small_memset_pdl, x_small, mode="replay", plan=small_dir, pin=small_plan.digest, outputs=(y_small, out_small)
+        )
+    y_small.fill_(float("nan"))
+    out_small.fill_(float("nan"))
+    with torch.cuda.stream(s):
+        g_small.replay()
+    s.synchronize()
+    assert same_bytes(y_small, want_y_small) and same_bytes(out_small, want_out_small)
+
+    # 2. Large memset (2 MiB > 1 MiB): KERNEL -> MEMSET (DEFAULT), MEMSET -> KERNEL (DEFAULT)
+    large_dir = tmp_path / "pdl_large_memset"
+    large_plan = runtime.export(pdl_large_memset_pdl, large_dir)
+    assert [st["kind"] for st in large_plan.doc["buckets"][0]["steps"]] == ["kernel", "memset", "kernel"]
+
+    x_large = randn((512 * 1024,), F32, seed=22)
+    want_y_large = x_large * 2.0 + 1.0
+    want_out_large = torch.ones_like(x_large)
+    runtime.prepare(pdl_large_memset_pdl, mode="replay", plan=large_dir, pin=large_plan.digest)
+    y_large = torch.full_like(x_large, float("nan"))
+    out_large = torch.full_like(x_large, float("nan"))
+    kinds_l, chain_l = capture_step_chain(
+        s,
+        lambda: tilefish.run(
+            pdl_large_memset_pdl, x_large, mode="replay", plan=large_dir, pin=large_plan.digest, outputs=(y_large, out_large)
+        ),
+    )
+    assert kinds_l == ["KERNEL", "MEMSET", "KERNEL"]
+    assert chain_l == [
+        ("KERNEL", "MEMSET", default_port, default_port, default_dep),
+        ("MEMSET", "KERNEL", default_port, default_port, default_dep),
+    ], f"unexpected large-memset PDL plan edges: {chain_l}"
+
+    g_large = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_large, stream=s):
+        tilefish.run(
+            pdl_large_memset_pdl, x_large, mode="replay", plan=large_dir, pin=large_plan.digest, outputs=(y_large, out_large)
+        )
+    y_large.fill_(float("nan"))
+    out_large.fill_(float("nan"))
+    with torch.cuda.stream(s):
+        g_large.replay()
+    s.synchronize()
+    assert same_bytes(y_large, want_y_large) and same_bytes(out_large, want_out_large)

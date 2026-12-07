@@ -54,8 +54,9 @@ is never written. `state[...] = r` into an `InOut` parameter is a copy step into
 plan is made, and so is a store of one: `state[...] = t.permute(1, 0)` writes the transpose into the caller's tensor (`docs/en/plan-schema-1.md`, section 7.5).
 
 **Memset steps.** `acc = tilefish.zeros_like(x)` (or `zeros_like(x, dtype=i32)`) in a graph is a step of kind `memset`: a buffer of its own whose bytes are
-set to zero with `cuMemsetD8Async` (a memset node in a CUDA graph), which an in-place call may then accumulate into, or which the graph returns (the memset
-writes your output). `state[...] = tilefish.zeros_like(state)` is one memset of your `InOut` tensor. No kernel has to zero a buffer any more
+set to zero on the plan's stream (both Python and Rust hosts launch an embedded PTX zeroing kernel without PDL for buffers up to 1 MiB — a kernel node in a
+CUDA graph — and fall back to `cuMemsetD8Async` above 1 MiB), which an in-place call may then accumulate into, or which the graph returns (the memset
+writes your output). `state[...] = tilefish.zeros_like(state)` is one memset of your `InOut` tensor. No user kernel has to zero a buffer any more
 (`docs/en/plan-schema-1.md`, section 7.6).
 
 **Returned views.** A graph may return a reshape of a result at no cost (`return y.reshape(M, N)` of a flat `y`: the caller's output is `y`'s buffer, in the

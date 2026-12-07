@@ -1,0 +1,309 @@
+//! Embedded PTX zeroing kernels for small plan `memset` steps (`docs/en/plan-schema-1.md`, section 7.6).
+//!
+//! For buffers up to [`ZERO_KERNEL_MAX_BYTES`] (1 MiB), launching a tiny compute kernel avoids the compute-to-memset
+//! transition overhead that `cuMemsetD8Async` incurs on small buffers in both CUDA graphs and eager streams, while
+//! keeping buffers larger than [`ZERO_KERNEL_MAX_BYTES`] on `cuMemsetD8Async`.
+//!
+//! The PTX text (`src/zero.ptx`) is identical to Python's `tilefish._zero.ZERO_PTX`, and [`plan_zero`] computes the
+//! exact same launch geometry as Python's `tilefish._zero.plan_zero` (held equal by unit tests). On CUDA 12.4+
+//! primary and same-device [`crate::GreenContext`] partitions, one context-independent `CUlibrary` is compiled per
+//! physical device and shared across contexts, while each context caches its eagerly loaded (`cuFuncLoad`) function
+//! handles so launches never trigger lazy loading inside a CUDA graph capture.
+//!
+//! The zeroing kernels are always launched with plain `cuLaunchKernel` (never programmatic dependent launch), so an
+//! upstream kernel to a zeroing step keeps a `DEFAULT` dependency edge and never overlaps an arena reuse boundary.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+use cudarc::driver::{CudaContext, CudaFunction, CudaModule, result, sys};
+use cudarc::nvrtc::Ptx;
+
+use crate::error::{Error, Result};
+use crate::ffi;
+use crate::ffi::green::DeviceCacheDomain;
+use crate::ffi::library::{LibraryFunction, LoadedLibrary};
+
+/// Byte-size ceiling (inclusive) below which a plan `memset` step runs the embedded zeroing kernel instead of
+/// `cuMemsetD8Async` (both eager and CUDA graph capture).
+pub const ZERO_KERNEL_MAX_BYTES: usize = 1 << 20;
+
+const ZERO_MAX_BLOCKS: u32 = 4096;
+const ZERO_MAX_THREADS: u32 = 256;
+const ZERO_WARP_SIZE: u32 = 32;
+
+const ZERO_PTX: &str = include_str!("zero.ptx");
+const FN_V4: &str = "tilefish_zero_v4";
+const FN_BYTES: &str = "tilefish_zero_bytes";
+
+/// Launch plan for zeroing `bytes` bytes starting at device address `dst`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZeroDispatch {
+    /// Zero bytes: nothing to enqueue.
+    Noop,
+    /// Above [`ZERO_KERNEL_MAX_BYTES`]: enqueue `cuMemsetD8Async`.
+    Memset,
+    /// Up to [`ZERO_KERNEL_MAX_BYTES`]: launch one of the embedded zeroing kernels via `cuLaunchKernel`.
+    Kernel {
+        /// `true` for `tilefish_zero_v4(dst, nvecs)` (16-byte aligned address and length); `false` for
+        /// `tilefish_zero_bytes(dst, nbytes)` (arbitrary alignment and length).
+        use_v4: bool,
+        /// 1-D grid dimension (`gridDimX`).
+        grid_x: u32,
+        /// 1-D block dimension (`blockDimX`, always a multiple of 32 in `32..=256`).
+        block_x: u32,
+        /// Second kernel parameter: 16-byte vector count when `use_v4` is `true`, otherwise byte count.
+        count: u64,
+    },
+}
+
+/// Compute the zeroing dispatch and launch geometry for `bytes` bytes at `dst`.
+///
+/// Matches Python's `tilefish._zero.plan_zero` exactly.
+pub fn plan_zero(dst: u64, bytes: usize) -> ZeroDispatch {
+    if bytes == 0 {
+        return ZeroDispatch::Noop;
+    }
+    if bytes > ZERO_KERNEL_MAX_BYTES {
+        return ZeroDispatch::Memset;
+    }
+    let bytes_u64 = bytes as u64;
+    let use_v4 = ((dst | bytes_u64) & 15) == 0;
+    let nvecs = if use_v4 { bytes_u64 >> 4 } else { bytes_u64.div_ceil(16) };
+    let block_x = if nvecs >= u64::from(ZERO_MAX_THREADS) {
+        ZERO_MAX_THREADS
+    } else {
+        (nvecs.div_ceil(u64::from(ZERO_WARP_SIZE)).max(1) as u32) * ZERO_WARP_SIZE
+    };
+    let grid_x = nvecs.div_ceil(u64::from(block_x)).clamp(1, u64::from(ZERO_MAX_BLOCKS)) as u32;
+    let count = if use_v4 { nvecs } else { bytes_u64 };
+    ZeroDispatch::Kernel { use_v4, grid_x, block_x, count }
+}
+
+enum ZeroFunctions {
+    Library { v4: LibraryFunction, bytes: LibraryFunction },
+    Module { v4: CudaFunction, bytes: CudaFunction, _module: Arc<CudaModule> },
+}
+
+impl std::fmt::Debug for ZeroFunctions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Library { v4, bytes } => f.debug_struct("Library").field("v4", v4).field("bytes", bytes).finish(),
+            Self::Module { .. } => f.debug_struct("Module").finish_non_exhaustive(),
+        }
+    }
+}
+
+impl ZeroFunctions {
+    fn v4_cu_function(&self) -> sys::CUfunction {
+        match self {
+            Self::Library { v4, .. } => v4.cu_function(),
+            Self::Module { v4, .. } => v4.cu_function(),
+        }
+    }
+
+    fn bytes_cu_function(&self) -> sys::CUfunction {
+        match self {
+            Self::Library { bytes, .. } => bytes.cu_function(),
+            Self::Module { bytes, .. } => bytes.cu_function(),
+        }
+    }
+}
+
+/// Loaded zeroing kernels for one CUDA context (`Send + Sync`).
+///
+/// Keeps the underlying `CUlibrary` (shared across same-device primary and [`crate::GreenContext`] contexts) or
+/// `CUmodule` (for legacy isolated contexts) and its owning [`CudaContext`] alive; both functions are eagerly
+/// loaded via `cuFuncLoad` so launches inside a CUDA graph capture never trigger lazy loading.
+#[derive(Debug)]
+pub struct ZeroKernels {
+    // Functions first so their library/module drops before the owning context.
+    functions: ZeroFunctions,
+    context: Arc<CudaContext>,
+}
+
+type ZeroLibraryCache = HashMap<i32, Weak<LoadedLibrary>>;
+type ZeroKernelCache = HashMap<usize, Weak<ZeroKernels>>;
+
+static ZERO_LIBRARIES: LazyLock<Mutex<ZeroLibraryCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static ZERO_KERNELS: LazyLock<Mutex<ZeroKernelCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn load_zero_library_cached(device_ordinal: i32) -> Result<Arc<LoadedLibrary>> {
+    {
+        let mut libs = ZERO_LIBRARIES.lock().unwrap_or_else(|p| p.into_inner());
+        libs.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(found) = libs.get(&device_ordinal).and_then(Weak::upgrade) {
+            return Ok(found);
+        }
+    }
+    let loaded = LoadedLibrary::load_ptx(ZERO_PTX)?;
+    let existing = {
+        let mut libs = ZERO_LIBRARIES.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = libs.get(&device_ordinal).and_then(Weak::upgrade) {
+            Some(prev)
+        } else {
+            libs.insert(device_ordinal, Arc::downgrade(&loaded));
+            None
+        }
+    };
+    match existing {
+        Some(prev) => {
+            drop(loaded);
+            Ok(prev)
+        }
+        None => Ok(loaded),
+    }
+}
+
+impl ZeroKernels {
+    /// Load (or reuse cached) zeroing kernels for `ctx`, eagerly calling `cuFuncLoad` on both entry points.
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Arc<Self>> {
+        let ctx_key = ctx.cu_ctx() as usize;
+        {
+            let mut cache = ZERO_KERNELS.lock().unwrap_or_else(|p| p.into_inner());
+            cache.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(found) = cache.get(&ctx_key).and_then(Weak::upgrade) {
+                return Ok(found);
+            }
+        }
+        let functions = match ffi::green::device_cache_domain(ctx) {
+            DeviceCacheDomain::PrimaryVa { device_ordinal } => {
+                let library = load_zero_library_cached(device_ordinal)?;
+                let k_v4 = library.get_kernel(FN_V4)?;
+                let k_bytes = library.get_kernel(FN_BYTES)?;
+                let v4 = library.kernel_function(ctx, k_v4)?;
+                let bytes = library.kernel_function(ctx, k_bytes)?;
+                ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
+                ffi::plan::load_function(v4.cu_function())?;
+                ffi::plan::load_function(bytes.cu_function())?;
+                ZeroFunctions::Library { v4, bytes }
+            }
+            DeviceCacheDomain::IsolatedContext(_) => {
+                let module =
+                    ctx.load_module(Ptx::from_src(ZERO_PTX)).map_err(Error::driver("cuModuleLoadData(zero.ptx)"))?;
+                let v4 = module.load_function(FN_V4).map_err(Error::driver("cuModuleGetFunction"))?;
+                let bytes = module.load_function(FN_BYTES).map_err(Error::driver("cuModuleGetFunction"))?;
+                ctx.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
+                ffi::plan::load_function(v4.cu_function())?;
+                ffi::plan::load_function(bytes.cu_function())?;
+                ZeroFunctions::Module { v4, bytes, _module: module }
+            }
+        };
+        let loaded = Arc::new(Self { functions, context: Arc::clone(ctx) });
+        let existing = {
+            let mut cache = ZERO_KERNELS.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(prev) = cache.get(&ctx_key).and_then(Weak::upgrade) {
+                Some(prev)
+            } else {
+                cache.insert(ctx_key, Arc::downgrade(&loaded));
+                None
+            }
+        };
+        match existing {
+            Some(prev) => {
+                drop(loaded);
+                Ok(prev)
+            }
+            None => Ok(loaded),
+        }
+    }
+
+    /// Whether `self` and `other` share the same underlying loaded `CUlibrary` (or `CUmodule`).
+    pub fn shares_library(&self, other: &Self) -> bool {
+        match (&self.functions, &other.functions) {
+            (ZeroFunctions::Library { v4: a, .. }, ZeroFunctions::Library { v4: b, .. }) => {
+                Arc::ptr_eq(a.library(), b.library())
+            }
+            (ZeroFunctions::Module { _module: a, .. }, ZeroFunctions::Module { _module: b, .. }) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Enqueue zeroing of `bytes` bytes at `dst` on `stream` (a raw `CUstream` of this handle's context).
+    ///
+    /// Uses the embedded zeroing kernel (plain `cuLaunchKernel`, no PDL attribute) for `0 < bytes <= ZERO_KERNEL_MAX_BYTES`,
+    /// `cuMemsetD8Async` for `bytes > ZERO_KERNEL_MAX_BYTES`, and does nothing for `bytes == 0`.
+    ///
+    /// # Safety
+    ///
+    /// `stream` must be a live stream belonging to the context this handle was loaded for, and `[dst, dst + bytes)`
+    /// must refer to valid writable device memory of that context that stays allocated until the work completes on
+    /// `stream` (including every future replay if `stream` is currently capturing a CUDA graph).
+    #[allow(unsafe_code)]
+    pub unsafe fn launch_raw(&self, stream: sys::CUstream, dst: u64, bytes: usize) -> Result<()> {
+        let dispatch = plan_zero(dst, bytes);
+        match dispatch {
+            ZeroDispatch::Noop => Ok(()),
+            ZeroDispatch::Memset => {
+                self.context.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
+                // SAFETY: caller guarantees `stream` belongs to `self.context` (bound above) and `[dst, dst + bytes)`
+                // is valid writable device memory until completion.
+                unsafe { result::memset_d8_async(dst, 0, bytes, stream) }.map_err(Error::driver("cuMemsetD8Async"))
+            }
+            ZeroDispatch::Kernel { use_v4, grid_x, block_x, count } => {
+                self.context.bind_to_thread().map_err(Error::driver("cuCtxSetCurrent"))?;
+                let func = if use_v4 { self.functions.v4_cu_function() } else { self.functions.bytes_cu_function() };
+                let call =
+                    if use_v4 { "cuLaunchKernel(tilefish_zero_v4)" } else { "cuLaunchKernel(tilefish_zero_bytes)" };
+                let mut p_dst = dst;
+                let mut p_count = count;
+                let mut params: [*mut c_void; 2] =
+                    [(&raw mut p_dst).cast::<c_void>(), (&raw mut p_count).cast::<c_void>()];
+                // SAFETY: `func` is a live, eagerly loaded (`cuFuncLoad`) `CUfunction` of `self.context` (bound above),
+                // taking `(u64, u64)` parameters matching `params`; `grid_x` is in `1..=4096`, `block_x` is in
+                // `32..=256`, and `stream` and `[dst, dst + bytes)` satisfy the function's safety contract.
+                unsafe { result::launch_kernel(func, (grid_x, 1, 1), (block_x, 1, 1), 0, stream, &mut params) }
+                    .map_err(Error::driver(call))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_zero_matches_threshold_alignment_and_geometry() {
+        assert_eq!(plan_zero(0x1000, 0), ZeroDispatch::Noop);
+        assert_eq!(plan_zero(0x1001, 0), ZeroDispatch::Noop);
+
+        // 16-byte aligned dst and length -> v4 fast path
+        assert_eq!(plan_zero(0x1000, 16), ZeroDispatch::Kernel { use_v4: true, grid_x: 1, block_x: 32, count: 1 });
+        assert_eq!(plan_zero(0x1000, 512), ZeroDispatch::Kernel { use_v4: true, grid_x: 1, block_x: 32, count: 32 });
+        assert_eq!(plan_zero(0x1000, 528), ZeroDispatch::Kernel { use_v4: true, grid_x: 1, block_x: 64, count: 33 });
+        assert_eq!(plan_zero(0x1000, 4096), ZeroDispatch::Kernel { use_v4: true, grid_x: 1, block_x: 256, count: 256 });
+        assert_eq!(plan_zero(0x1000, 4112), ZeroDispatch::Kernel { use_v4: true, grid_x: 2, block_x: 256, count: 257 });
+        assert_eq!(
+            plan_zero(0x1000, ZERO_KERNEL_MAX_BYTES),
+            ZeroDispatch::Kernel { use_v4: true, grid_x: 256, block_x: 256, count: 65_536 }
+        );
+
+        // Unaligned dst or non-multiple-of-16 length -> general byte path
+        assert_eq!(plan_zero(0x1001, 1), ZeroDispatch::Kernel { use_v4: false, grid_x: 1, block_x: 32, count: 1 });
+        assert_eq!(plan_zero(0x1000, 17), ZeroDispatch::Kernel { use_v4: false, grid_x: 1, block_x: 32, count: 17 });
+        assert_eq!(plan_zero(0x1004, 512), ZeroDispatch::Kernel { use_v4: false, grid_x: 1, block_x: 32, count: 512 });
+        assert_eq!(
+            plan_zero(0x1000, ZERO_KERNEL_MAX_BYTES - 1),
+            ZeroDispatch::Kernel {
+                use_v4: false,
+                grid_x: 256,
+                block_x: 256,
+                count: (ZERO_KERNEL_MAX_BYTES - 1) as u64,
+            }
+        );
+
+        // Strictly above 1 MiB -> cuMemsetD8Async
+        assert_eq!(plan_zero(0x1000, ZERO_KERNEL_MAX_BYTES + 1), ZeroDispatch::Memset);
+        assert_eq!(plan_zero(0x1001, ZERO_KERNEL_MAX_BYTES + 16), ZeroDispatch::Memset);
+    }
+
+    #[test]
+    fn embedded_ptx_declares_both_entries() {
+        assert!(ZERO_PTX.contains(".version 7.0"));
+        assert!(ZERO_PTX.contains(".target sm_70"));
+        assert!(ZERO_PTX.contains(".visible .entry tilefish_zero_v4("));
+        assert!(ZERO_PTX.contains(".visible .entry tilefish_zero_bytes("));
+    }
+}
