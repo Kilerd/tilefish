@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use pyo3::prelude::*;
 use tilefish::cudarc::driver::sys::{self, CUcontext, CUstream};
 use tilefish::cudarc::driver::{CudaContext, CudaStream, DriverError, result};
-use tilefish::{Arch, CudnnHandle, Error, GreenContext};
+use tilefish::{Arch, CudnnHandle, Error, GreenContext, ZeroKernels};
 
 use crate::error::{runtime_err, to_py_err};
 
@@ -291,6 +291,21 @@ impl NativeContext {
         let handle = CudnnHandle::new(&self.inner.ctx).map_err(|e| to_py_err(py, e))?;
         Ok(NativeCudnnHandle { _handle: handle, _ctx: Arc::clone(&self.inner) })
     }
+
+    /// Eagerly load (or reuse) and retain the embedded zeroing kernels for this context.
+    ///
+    /// Returns `None` when PTX JIT is unavailable so callers fall back to `cuMemsetD8Async`.
+    fn try_load_zero_kernels(&self, py: Python<'_>) -> PyResult<Option<NativeZeroKernels>> {
+        let _keep = KeepCurrent::new(py)?;
+        let loaded = ZeroKernels::try_load(&self.inner.ctx).map_err(|e| to_py_err(py, e))?;
+        Ok(loaded.map(|kernels| NativeZeroKernels { kernels, _ctx: Arc::clone(&self.inner) }))
+    }
+
+    /// Wait on the host for all work queued in this context (`cuCtxSynchronize`).
+    fn synchronize(&self, py: Python<'_>) -> PyResult<()> {
+        let _keep = KeepCurrent::new(py)?;
+        self.inner.ctx.synchronize().map_err(|e| driver_err(py, "cuCtxSynchronize", e))
+    }
 }
 
 /// Keeps a context's shared cuDNN handle alive across convolution loads.
@@ -298,6 +313,24 @@ impl NativeContext {
 pub(crate) struct NativeCudnnHandle {
     _handle: CudnnHandle,
     _ctx: Arc<Ctx>,
+}
+
+/// Keeps a context's loaded embedded zeroing kernels (and underlying `CUlibrary`/`CUmodule`)
+/// alive until released (for example on `tilefish.runtime.clear_caches()`).
+#[pyclass(name = "NativeZeroKernels", module = "tilefish._native", frozen, weakref)]
+pub(crate) struct NativeZeroKernels {
+    // Drop kernels before `_ctx` so `cuLibraryUnload` / `cuModuleUnload` runs while the context is live.
+    kernels: Arc<ZeroKernels>,
+    _ctx: Arc<Ctx>,
+}
+
+#[pymethods]
+impl NativeZeroKernels {
+    /// Number of live `Arc<ZeroKernels>` owners sharing this loaded zeroing-kernel handle.
+    #[getter]
+    fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.kernels)
+    }
 }
 
 /// CUDA 12.4+ SM-partitioned green context backed by `tilefish::GreenContext`.

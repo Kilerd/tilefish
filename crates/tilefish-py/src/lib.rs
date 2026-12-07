@@ -52,6 +52,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Phase 1 + Phase 2 classes
     m.add_class::<context::NativeContext>()?;
     m.add_class::<context::NativeCudnnHandle>()?;
+    m.add_class::<context::NativeZeroKernels>()?;
     m.add_class::<context::NativeGreenContext>()?;
     m.add_class::<manifest::NativeManifest>()?;
     m.add_class::<manifest::NativePreloadedEntries>()?;

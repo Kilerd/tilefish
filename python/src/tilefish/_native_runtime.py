@@ -3,8 +3,8 @@
 Handles:
 1. Preloading PyTorch's already-mapped `libcublasLt.so*` and `libcudnn.so*` with `RTLD_GLOBAL` so `cudarc`
    binds to PyTorch's exact loaded shared library rather than loading a second copy;
-2. Per-device `NativeContext`, `NativeKernel`, `NativeGemm`, `NativeConv`, and workspace caches (cleared by
-   `clear_caches()`);
+2. Per-device `NativeContext`, `NativeKernel`, `NativeGemm`, `NativeConv`, `NativeZeroKernels`, and workspace
+   caches (cleared by `clear_caches()`);
 3. Zero-copy single-op replay (`replay_kernel`, `replay_gemm`, `replay_conv`) routed through Rust `crates/tilefish`;
 4. Zero-copy plan-step replay (`plan_kernel_*`, `plan_gemm_*`, `plan_conv_*`) and direct Rust `NativePlanRun` /
    `NativeSetRun` instantiation (`instantiate_plan`, `instantiate_plan_set`).
@@ -61,33 +61,53 @@ _contexts: "dict[int, Any]" = {}
 _kernels: "dict[tuple[Any, ...], Any]" = {}
 _gemms: "dict[tuple[Any, ...], Any]" = {}
 _convs: "dict[tuple[Any, ...], Any]" = {}
+_zero_kernels: "dict[int, Any]" = {}
 _workspaces: "dict[tuple[Any, ...], Any]" = {}
 
 
 def clear_caches() -> None:
-    """Synchronize devices with cached workspaces, then release all cached native handles and workspaces."""
+    """Synchronize devices with cached workspaces or zeroing kernels, then release all cached native handles and workspaces."""
     with _lock:
-        ws_devices = sorted({key[0] for key in _workspaces if isinstance(key[0], int)})
-        dropped = (
-            list(_kernels.values()),
-            list(_gemms.values()),
-            list(_convs.values()),
-            list(_workspaces.values()),
-            list(_contexts.values()),
+        ws_items = list(_workspaces.items())
+        zk_items = list(_zero_kernels.items())
+        ctx_by_dev = dict(_contexts)
+        sync_devices = sorted(
+            {key[0] for key, _ in ws_items if isinstance(key[0], int)}
+            | {dev for dev, _ in zk_items if isinstance(dev, int)}
         )
-        _kernels.clear()
-        _gemms.clear()
-        _convs.clear()
-        _workspaces.clear()
-        _contexts.clear()
-    if ws_devices:
+    if sync_devices:
         torch = sys.modules.get("torch")
         if torch is not None and torch.cuda.is_initialized():
             ndev = int(torch.cuda.device_count())
-            for dev in ws_devices:
+            for dev in sync_devices:
                 if 0 <= dev < ndev:
                     torch.cuda.synchronize(dev)
-    del dropped
+        else:
+            for dev in sync_devices:
+                ctx = ctx_by_dev.get(dev)
+                if ctx is not None and hasattr(ctx, "synchronize"):
+                    ctx.synchronize()
+    with _lock:
+        dropped_handles: "list[Any]" = [
+            *list(_kernels.values()),
+            *list(_gemms.values()),
+            *list(_convs.values()),
+        ]
+        _kernels.clear()
+        _gemms.clear()
+        _convs.clear()
+        for key, val in zk_items:
+            if _zero_kernels.get(key) is val:
+                del _zero_kernels[key]
+                dropped_handles.append(val)
+        for key, val in ws_items:
+            if _workspaces.get(key) is val:
+                del _workspaces[key]
+                dropped_handles.append(val)
+        dropped_contexts = list(_contexts.values())
+        _contexts.clear()
+    del dropped_handles
+    del dropped_contexts
 
 
 # -- PyTorch CUDA library preloading -----------------------------------------------------------------------
@@ -336,6 +356,25 @@ def load_conv(manifest: Any, op: str, buckets: "Mapping[str, int] | None", arch:
         with _lock:
             nc = _convs.setdefault(key, nc)
     return nc
+
+
+def load_zero_kernels(device_index: int) -> Any:
+    """Load (and retain) Rust's embedded `NativeZeroKernels` for ``device_index`` until :func:`clear_caches`.
+
+    Keeps the underlying `CUlibrary`/`CUmodule` alive across `PlanRunner` and `SharedArena` garbage
+    collection so already-captured `torch.cuda.CUDAGraph`s stay valid, matching :data:`_kernels`.
+    Returns ``None`` when PTX JIT is unavailable so plan memset steps fall back to ``cuMemsetD8Async``.
+    """
+    with _lock:
+        zk = _zero_kernels.get(device_index)
+    if zk is not None:
+        return zk
+    ctx = context_for(device_index)
+    zk = ctx.try_load_zero_kernels()
+    if zk is not None:
+        with _lock:
+            zk = _zero_kernels.setdefault(device_index, zk)
+    return zk
 
 
 def preload_library_entries(

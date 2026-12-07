@@ -597,3 +597,87 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
         assert rust_pending[0] == 0
     finally:
         reset_zero_state()
+
+
+def test_native_runtime_load_zero_kernels_retains_and_clear_caches_synchronizes_before_drop(monkeypatch):
+    """_native_runtime.load_zero_kernels caches per device (skipping None fallback), and clear_caches()
+    synchronizes cached devices before dropping zeroing kernel handles (leaving them intact if sync raises)."""
+    import sys
+
+    from tilefish import _native_runtime
+
+    events: list[str] = []
+
+    class FakeZeroHandle:
+        def __del__(self) -> None:
+            events.append("drop_zero")
+
+    class FakeCtx:
+        def __init__(self) -> None:
+            self.load_calls = 0
+            self.return_none = False
+            self.fail_sync = False
+
+        def try_load_zero_kernels(self):
+            self.load_calls += 1
+            if self.return_none:
+                return None
+            return FakeZeroHandle()
+
+        def synchronize(self) -> None:
+            events.append("sync_ctx")
+            if self.fail_sync:
+                raise RuntimeError("capture active")
+
+    fake_ctx = FakeCtx()
+
+    def fake_context_for(dev: int):
+        _native_runtime._contexts[dev] = fake_ctx
+        return fake_ctx
+
+    # Ensure torch CUDA sync branch is not taken so we deterministically exercise ctx.synchronize().
+    class FakeTorchCuda:
+        @staticmethod
+        def is_initialized() -> bool:
+            return False
+
+    class FakeTorchMod:
+        cuda = FakeTorchCuda
+
+    _native_runtime.clear_caches()
+    monkeypatch.setattr(_native_runtime, "context_for", fake_context_for)
+    monkeypatch.setitem(sys.modules, "torch", FakeTorchMod)
+
+    try:
+        # 1. None (PTX JIT fallback) is not stored in _zero_kernels.
+        fake_ctx.return_none = True
+        assert _native_runtime.load_zero_kernels(0) is None
+        assert not _native_runtime._zero_kernels
+        assert fake_ctx.load_calls == 1
+
+        # 2. Loaded handle is cached per device and reused without reloading.
+        fake_ctx.return_none = False
+        h1 = _native_runtime.load_zero_kernels(0)
+        assert isinstance(h1, FakeZeroHandle)
+        assert _native_runtime._zero_kernels[0] is h1
+        assert _native_runtime.load_zero_kernels(0) is h1
+        assert fake_ctx.load_calls == 2
+
+        # 3. If synchronize fails (e.g., active capture), clear_caches must not clear or drop the handle.
+        del h1
+        fake_ctx.fail_sync = True
+        with pytest.raises(RuntimeError, match="capture active"):
+            _native_runtime.clear_caches()
+        assert 0 in _native_runtime._zero_kernels
+        assert events == ["sync_ctx"]
+
+        # 4. Once synchronize succeeds, device is synchronized strictly before the handle is dropped.
+        events.clear()
+        fake_ctx.fail_sync = False
+        _native_runtime.clear_caches()
+        assert not _native_runtime._zero_kernels
+        assert not _native_runtime._contexts
+        assert events == ["sync_ctx", "drop_zero"]
+    finally:
+        fake_ctx.fail_sync = False
+        _native_runtime.clear_caches()

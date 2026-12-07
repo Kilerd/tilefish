@@ -8,9 +8,11 @@ garbage first, so a missing memset shows. Plan replay, plan jit and the referenc
 """
 
 import ctypes
+import gc
 import os
 import subprocess
 import sys
+import weakref
 from collections import Counter
 
 import pytest
@@ -25,7 +27,7 @@ import gpu_kernels_plans as k  # noqa: E402
 from gpu_util import randn, same_bytes  # noqa: E402
 
 import tilefish  # noqa: E402
-from tilefish import Tensor, _cuda, _zero, f32, runtime  # noqa: E402
+from tilefish import Tensor, _cuda, _native_runtime, _zero, f32, runtime  # noqa: E402
 
 F32, I32 = torch.float32, torch.int32
 
@@ -294,8 +296,10 @@ def test_clear_caches_unloads_and_reloads_zero_kernels(exported):
     tilefish.run(k.zero_and_add, x, state, outputs=(acc, zeros), **opts)
     torch.cuda.synchronize()
     assert _zero._ctx_funcs
+    assert _native_runtime._zero_kernels
     runtime.clear_caches()
     assert not _zero._ctx_funcs and not _zero._libraries
+    assert not _native_runtime._zero_kernels
 
     runtime.prepare(k.zero_and_add, **opts)
     s = torch.cuda.Stream()
@@ -1069,3 +1073,85 @@ print("SCENARIO_OK")
     assert "SCENARIO_OK" in proc.stdout, (
         f"scenario={scenario} missing SCENARIO_OK\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )
+
+
+def test_clear_caches_unloads_native_zero_kernels_without_leak(tmp_path):
+    """clear_caches() drops the sole retained NativeZeroKernels handle (unloading its CUlibrary),
+    while keeping it loaded across PlanRunner drops before clear_caches()."""
+    torch.zeros(1, device="cuda")
+
+    @tilefish.graph
+    def zero_small_unload(x: Tensor[8, 64, f32]):
+        return tilefish.zeros_like(x)
+
+    pdir = tmp_path / "zero_unload"
+    p = runtime.export(zero_small_unload, pdir, overwrite=True)
+    runtime.clear_caches()
+    assert not _native_runtime._zero_kernels
+
+    s = torch.cuda.Stream()
+    x = torch.randn((8, 64), dtype=torch.float32, device="cuda")
+    y = torch.full((8, 64), 9.0, dtype=torch.float32, device="cuda")
+
+    def capture_zero_func(runner):
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g, stream=s):
+            runner(x, outputs=y)
+        s.synchronize()
+        cu_g = drv.CUgraph(g.raw_cuda_graph())
+        _, n = _cuda._check(drv.cuGraphGetNodes(cu_g, 0), "cuGraphGetNodes(count)")
+        nodes, _ = _cuda._check(drv.cuGraphGetNodes(cu_g, n), "cuGraphGetNodes")
+        assert len(nodes) == 1
+        fn = int(_cuda._check(drv.cuGraphKernelNodeGetParams(nodes[0]), "cuGraphKernelNodeGetParams")[0].func)
+        return g, fn
+
+    r1 = runtime.prepare(zero_small_unload, mode="replay", plan=pdir, pin=p.digest, ordering="stream")
+    assert r1._can_run_native()
+    g1, fn1 = capture_zero_func(r1)
+
+    assert 0 in _native_runtime._zero_kernels
+    zk = _native_runtime._zero_kernels[0]
+    zk_weak = weakref.ref(zk)
+    assert zk.strong_count >= 2, f"expected cache + executor to share ZeroKernels, got {zk.strong_count}"
+
+    # Dropping r1 leaves only _native_runtime._zero_kernels holding Arc<ZeroKernels>; module stays loaded.
+    del r1
+    gc.collect()
+    assert zk.strong_count == 1, f"expected only _native_runtime to retain ZeroKernels, got {zk.strong_count}"
+
+    r2 = runtime.prepare(zero_small_unload, mode="replay", plan=pdir, pin=p.digest, ordering="stream")
+    g2, fn2 = capture_zero_func(r2)
+    assert fn2 == fn1, f"zeroing kernel library must stay loaded across runner drop: {hex(fn1)} != {hex(fn2)}"
+
+    del r2, g1, g2, zk
+    gc.collect()
+    assert zk_weak() is not None, "NativeZeroKernels must remain strongly retained until clear_caches()"
+
+    # clear_caches() releases the sole remaining owner (strong_count 1 -> 0), executing cuLibraryUnload.
+    runtime.clear_caches()
+    gc.collect()
+    assert not _native_runtime._zero_kernels
+    assert zk_weak() is None, "NativeZeroKernels leaked across clear_caches()"
+
+    # Hold dummy CUlibrary allocations while reloading so a fresh load cannot recycle the exact old slot.
+    drv_mod = _cuda._driver()
+    ptx_bytes = _zero.ZERO_PTX.encode("ascii") + b"\x00"
+    dummy_libs = [
+        _cuda._check(drv_mod.cuLibraryLoadData(ptx_bytes, [], [], 0, [], [], 0), "cuLibraryLoadData")[0]
+        for _ in range(16)
+    ]
+    try:
+        r3 = runtime.prepare(zero_small_unload, mode="replay", plan=pdir, pin=p.digest, ordering="stream")
+        g3, fn3 = capture_zero_func(r3)
+        assert fn3 != fn1, f"expected freshly loaded zeroing library after clear_caches(), got same {hex(fn3)}"
+        y.fill_(9.0)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(s):
+            g3.replay()
+        s.synchronize()
+        assert bool((y == 0.0).all())
+        del r3, g3
+    finally:
+        for lib in dummy_libs:
+            drv_mod.cuLibraryUnload(lib)
+        runtime.clear_caches()
