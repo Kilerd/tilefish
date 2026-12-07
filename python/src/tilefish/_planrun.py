@@ -1589,7 +1589,7 @@ class PlanRunner:
         t0 = param_tensors[0]
         try:
             if not t0.is_cuda:
-                raise TilefishRuntimeError(f"jit and replay run on a CUDA device; the tensors are on {t0.device}")
+                return self._run_python(args, kwargs, outputs, None, None, _prebound_weights=prebound)
             index = int(t0.get_device())
         except AttributeError:
             return self._run_python(args, kwargs, outputs, None, None, _prebound_weights=prebound)

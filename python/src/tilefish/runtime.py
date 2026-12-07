@@ -1515,7 +1515,12 @@ class OpRunner:
     Verification (manifest pin, cubin hashes, source/IR digest, launch config, and module loading)
     happens once in :func:`prepare_op`. Each call dispatches directly to the verified Rust
     ``NativeKernel`` on the target CUDA device while still enforcing every runtime precondition
-    (dtypes, shapes, buckets, alignment, contiguity, aliasing, device, and grid limits) before launch.
+    (dtypes, shapes, buckets, alignment, contiguity, storage bounds, aliasing, device, and grid
+    limits) before launch.
+
+    A runner freezes the verified manifest/cubins, target device, selected buckets, and active
+    :func:`sm_partition` observed at :func:`prepare_op` time (no hot-reload; re-call
+    :func:`prepare_op` after re-exporting or inside another :func:`sm_partition` scope).
     """
 
     def __init__(
@@ -1528,6 +1533,8 @@ class OpRunner:
         device_index: int,
         torch_mod: Any,
         entries: "list[tuple[CompileSpec, BuiltKernel, Any]]",
+        sm_partition: "int | None" = None,
+        cuda_mod: Any = None,
     ) -> None:
         self._target = target
         self._extern = extern
@@ -1535,6 +1542,10 @@ class OpRunner:
         self._manifest_digest = manifest_digest
         self._arch = arch
         self._device_index = device_index
+        self._sm_partition = sm_partition
+        if cuda_mod is None:
+            from . import _cuda as cuda_mod
+        self._cuda_mod = cuda_mod
         self._torch = torch_mod
         self._torch_device = torch_mod.device("cuda", device_index)
         self._get_raw_stream = getattr(getattr(torch_mod, "_C", None), "_cuda_getCurrentRawStream", None)
@@ -1685,8 +1696,47 @@ class OpRunner:
         """The bucket combinations loaded into this runner."""
         return tuple(dict(b) for b in self._buckets)
 
+    @property
+    def sm_partition(self) -> "int | None":
+        """The :func:`sm_partition` active when this runner was prepared (``None`` for the whole device)."""
+        return self._sm_partition
+
     def __repr__(self) -> str:
-        return f"<OpRunner {self._name!r} arch={self._arch} device={self._device_index} buckets={len(self._entries)}>"
+        part = "" if self._sm_partition is None else f" sm_partition={self._sm_partition}"
+        return f"<OpRunner {self._name!r} arch={self._arch} device={self._device_index} buckets={len(self._entries)}{part}>"
+
+    def _resolve_stream(self, stream: Any) -> "tuple[int, Any]":
+        torch = self._torch
+        if isinstance(stream, int) and not isinstance(stream, bool):
+            if stream < 0:
+                raise TilefishRuntimeError(f"stream= raw stream handle must be non-negative, got {stream!r}")
+            stream_ptr = stream
+            stream_obj = (
+                torch.cuda.default_stream(self._device_index)
+                if stream_ptr == 0
+                else torch.cuda.ExternalStream(stream_ptr, device=self._torch_device)
+            )
+            return stream_ptr, stream_obj
+        if hasattr(stream, "cuda_stream"):
+            sdev = getattr(stream, "device", None)
+            if sdev is not None:
+                sidx = getattr(sdev, "index", None)
+                if sidx is not None and int(sidx) != self._device_index:
+                    raise TilefishRuntimeError(
+                        f"stream= belongs to CUDA device {sidx}, but this OpRunner is bound to device {self._device_index}"
+                    )
+            stream_ptr = int(stream.cuda_stream)
+            stream_cls = getattr(torch.cuda, "Stream", None)
+            if stream_cls is not None and isinstance(stream, stream_cls):
+                stream_obj = stream
+            else:
+                stream_obj = (
+                    torch.cuda.default_stream(self._device_index)
+                    if stream_ptr == 0
+                    else torch.cuda.ExternalStream(stream_ptr, device=self._torch_device)
+                )
+            return stream_ptr, stream_obj
+        raise TilefishRuntimeError(f"stream= must be a CUDA stream or raw stream handle, got {stream!r}")
 
     def _bind_args(self, args: "tuple[Any, ...]", kwargs: "dict[str, Any]") -> "tuple[tuple[Any, ...], dict[str, int] | None, dict[str, Any]]":
         try:
@@ -1742,7 +1792,13 @@ class OpRunner:
             self._alloc_cache[shape_key] = tuple(specs)
         return tuple(outs)
 
-    def _assemble_tensors(self, in_tensors: "tuple[Any, ...]", out_tensors: "tuple[Any, ...]", nk: Any) -> "tuple[Any, ...]":
+    def _assemble_tensors(
+        self,
+        in_tensors: "tuple[Any, ...]",
+        out_tensors: "tuple[Any, ...]",
+        nk: Any,
+        target_stream: Any = None,
+    ) -> "tuple[Any, ...]":
         if self._direct_concat:
             return (*in_tensors, *out_tensors)
         slot_plan = self._uniform_slot_plan if self._uniform_slot_plan is not None else self._slot_plan_by_nk[id(nk)]
@@ -1757,7 +1813,12 @@ class OpRunner:
         dims = bind_outputs(self._name, self._extern_sig, {k: infos[k] for k in self._result_names}, dims)
         grid = eval_grid(spec, _grid_of(self._extern, spec), dims)
         need = _native_runtime._scratch_bytes_for_kernel(self._torch, built, grid, self._device_index)
-        scratch = _native_runtime._workspace_tensor(self._torch, self._device_index, "kernel_scratch", need)
+        if target_stream is not None:
+            with self._torch.cuda.stream(target_stream):
+                scratch = _native_runtime._workspace_tensor(self._torch, self._device_index, "kernel_scratch", need)
+            scratch.record_stream(target_stream)
+        else:
+            scratch = _native_runtime._workspace_tensor(self._torch, self._device_index, "kernel_scratch", need)
         return tuple(
             in_tensors[idx] if src == 0 else (out_tensors[idx] if src == 1 else scratch)
             for src, idx in slot_plan
@@ -1795,6 +1856,30 @@ class OpRunner:
         )
 
     def __call__(self, *args: Any, outputs: Any = None, stream: Any = None, **kwargs: Any) -> Any:
+        """Launch the prepared kernel on ``stream`` (default: the current CUDA stream of the bound device).
+
+        When ``outputs=None``, output tensors (and any kernel scratch buffer) are allocated on ``stream`` so
+        PyTorch's caching allocator tracks their lifetime on the launching stream. Cross-stream synchronization
+        for caller-supplied inputs and ``outputs=`` (waiting for producers, keeping buffers alive or calling
+        ``record_stream``, and waiting before consuming results on another stream) is the caller's responsibility.
+        """
+        cur_partition = self._cuda_mod.current_partition()
+        if cur_partition != self._sm_partition:
+            raise TilefishRuntimeError(
+                f"OpRunner for '{self._name}' was prepared with sm_partition={self._sm_partition!r}, "
+                f"but the current sm_partition is {cur_partition!r}: prepare a separate runner inside the target "
+                "tilefish.runtime.sm_partition(...) scope"
+            )
+
+        if stream is None:
+            if self._get_raw_stream is not None:
+                stream_ptr = int(self._get_raw_stream(self._device_index))
+            else:
+                stream_ptr = int(self._torch.cuda.current_stream(self._device_index).cuda_stream)
+            target_stream = None
+        else:
+            stream_ptr, target_stream = self._resolve_stream(stream)
+
         explicit_consts: "dict[str, Any] | None" = None
         if self._fast_pos_inputs and not kwargs and len(args) == self._n_in:
             in_tensors = args
@@ -1833,6 +1918,9 @@ class OpRunner:
                 out_tensors = tuple(outputs)
         elif self._n_out == 0:
             out_tensors = ()
+        elif target_stream is not None:
+            with self._torch.cuda.stream(target_stream):
+                out_tensors = self._alloc_outputs(in_tensors)
         else:
             out_tensors = self._alloc_outputs(in_tensors)
 
@@ -1871,19 +1959,7 @@ class OpRunner:
         if self._direct_concat:
             tensors: "tuple[Any, ...]" = (*in_tensors, *out_tensors)
         else:
-            tensors = self._assemble_tensors(in_tensors, out_tensors, nk)
-
-        if stream is None:
-            if self._get_raw_stream is not None:
-                stream_ptr = int(self._get_raw_stream(self._device_index))
-            else:
-                stream_ptr = int(self._torch.cuda.current_stream(self._device_index).cuda_stream)
-        elif isinstance(stream, int) and not isinstance(stream, bool):
-            stream_ptr = stream
-        elif hasattr(stream, "cuda_stream"):
-            stream_ptr = int(stream.cuda_stream)
-        else:
-            raise TilefishRuntimeError(f"stream= must be a CUDA stream or raw stream handle, got {stream!r}")
+            tensors = self._assemble_tensors(in_tensors, out_tensors, nk, target_stream=target_stream)
 
         nk.launch(stream_ptr, tensors, given_dict)
 
@@ -1908,9 +1984,11 @@ def prepare_op(
 
     All one-time checks happen here: trust anchor validation (``pin=`` or ``trust_directory=True``), manifest and cubin digest
     verification, Triton/Gluon/CuTe IR staleness checks (under :func:`tilefish._ir.frontend_scope` so the frontend runs once per
-    distinct kernel configuration), launch config validation, and CUDA module loading. Each call to the returned runner still
-    enforces every runtime precondition (dtypes, shapes, buckets, alignment, contiguity, aliasing, device, and grid limits) in the
-    Rust runtime before launching.
+    distinct kernel configuration), launch config validation, and CUDA module loading. The returned runner freezes the verified
+    manifest/cubins (no hot-reload; call ``prepare_op`` again after re-exporting), the target CUDA ``device``, the selected
+    ``buckets``, and the active :func:`sm_partition` (calling the runner under a different ``sm_partition`` raises
+    :class:`~tilefish.errors.TilefishRuntimeError`). Each call still enforces every runtime precondition (dtypes, shapes, buckets,
+    alignment, contiguity, storage bounds, aliasing, device, and grid limits) in the Rust runtime before launching.
     """
     if isinstance(op, GraphOp) and not isinstance(op, KernelOp):
         raise TilefishRuntimeError("prepare_op takes a single @tilefish.extern or @tilefish.kernel; use tilefish.runtime.prepare for a @tilefish.graph")
@@ -1947,6 +2025,8 @@ def prepare_op(
         )
 
     torch = _torch()
+    if hasattr(torch.cuda, "init"):
+        torch.cuda.init()
     if device is None:
         device_index = int(torch.cuda.current_device())
     else:
@@ -1982,8 +2062,9 @@ def prepare_op(
                 seen.add(bkey)
                 selected_specs.append(spec)
 
-    from . import _native_runtime
+    from . import _cuda, _native_runtime
 
+    sm_partition = _cuda.current_partition()
     entries: list[tuple[CompileSpec, BuiltKernel, Any]] = []
     pinned = pin is not None
     with _ir.frontend_scope():
@@ -2001,6 +2082,8 @@ def prepare_op(
         device_index=device_index,
         torch_mod=torch,
         entries=entries,
+        sm_partition=sm_partition,
+        cuda_mod=_cuda,
     )
 
 
