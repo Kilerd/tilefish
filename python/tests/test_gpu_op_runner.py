@@ -446,6 +446,131 @@ def test_prepare_op_stream_allocates_outputs_and_scratch_on_target_stream(tmp_pa
     assert torch.equal(ys, xs * 2.0)
 
 
+@pytest.mark.parametrize("mode", ["A", "B", "C"])
+def test_prepare_op_and_run_shared_scratch_cross_stream_lifetime(tmp_path, mode):
+    """Shared `kernel_scratch` must defer reuse across default-stream and `stream=` launches in both OpRunner and `run`."""
+    import numpy as np
+    from cuda.bindings import driver as drv
+
+    from tilefish import _native_runtime
+
+    m_dir = tmp_path / f"manifest_scratch_{mode}"
+    m = runtime.export(lk.desc_scale, m_dir)
+    _native_runtime.clear_caches()
+    runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+    s = torch.cuda.Stream()
+    x_med = torch.randn((1000, 64), dtype=torch.float32, device="cuda")
+    x_big = torch.randn((4000, 64), dtype=torch.float32, device="cuda")
+
+    if mode == "C":
+        tilefish.run(lk.desc_scale, torch.randn((100, 64), dtype=torch.float32, device="cuda"), mode="replay", manifest=m_dir, pin=m.digest)
+    torch.cuda.synchronize()
+
+    if mode == "A":
+        runner(x_med)
+        torch.cuda.synchronize()
+        alloc_stream = torch.cuda.current_stream()
+    else:
+        runner(x_med, stream=s)
+        s.synchronize()
+        alloc_stream = s
+
+    ws = _native_runtime._workspaces[(0, "kernel_scratch")]
+    wptr, wn = ws.data_ptr(), ws.numel()
+    del ws
+
+    if mode == "A":
+        with torch.cuda.stream(s):
+            torch.cuda._sleep(800_000_000)
+        y = runner(x_med, stream=s)
+        runner(x_big)
+    else:
+        torch.cuda._sleep(800_000_000)
+        if mode == "B":
+            y = runner(x_med)
+        else:
+            y = tilefish.run(lk.desc_scale, x_med, mode="replay", manifest=m_dir, pin=m.digest)
+        runner(x_big, stream=s)
+
+    alloc_stream.synchronize()
+    held = []
+    v = None
+    with torch.cuda.stream(alloc_stream):
+        for _ in range(64):
+            t = torch.empty(64 << 10, dtype=torch.uint8, device="cuda")
+            held.append(t)
+            if t.data_ptr() <= wptr and wptr + wn <= t.data_ptr() + t.numel():
+                v = t[wptr - t.data_ptr() : wptr - t.data_ptr() + wn]
+                break
+    if v is None:
+        v = held[-1][:wn]
+
+    err, h = drv.cuStreamCreate(drv.CUstream_flags.CU_STREAM_NON_BLOCKING.value)
+    assert err == drv.CUresult.CUDA_SUCCESS
+    try:
+        (e1,) = drv.cuMemsetD8Async(v.data_ptr(), 0x5A, wn, h)
+        (e2,) = drv.cuStreamSynchronize(h)
+        host = np.empty(wn, dtype=np.uint8)
+        (e3,) = drv.cuMemcpyDtoHAsync(host.ctypes.data, v.data_ptr(), wn, h)
+        (e4,) = drv.cuStreamSynchronize(h)
+        assert all(e == drv.CUresult.CUDA_SUCCESS for e in (e1, e2, e3, e4))
+        assert bool((host == 0x5A).all())
+
+        torch.cuda.synchronize()
+        host2 = np.empty(wn, dtype=np.uint8)
+        (e5,) = drv.cuMemcpyDtoH(host2.ctypes.data, v.data_ptr(), wn)
+        assert e5 == drv.CUresult.CUDA_SUCCESS
+    finally:
+        drv.cuStreamDestroy(h)
+
+    assert v.data_ptr() != wptr, f"mode {mode}: allocator reused old workspace while another stream was still using it"
+    assert int((host2 != 0x5A).sum()) == 0, f"mode {mode}: new tensor bytes were overwritten by queued scratch user"
+    assert torch.equal(y, x_med * 2.0)
+
+
+def test_prepare_op_scratch_growth_on_target_stream_does_not_reuse_busy_current_stream_block(tmp_path):
+    """Allocating/growing scratch for `runner(..., stream=s2)` must not steal a freed-but-in-flight block from current stream `s1`."""
+    from tilefish import _native_runtime
+
+    m_dir = tmp_path / "manifest_scratch_d"
+    m = runtime.export(lk.desc_scale, m_dir)
+    _native_runtime.clear_caches()
+    runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+    s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+    x_med = torch.randn((1000, 64), dtype=torch.float32, device="cuda")
+    y_pre = torch.empty_like(x_med)
+
+    # Warm both streams so neither launch triggers a synchronizing cudaMalloc, then drop cached scratch.
+    runner(x_med, outputs=y_pre, stream=s2)
+    s2.synchronize()
+    _native_runtime._workspaces.clear()
+    _native_runtime._workspace_streams.clear()
+
+    with torch.cuda.stream(s1):
+        tmp = torch.ones(1024, dtype=torch.float32, device="cuda")  # 4096 bytes, matching x_med scratch block size
+        out0 = torch.empty_like(tmp)
+        torch.mul(tmp, 2.0, out=out0)
+        s1.synchronize()
+        tptr = tmp.data_ptr()
+
+        torch.cuda._sleep(800_000_000)
+        ev1 = torch.cuda.Event()
+        ev1.record(s1)
+        torch.mul(tmp, 2.0, out=out0)
+        del tmp
+
+        # Launching on idle non-blocking stream `s2` must allocate `kernel_scratch` on `s2` (never stealing `tmp`'s block).
+        runner(x_med, outputs=y_pre, stream=s2)
+
+    wptr = _native_runtime._workspaces[(0, "kernel_scratch")].data_ptr()
+    s2.synchronize()
+    assert not ev1.query(), "current stream s1 finished before s2 completed; sleep was too short to test the race"
+    torch.cuda.synchronize()
+    assert wptr != tptr, "scratch allocation on stream=s2 reused an in-flight block from current stream s1"
+    assert torch.equal(out0, torch.full_like(out0, 2.0))
+    assert torch.equal(y_pre, x_med * 2.0)
+
+
 def test_prepare_op_succeeds_before_torch_cuda_init_in_fresh_process(tmp_path, helper_mod):
     """`prepare_op` and `NativeManifest.kernel` must succeed in a cold process before any torch CUDA tensor/init."""
     m_dir = tmp_path / "manifest_cold"
@@ -453,14 +578,17 @@ def test_prepare_op_succeeds_before_torch_cuda_init_in_fresh_process(tmp_path, h
     mod_dir = str(helper_mod.parent)
     this_dir = str(pathlib.Path(__file__).resolve().parent)
 
-    # 1. Direct NativeManifest.kernel WITHOUT torch.cuda.init() (exercises Rust context binding in manifest.rs).
+    # 1. Direct NativeManifest.kernel WITHOUT torch.cuda.init() (exercises Rust context binding in crates/tilefish).
     code_native = f"""
+from cuda.bindings import driver as drv
 import tilefish
 from tilefish import _native
 nm = _native.NativeManifest.load({str(m_dir)!r}, pin={m.digest!r})
 ctx = _native.NativeContext.primary(0)
 nk = nm.kernel(ctx, "ext_multi_bucket", buckets={{"M": 16}})
 assert nk.stem.startswith("ext_multi_bucket")
+err, cur = drv.cuCtxGetCurrent()
+assert err == drv.CUresult.CUDA_SUCCESS and int(cur) == 0, f"expected no current ctx, got {{cur!r}}"
 print("NATIVE_COLD_OK")
 """
     res_native = subprocess.run([sys.executable, "-c", code_native], capture_output=True, text=True, check=False)

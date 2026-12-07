@@ -461,3 +461,95 @@ def test_op_runner_enforces_sm_partition_and_allocates_on_stream_cpu():
     with pytest.raises(TilefishRuntimeError, match="CUDA stream or raw stream handle"):
         runner(x, stream="bad")
     assert len(launches) == n_before
+
+
+def test_workspace_tensor_tracks_stream_and_records_cross_stream_uses():
+    import contextlib
+
+    from tilefish import _native_runtime
+
+    active_streams: list[int] = [0]
+    alloc_records: list[tuple[int, int]] = []
+
+    class _FakeStream:
+        def __init__(self, ptr: int, device_index: int = 0) -> None:
+            self.cuda_stream = ptr
+            self.device = SimpleNamespace(type="cuda", index=device_index)
+
+    class _FakeBuf:
+        def __init__(self, nbytes: int, alloc_stream: int) -> None:
+            self._nbytes = nbytes
+            self.alloc_stream = alloc_stream
+            self.recorded: list[int] = []
+
+        def numel(self) -> int:
+            return self._nbytes
+
+        def record_stream(self, s) -> None:
+            self.recorded.append(int(s.cuda_stream))
+
+    class _FakeCudaMod:
+        @staticmethod
+        @contextlib.contextmanager
+        def device(idx):
+            yield
+
+        @staticmethod
+        def current_stream(idx=0):
+            return _FakeStream(active_streams[-1], idx)
+
+        @staticmethod
+        @contextlib.contextmanager
+        def stream(s):
+            active_streams.append(int(s.cuda_stream))
+            try:
+                yield
+            finally:
+                active_streams.pop()
+
+    class _FakeTorch:
+        uint8 = "torch.uint8"
+        cuda = _FakeCudaMod
+
+        @staticmethod
+        def empty(nbytes, *, dtype, device):
+            alloc_records.append((int(nbytes), active_streams[-1]))
+            return _FakeBuf(int(nbytes), active_streams[-1])
+
+    _native_runtime.clear_caches()
+    try:
+        s1 = _FakeStream(0x1111)
+        s2 = _FakeStream(0x2222)
+        ptds = _FakeStream(2)
+
+        # Initial allocation on default stream (0): same-stream reuse does not call record_stream.
+        b0 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 1024)
+        assert b0.alloc_stream == 0 and b0.recorded == []
+        assert _native_runtime._workspace_streams[(0, "kernel_scratch")] == 0
+        assert _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 512) is b0
+        assert b0.recorded == []
+
+        # Cross-stream reuse on s1 calls record_stream(s1).
+        assert _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 1024, launch_stream=s1) is b0
+        assert b0.recorded == [0x1111]
+
+        # Growing on s1 allocates the new buffer on s1 and updates its tracked allocation stream.
+        b1 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 4096, launch_stream=s1)
+        assert b1 is not b0 and b1.alloc_stream == 0x1111 and b1.recorded == []
+        assert _native_runtime._workspace_streams[(0, "kernel_scratch")] == 0x1111
+
+        # Subsequent reuse on default stream (0) or s2 records both streams on b1.
+        assert _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 2048) is b1
+        assert _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 2048, launch_stream=s2) is b1
+        assert b1.recorded == [0, 0x2222]
+
+        # Per-thread default stream (0x2) always calls record_stream even when allocated on 0x2.
+        b2 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 8192, launch_stream=ptds)
+        assert b2.alloc_stream == 2 and b2.recorded == [2]
+        assert _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 4096, launch_stream=ptds) is b2
+        assert b2.recorded == [2, 2]
+
+        assert alloc_records == [(1024, 0), (4096, 0x1111), (8192, 2)]
+    finally:
+        _native_runtime.clear_caches()
+        assert (0, "kernel_scratch") not in _native_runtime._workspace_streams
