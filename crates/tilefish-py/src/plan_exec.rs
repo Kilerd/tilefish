@@ -187,37 +187,6 @@ fn step_err(e: Error, what: &str) -> Error {
     }
 }
 
-fn extract_seq(py: Python<'_>, obj: &Bound<'_, PyAny>, expected_len: usize) -> PyResult<Vec<OwnedTensor>> {
-    if let Ok(tup) = obj.downcast::<PyTuple>() {
-        if tup.len() != expected_len {
-            return Err(runtime_err(py, format!("expected {expected_len} external tensor(s), got {}", tup.len())));
-        }
-        let mut out = Vec::with_capacity(expected_len);
-        for item in tup.iter() {
-            out.push(OwnedTensor::from_py(py, &item, Access::InOut)?);
-        }
-        return Ok(out);
-    }
-    if let Ok(list) = obj.downcast::<PyList>() {
-        if list.len() != expected_len {
-            return Err(runtime_err(py, format!("expected {expected_len} external tensor(s), got {}", list.len())));
-        }
-        let mut out = Vec::with_capacity(expected_len);
-        for item in list.iter() {
-            out.push(OwnedTensor::from_py(py, &item, Access::InOut)?);
-        }
-        return Ok(out);
-    }
-    let mut out = Vec::with_capacity(expected_len);
-    for item in obj.try_iter()? {
-        out.push(OwnedTensor::from_py(py, &item?, Access::InOut)?);
-    }
-    if out.len() != expected_len {
-        return Err(runtime_err(py, format!("expected {expected_len} external tensor(s), got {}", out.len())));
-    }
-    Ok(out)
-}
-
 fn exec_arg_ptr(a: &ExecArg, bases: &[u64]) -> u64 {
     let off = a.view.as_ref().map_or(0, |(_, offset)| *offset as u64);
     bases[a.buffer] + off * a.dtype.size() as u64
@@ -249,32 +218,155 @@ pub(crate) struct NativePlanExecutor {
     staging: Mutex<Option<PinnedStaging>>,
 }
 
-// SAFETY: `OnceLock<ExecBucket>` holds `Kernel`/`Gemm`/`Conv` (all `Send + Sync` in `tilefish`);
-// `staging` is guarded by `Mutex`.
-unsafe impl Sync for NativePlanExecutor {}
-
 impl NativePlanExecutor {
+    fn extract_externals(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        expected_len: usize,
+    ) -> PyResult<Vec<OwnedTensor>> {
+        if let Ok(tup) = obj.downcast::<PyTuple>() {
+            if tup.len() != expected_len {
+                return Err(runtime_err(py, format!("expected {expected_len} external tensor(s), got {}", tup.len())));
+            }
+            let mut out = Vec::with_capacity(expected_len);
+            for (ext_idx, item) in tup.iter().enumerate() {
+                match OwnedTensor::from_py(py, &item, Access::InOut) {
+                    Ok(t) => out.push(t),
+                    Err(err) => return Err(self.classify_extract_err(py, ext_idx, &item, err)),
+                }
+            }
+            return Ok(out);
+        }
+        if let Ok(list) = obj.downcast::<PyList>() {
+            if list.len() != expected_len {
+                return Err(runtime_err(py, format!("expected {expected_len} external tensor(s), got {}", list.len())));
+            }
+            let mut out = Vec::with_capacity(expected_len);
+            for (ext_idx, item) in list.iter().enumerate() {
+                match OwnedTensor::from_py(py, &item, Access::InOut) {
+                    Ok(t) => out.push(t),
+                    Err(err) => return Err(self.classify_extract_err(py, ext_idx, &item, err)),
+                }
+            }
+            return Ok(out);
+        }
+        let mut out = Vec::with_capacity(expected_len);
+        for (ext_idx, item_res) in obj.try_iter()?.enumerate() {
+            let item = item_res?;
+            if ext_idx >= expected_len {
+                return Err(runtime_err(py, format!("expected {expected_len} external tensor(s), got more")));
+            }
+            match OwnedTensor::from_py(py, &item, Access::InOut) {
+                Ok(t) => out.push(t),
+                Err(err) => return Err(self.classify_extract_err(py, ext_idx, &item, err)),
+            }
+        }
+        if out.len() != expected_len {
+            return Err(runtime_err(py, format!("expected {expected_len} external tensor(s), got {}", out.len())));
+        }
+        Ok(out)
+    }
+
+    /// Cold error path: aligns non-CUDA device and unsupported-dtype extraction failures with
+    /// Python's `TilefishPreconditionError` kinds while leaving `TilefishTypeError` untouched.
+    fn classify_extract_err(&self, py: Python<'_>, ext_idx: usize, item: &Bound<'_, PyAny>, err: PyErr) -> PyErr {
+        let is_runtime = err
+            .get_type(py)
+            .name()
+            .ok()
+            .and_then(|s| s.to_cow().ok().map(|c| c == "TilefishRuntimeError"))
+            .unwrap_or(false);
+        if !is_runtime {
+            return err;
+        }
+        let buf = &self.buffers[self.external_bufs[ext_idx]];
+        let is_output = ext_idx >= self.n_param_exts;
+        if let Ok(dtype_obj) = item.getattr(intern!(py, "dtype")) {
+            let parsed = lookup_torch_dtype(py, &dtype_obj).or_else(|| {
+                let s = dtype_obj.str().ok()?;
+                let cow = s.to_cow().ok()?;
+                parse_dtype(py, &cow).ok()
+            });
+            if parsed != Some(buf.dtype) {
+                let got = dtype_obj.str().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|_| "?".to_owned());
+                return to_py_err(
+                    py,
+                    Error::Precondition {
+                        kind: if is_output { PreconditionKind::Shape } else { PreconditionKind::Dtype },
+                        arg: Some(buf.name.clone()),
+                        message: format!(
+                            "argument '{}' has dtype {got}, but the signature requires {}",
+                            buf.name,
+                            buf.dtype.name()
+                        ),
+                    },
+                );
+            }
+        }
+        if let Ok(is_cuda_obj) = item.getattr(intern!(py, "is_cuda"))
+            && let Ok(false) = is_cuda_obj.extract::<bool>()
+        {
+            let dev_str = item
+                .getattr(intern!(py, "device"))
+                .and_then(|d| d.str())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "non-CUDA".to_owned());
+            return to_py_err(
+                py,
+                Error::Precondition {
+                    kind: PreconditionKind::Device,
+                    arg: Some(buf.name.clone()),
+                    message: format!(
+                        "the external '{}' is on {dev_str}, but the plan runs on device {}",
+                        buf.name, self.device
+                    ),
+                },
+            );
+        }
+        err
+    }
+
+    fn shape_mismatch_err(&self, py: Python<'_>, ext_idx: usize, actual: &[usize], want: &[usize]) -> PyErr {
+        let buf = &self.buffers[self.external_bufs[ext_idx]];
+        if ext_idx < self.n_param_exts {
+            for (axis, (&a, &st)) in actual.iter().zip(&buf.static_dims).enumerate() {
+                if let Some(expected) = st
+                    && a != expected
+                {
+                    return to_py_err(
+                        py,
+                        Error::Precondition {
+                            kind: PreconditionKind::StaticSize,
+                            arg: Some(buf.name.clone()),
+                            message: format!(
+                                "{}: argument '{}': dimension {axis} is {a}, but the plan has {expected}",
+                                self.graph, buf.name
+                            ),
+                        },
+                    );
+                }
+            }
+        }
+        to_py_err(
+            py,
+            Error::Precondition {
+                kind: PreconditionKind::Shape,
+                arg: Some(buf.name.clone()),
+                message: format!("argument '{}' has shape {actual:?}, but the plan has {want:?}", buf.name),
+            },
+        )
+    }
+
     fn validate_external_basics(&self, py: Python<'_>, owned: &[OwnedTensor], count: usize) -> PyResult<()> {
         for (ext_idx, t) in owned.iter().take(count).enumerate() {
             let buf = &self.buffers[self.external_bufs[ext_idx]];
-            if t.device != self.device {
-                return Err(to_py_err(
-                    py,
-                    Error::Precondition {
-                        kind: PreconditionKind::Device,
-                        arg: Some(buf.name.clone()),
-                        message: format!(
-                            "the external '{}' is on device {}, but the plan runs on device {}",
-                            buf.name, t.device, self.device
-                        ),
-                    },
-                ));
-            }
+            let is_output = ext_idx >= self.n_param_exts;
             if t.dtype != buf.dtype {
                 return Err(to_py_err(
                     py,
                     Error::Precondition {
-                        kind: PreconditionKind::Dtype,
+                        kind: if is_output { PreconditionKind::Shape } else { PreconditionKind::Dtype },
                         arg: Some(buf.name.clone()),
                         message: format!(
                             "argument '{}' has dtype {}, but the signature requires {}",
@@ -290,7 +382,7 @@ impl NativePlanExecutor {
                 return Err(to_py_err(
                     py,
                     Error::Precondition {
-                        kind: PreconditionKind::Rank,
+                        kind: if is_output { PreconditionKind::Shape } else { PreconditionKind::Rank },
                         arg: Some(buf.name.clone()),
                         message: format!(
                             "argument '{}' has rank {} (shape {shape:?}), but the plan has rank {}",
@@ -320,11 +412,24 @@ impl NativePlanExecutor {
                 return Err(to_py_err(
                     py,
                     Error::Precondition {
-                        kind: PreconditionKind::Contiguous,
+                        kind: if is_output { PreconditionKind::Shape } else { PreconditionKind::Contiguous },
                         arg: Some(buf.name.clone()),
                         message: format!(
                             "argument '{}' is not contiguous (shape {shape:?}, strides {strides:?}): a tensor of a plan is dense and row-major",
                             buf.name
+                        ),
+                    },
+                ));
+            }
+            if t.device != self.device {
+                return Err(to_py_err(
+                    py,
+                    Error::Precondition {
+                        kind: PreconditionKind::Device,
+                        arg: Some(buf.name.clone()),
+                        message: format!(
+                            "the external '{}' is on device {}, but the plan runs on device {}",
+                            buf.name, t.device, self.device
                         ),
                     },
                 ));
@@ -476,31 +581,7 @@ impl NativePlanExecutor {
             let want = meta.shapes[bi].as_slice();
             let actual = t.shape.as_slice();
             if actual != want {
-                for (axis, (&a, &st)) in actual.iter().zip(&buf.static_dims).enumerate() {
-                    if let Some(expected) = st
-                        && a != expected
-                    {
-                        return Err(to_py_err(
-                            py,
-                            Error::Precondition {
-                                kind: PreconditionKind::StaticSize,
-                                arg: Some(buf.name.clone()),
-                                message: format!(
-                                    "{}: argument '{}': dimension {axis} is {a}, but the plan has {expected}",
-                                    self.graph, buf.name
-                                ),
-                            },
-                        ));
-                    }
-                }
-                return Err(to_py_err(
-                    py,
-                    Error::Precondition {
-                        kind: PreconditionKind::Shape,
-                        arg: Some(buf.name.clone()),
-                        message: format!("argument '{}' has shape {actual:?}, but the plan has {want:?}", buf.name),
-                    },
-                ));
+                return Err(self.shape_mismatch_err(py, ext_idx, actual, want));
             }
             let nbytes = meta.region_bytes[bi];
             let byte_off = (t.offset as u64).checked_mul(t.dtype.size() as u64);
@@ -508,16 +589,12 @@ impl NativePlanExecutor {
                 .and_then(|o| t.addr.checked_add(o))
                 .ok_or_else(|| runtime_err(py, format!("argument '{}' storage offset overflows address", buf.name)))?;
             if byte_off.and_then(|o| o.checked_add(nbytes)).is_none_or(|end| end > t.len_bytes) {
-                return Err(to_py_err(
+                return Err(type_err(
                     py,
-                    Error::Precondition {
-                        kind: PreconditionKind::Shape,
-                        arg: Some(buf.name.clone()),
-                        message: format!(
-                            "argument '{}' reaches past the end of its storage ({} bytes)",
-                            buf.name, t.len_bytes
-                        ),
-                    },
+                    format!(
+                        "argument '{}' reaches past the end of its storage ({} bytes): the storage was resized under it",
+                        buf.name, t.len_bytes
+                    ),
                 ));
             }
             let lo = u128::from(elem_ptr);
@@ -658,6 +735,22 @@ impl NativePlanExecutor {
             let ptr: u64 = val.call_method0(intern!(py, "data_ptr"))?.extract()?;
             if ptr == 0 {
                 return Err(type_err(py, format!("device scalar '{}' has data pointer 0", ds.name)));
+            }
+            let storage_offset: isize = val.call_method0(intern!(py, "storage_offset"))?.extract()?;
+            if storage_offset < 0 {
+                return Err(runtime_err(py, "negative storage_offset is not supported"));
+            }
+            let storage = val.call_method0(intern!(py, "untyped_storage"))?;
+            let storage_nbytes: u64 = storage.call_method0(intern!(py, "nbytes"))?.extract()?;
+            let reached = (storage_offset as u128).checked_add(1).and_then(|e| e.checked_mul(ds.dtype.size() as u128));
+            if reached.is_none_or(|r| r > u128::from(storage_nbytes)) {
+                return Err(type_err(
+                    py,
+                    format!(
+                        "device scalar '{}' reaches past the end of its storage ({storage_nbytes} bytes): the storage was resized under it",
+                        ds.name
+                    ),
+                ));
             }
             let is_cuda: bool = val.getattr(intern!(py, "is_cuda"))?.extract()?;
             if is_cuda {
@@ -1066,6 +1159,22 @@ impl NativePlanExecutor {
             bucket_meta.push(BucketMeta { values: bkt.values.clone(), dim_vals, shapes, region_bytes });
         }
 
+        // Fill `static_dims` for any `ShapeDim::Expr` that references no dynamic plan dim (constant expression).
+        if let Some(first_meta) = bucket_meta.first() {
+            for (bi, b) in plan_bufs.iter().enumerate() {
+                for (axis, dim) in b.shape.iter().enumerate() {
+                    if let ShapeDim::Expr(expr) = dim {
+                        let mentions_dynamic = expr
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .any(|tok| !tok.is_empty() && dim_names.iter().any(|d| d == tok));
+                        if !mentions_dynamic {
+                            buffers[bi].static_dims[axis] = Some(first_meta.shapes[bi][axis]);
+                        }
+                    }
+                }
+            }
+        }
+
         // Build O(1) direct shape extractors only when the physical axis equals the dim value in every bucket.
         let mut extractors: Vec<(usize, usize)> = Vec::with_capacity(dim_names.len());
         let mut all_direct = !bucket_meta.is_empty();
@@ -1232,7 +1341,7 @@ impl NativePlanExecutor {
 
     /// Match the bucket index for parameter externals alone (used before allocating `outputs=None`).
     fn match_bucket(&self, py: Python<'_>, param_tensors: &Bound<'_, PyAny>) -> PyResult<usize> {
-        let owned = extract_seq(py, param_tensors, self.n_param_exts)?;
+        let owned = self.extract_externals(py, param_tensors, self.n_param_exts)?;
         self.validate_external_basics(py, &owned, self.n_param_exts)?;
         let bi = self.match_bucket_index(py, &owned)?;
         let meta = &self.bucket_meta[bi];
@@ -1241,17 +1350,7 @@ impl NativePlanExecutor {
             let want = meta.shapes[bi_buf].as_slice();
             let actual = t.shape.as_slice();
             if actual != want {
-                return Err(to_py_err(
-                    py,
-                    Error::Precondition {
-                        kind: PreconditionKind::Shape,
-                        arg: Some(self.buffers[bi_buf].name.clone()),
-                        message: format!(
-                            "argument '{}' has shape {actual:?}, but the plan has {want:?}",
-                            self.buffers[bi_buf].name
-                        ),
-                    },
-                ));
+                return Err(self.shape_mismatch_err(py, ext_idx, actual, want));
             }
         }
         Ok(bi)
@@ -1276,7 +1375,7 @@ impl NativePlanExecutor {
         capturing: bool,
         before_enqueue: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<isize> {
-        let owned = extract_seq(py, externals, self.external_bufs.len())?;
+        let owned = self.extract_externals(py, externals, self.external_bufs.len())?;
         self.validate_external_basics(py, &owned, owned.len())?;
         let bucket_idx = self.match_bucket_index(py, &owned)?;
         let meta = &self.bucket_meta[bucket_idx];
