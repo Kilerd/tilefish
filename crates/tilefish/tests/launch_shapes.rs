@@ -281,3 +281,156 @@ fn a_global_scratch_is_read_strictly() {
         read(&[scratchy(256, Some(64))], &[]).unwrap().digest()
     );
 }
+
+// -- programmatic dependent launch (sm_90+) ------------------------------------------------------------------------------------------------
+
+fn pdl_triton(arch: u32, launch_pdl: bool, option: Option<bool>, num_ctas: u32) -> Kernel {
+    let mut k = Kernel::new(
+        "triton",
+        "scale",
+        arch,
+        vec![
+            common::synthetic::pointer(0, "x", "f32", "in", json!(["T", "C"]), None),
+            common::synthetic::pointer(1, "y", "f32", "out", json!(["T", "C"]), None),
+            scalar(2, "n_t", "i32", "T", json!({})),
+            scalar(3, "n_c", "i32", "C", json!({})),
+        ],
+        vec![alignment(0, "x", 16), alignment(1, "y", 16)],
+        json!({"T": {}, "C": {}}),
+        "(cdiv(C*T, 1024),)",
+    );
+    k.entry["launch"]["launch_pdl"] = launch_pdl.into();
+    if let Some(opt) = option {
+        k.entry["options"]["launch_pdl"] = opt.into();
+    }
+    if num_ctas > 1 {
+        k.entry["launch"]["cluster_dims"] = json!([num_ctas, 1, 1]);
+        k.entry["launch"]["num_ctas"] = num_ctas.into();
+        k.entry["options"]["num_ctas"] = num_ctas.into();
+    }
+    k
+}
+
+#[test]
+fn pdl_triton_and_cluster_manifests_load_plan_and_prepare() {
+    for arch in [90u32, 103] {
+        let m = read(&[pdl_triton(arch, true, Some(true), 1)], &[]).expect("PDL manifest reads on sm_90+");
+        let entry = m.entry("scale", &format!("sm_{arch}")).unwrap();
+        assert!(entry.launch.launch_pdl);
+        assert!(entry.launch.blockers().is_empty());
+        let plan = m.plan("scale", &[], Arch::sm(arch)).unwrap();
+        assert!(plan.launch_pdl());
+        let prepared = plan.prepare(&args(&[7, 300]), Some(&DEVICE)).unwrap();
+        assert!(prepared.launch_pdl);
+        assert_eq!(prepared.cluster, None);
+    }
+
+    // combined cluster + PDL
+    let both = read(&[pdl_triton(103, true, Some(true), 2)], &[]).expect("cluster+PDL manifest reads");
+    let plan = both.plan("scale", &[], Arch::sm(103)).unwrap();
+    assert!(plan.launch_pdl());
+    assert_eq!(plan.cluster(), Some([2, 1, 1]));
+    let prepared = plan.prepare(&args(&[7, 300]), Some(&DEVICE)).unwrap();
+    assert!(prepared.launch_pdl);
+    assert_eq!(prepared.cluster, Some([2, 1, 1]));
+    assert_eq!(prepared.grid, [6, 1, 1]);
+
+    // PDL changes the manifest digest
+    let off = read(&[pdl_triton(103, false, None, 1)], &[]).unwrap();
+    let on = read(&[pdl_triton(103, true, Some(true), 1)], &[]).unwrap();
+    assert_ne!(off.digest(), on.digest());
+}
+
+#[test]
+fn pdl_is_refused_below_sm90_and_when_options_disagree() {
+    // sm_80 refused for both Triton and prebuilt binary
+    let e = refusal(&[pdl_triton(80, true, Some(true), 1)], &[]);
+    assert!(e.contains("sm_90"), "{e}");
+
+    let mut bin_80 = Kernel::new(
+        "binary",
+        "swap",
+        80,
+        vec![
+            common::synthetic::pointer(0, "x", "f32", "in", json!(["N"]), None),
+            common::synthetic::pointer(1, "y", "f32", "out", json!(["N"]), None),
+        ],
+        vec![alignment(0, "x", 16), alignment(1, "y", 16)],
+        json!({"N": {}}),
+        "(cdiv(N, 256),)",
+    );
+    bin_80.entry["launch"]["launch_pdl"] = true.into();
+    let e = refusal(&[bin_80], &[]);
+    assert!(e.contains("sm_90"), "{e}");
+
+    // prebuilt binary with launch_pdl=true on sm_103 loads and prepares
+    let mut bin_103 = Kernel::new(
+        "binary",
+        "swap",
+        103,
+        vec![
+            common::synthetic::pointer(0, "x", "f32", "in", json!(["N"]), None),
+            common::synthetic::pointer(1, "y", "f32", "out", json!(["N"]), None),
+        ],
+        vec![alignment(0, "x", 16), alignment(1, "y", 16)],
+        json!({"N": {}}),
+        "(cdiv(N, 256),)",
+    );
+    bin_103.entry["launch"]["launch_pdl"] = true.into();
+    let m = read(&[bin_103], &[]).expect("binary PDL manifest reads on sm_103");
+    let plan = m.plan("swap", &[], Arch::sm(103)).unwrap();
+    assert!(plan.launch_pdl());
+    assert!(plan.prepare(&args(&[1000]), Some(&DEVICE)).unwrap().launch_pdl);
+
+    // Triton options.launch_pdl must match launch.launch_pdl
+    for (k, want) in [
+        (pdl_triton(103, true, None, 1), "options.launch_pdl"),
+        (pdl_triton(103, true, Some(false), 1), "options.launch_pdl"),
+        (pdl_triton(103, false, Some(false), 1), "options.launch_pdl"),
+        (pdl_triton(103, false, Some(true), 1), "options.launch_pdl"),
+    ] {
+        let e = refusal(&[k], &[]);
+        assert!(e.contains(want), "{e}");
+    }
+}
+
+#[test]
+fn pdl_and_global_scratch_are_mutually_exclusive() {
+    let mut k = pdl_triton(103, true, Some(true), 1);
+    k.entry["launch"]["global_scratch_size"] = 256.into();
+    k.entry["launch"]["global_scratch_align"] = 128.into();
+    let e = refusal(&[k], &[]);
+    assert!(e.contains("global_scratch_size=256"), "{e}");
+    assert!(e.contains("launch_pdl"), "{e}");
+
+    let mut bin = Kernel::new(
+        "binary",
+        "swap",
+        103,
+        vec![
+            common::synthetic::pointer(0, "x", "f32", "in", json!(["N"]), None),
+            common::synthetic::pointer(1, "y", "f32", "out", json!(["N"]), None),
+        ],
+        vec![alignment(0, "x", 16), alignment(1, "y", 16)],
+        json!({"N": {}}),
+        "(cdiv(N, 256),)",
+    );
+    bin.entry["launch"]["launch_pdl"] = true.into();
+    bin.entry["launch"]["global_scratch_size"] = 256.into();
+    bin.entry["launch"]["global_scratch_align"] = 128.into();
+    let e = refusal(&[bin], &[]);
+    assert!(e.contains("global_scratch_size=256"), "{e}");
+
+    // LaunchAttributes::blockers reports the combination directly even with valid alignment
+    let attrs: tilefish::LaunchAttributes = serde_json::from_value(json!({
+        "global_scratch_size": 256,
+        "global_scratch_align": 128,
+        "profile_scratch_size": 0,
+        "launch_pdl": true,
+        "cluster_dims": [1, 1, 1],
+        "num_ctas": 1,
+        "cooperative": false
+    }))
+    .unwrap();
+    assert_eq!(attrs.blockers(), ["launch_pdl=True with global_scratch_size=256"]);
+}

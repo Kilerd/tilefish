@@ -361,7 +361,8 @@ def _generated_op(extern: Any, name: str, stub: Any, sig: Any, source: str, temp
         stub, name, sig, f"{module}:{fn_name}", extern.num_warps, extern.num_stages, extern._grid_source,
         max_elements=limits, element_counts={**extern.element_counts, **element_counts}, fp_fusion=extern.fp_fusion,
         source_sha256=hashlib.sha256(source.encode("utf-8")).hexdigest(), index_bits=extern.index_bits, reference=reference, language=extern.language,
-        persistent=extern.persistent, num_ctas=extern.num_ctas, global_scratch=extern.global_scratch, by_bucket=extern._by_bucket, sass=extern.sass,
+        persistent=extern.persistent, num_ctas=extern.num_ctas, global_scratch=extern.global_scratch, launch_pdl=extern.launch_pdl,
+        by_bucket=extern._by_bucket, sass=extern.sass,
     )  # fmt: skip
     op.kernel_ref = extern.kernel_ref
     op.hooked_of = extern  # the extern whose kernel this is, with another hook (tilefish._fusion, the advisor)

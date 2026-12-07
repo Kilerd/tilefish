@@ -39,6 +39,7 @@ import inspect
 import re
 import struct
 import sys
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
@@ -428,23 +429,25 @@ def descriptor(template_hex: str, address: int) -> bytes:
     return bytes(raw)
 
 
-def launch_of(captures: "Sequence[Capture]", symbol: str, stem: str) -> "tuple[tuple[int, int, int], tuple[int, int, int], int, tuple[int, int, int]]":
-    """``(grid of programs, block, shared, cluster)`` of a CuTe DSL kernel from its captured launches, after checking they agree and are what a host
-    launches: the kernel ``symbol``, a cluster of at most 8 CTAs (the spread scheduling policy every host asks for, or the default), no programmatic
-    or cooperative launch, a grid of blocks that is a whole number of clusters. The grid of an entry counts clusters (manifest schema 3, section 4.5)."""
+def launch_of(captures: "Sequence[Capture]", symbol: str, stem: str) -> "tuple[tuple[int, int, int], tuple[int, int, int], int, tuple[int, int, int], bool]":
+    """``(grid of programs, block, shared, cluster, pdl)`` of a CuTe DSL kernel from its captured launches, after checking they agree and are what a
+    host launches: the kernel ``symbol``, a cluster of at most 8 CTAs (the spread scheduling policy every host asks for, or the default), no
+    cooperative launch, a grid of blocks that is a whole number of clusters. The grid of an entry counts clusters (manifest schema 3, section 4.5)."""
     from ._build import MAX_CLUSTER
 
     first = captures[0]
     for t, c in enumerate(captures[1:], 1):
-        if (c.name, c.grid, c.block, c.shared, c.cluster, c.policy) != (first.name, first.grid, first.block, first.shared, first.cluster, first.policy):
+        if (c.name, c.grid, c.block, c.shared, c.cluster, c.policy, c.pdl, c.cooperative) != (
+            first.name, first.grid, first.block, first.shared, first.cluster, first.policy, first.pdl, first.cooperative
+        ):
             raise TilefishBuildError(
                 f"'{stem}': the captured launches differ: {first} and {c} (capture {t}): the host function's launch depends on more than the shapes"
             )
     if first.name != symbol:
         raise TilefishBuildError(f"'{stem}': the captured launch is of the function '{first.name}', but the compiled kernel is '{symbol}'")
-    if first.pdl or first.cooperative:
+    if first.cooperative:
         raise TilefishBuildError(
-            f"'{stem}': the host function launches with {'programmatic dependent launch' if first.pdl else 'a cooperative launch'}, which no tilefish host sets up"
+            f"'{stem}': the host function launches with a cooperative launch, which no tilefish host sets up"
         )
     cluster = first.cluster
     if min(cluster) < 1:
@@ -458,7 +461,7 @@ def launch_of(captures: "Sequence[Capture]", symbol: str, stem: str) -> "tuple[t
     grid = tuple(g // c for g, c in zip(first.grid, cluster))
     if any(not 1 <= b <= 1024 for b in first.block) or first.block[0] * first.block[1] * first.block[2] > 1024:
         raise TilefishBuildError(f"'{stem}': the captured block {first.block} is not a block a launch takes")
-    return grid, first.block, first.shared, cluster  # type: ignore[return-value]
+    return grid, first.block, first.shared, cluster, first.pdl  # type: ignore[return-value]
 
 
 def grid_text(grid: "Sequence[int]") -> str:
@@ -543,15 +546,85 @@ def _node_attribute(drv: Any, node: Any, name: str) -> Any:
     return res[1] if res[0] == drv.CUresult.CUDA_SUCCESS else None
 
 
+_SENTINEL_NAME = "_tf_pdl_sentinel"
+_SENTINEL_PTX = b".version 7.0\n.target sm_70\n.address_size 64\n.visible .entry _tf_pdl_sentinel() { ret; }\n\0"
+_sentinel_lock = threading.Lock()
+_sentinels: "dict[int, tuple[Any, Any]]" = {}
+
+
+def _sentinel_function(drv: Any) -> Any:
+    """A 1-thread empty kernel loaded once per CUDA context and enqueued ahead of a CuTe host launch during stream capture.
+
+    CUDA represents ``CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`` during stream capture as a ``CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC``
+    edge from the predecessor kernel node (``cuGraphKernelNodeGetAttribute`` returns ``CUDA_ERROR_INVALID_VALUE`` for it), so capturing a sentinel
+    predecessor lets tilefish detect ``use_pdl=True`` reliably via ``cuGraphGetEdges_v2``.
+    """
+    (ctx,) = _check(drv.cuCtxGetCurrent(), "cuCtxGetCurrent")
+    key = int(ctx)
+    if not key:
+        raise TilefishBuildError("no CUDA context is current when capturing a CuTe DSL launch")
+    with _sentinel_lock:
+        found = _sentinels.get(key)
+        if found is not None:
+            return found[1]
+    (module,) = _check(drv.cuModuleLoadData(_SENTINEL_PTX), "cuModuleLoadData(_tf_pdl_sentinel)")
+    try:
+        (func,) = _check(drv.cuModuleGetFunction(module, _SENTINEL_NAME.encode("utf-8")), "cuModuleGetFunction(_tf_pdl_sentinel)")
+    except BaseException:
+        drv.cuModuleUnload(module)
+        raise
+    with _sentinel_lock:
+        existing = _sentinels.get(key)
+        if existing is not None:
+            drv.cuModuleUnload(module)
+            return existing[1]
+        _sentinels[key] = (module, func)
+    return func
+
+
+def _edge_is_pdl(drv: Any, graph: Any, src_node: Any, dst_node: Any, stem: str) -> bool:
+    """Whether ``graph`` has a ``CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC`` edge from ``src_node`` to ``dst_node``."""
+    # cuda-python 13 exposes the edge-data query as ``cuGraphGetEdges`` (5-tuple with edgeData);
+    # older bindings may expose ``cuGraphGetEdges_v2`` explicitly.
+    get_edges = getattr(drv, "cuGraphGetEdges_v2", None)
+    what = "cuGraphGetEdges_v2"
+    if get_edges is None:
+        get_edges = getattr(drv, "cuGraphGetEdges", None)
+        what = "cuGraphGetEdges"
+    if get_edges is None:
+        raise TilefishBuildError(
+            f"'{stem}': the installed cuda-python binding has neither cuGraphGetEdges_v2 nor cuGraphGetEdges, "
+            "so programmatic dependent launch cannot be inspected on the captured CuTe launch"
+        )
+    res0 = _check(get_edges(graph, 0), what)
+    if len(res0) != 4:  # older 3-element (froms, tos, count) binding without edgeData
+        raise TilefishBuildError(
+            f"'{stem}': {what} did not return edge dependency data (got {len(res0)} values), "
+            "so programmatic dependent launch cannot be inspected on the captured CuTe launch (upgrade cuda-python>=12.8)"
+        )
+    _, _, _, edge_count = res0
+    if not edge_count:
+        return False
+    froms, tos, edge_data, edge_count = _check(get_edges(graph, edge_count), what)
+    prog_type = int(drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC)
+    src_id, dst_id = int(src_node), int(dst_node)
+    for f, t, data in zip(list(froms)[:edge_count], list(tos)[:edge_count], list(edge_data)[:edge_count]):
+        if int(f) == src_id and int(t) == dst_id and int(data.type) == prog_type:
+            return True
+    return False
+
+
 def capture_launch(run: Callable[[], Any], stream: int, stem: str) -> Capture:
     """Run ``run()`` (a call of the compiled host function on ``stream``) while the stream is captured into a CUDA graph, so that the kernel is not
-    launched, and read the one kernel node of the graph."""
+    launched, and read the one kernel node of the graph (with a preceding sentinel kernel so PDL is detected via ``cuGraphGetEdges_v2``)."""
     import ctypes
 
     drv = _driver()
     s = drv.CUstream(stream)
+    sentinel = _sentinel_function(drv)
     _check(drv.cuStreamBeginCapture(s, drv.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_RELAXED), "cuStreamBeginCapture")
     try:
+        _check(drv.cuLaunchKernel(sentinel, 1, 1, 1, 1, 1, 1, 0, s, 0, 0), "cuLaunchKernel(_tf_pdl_sentinel)")
         run()
     finally:
         (graph,) = _check(drv.cuStreamEndCapture(s), "cuStreamEndCapture")
@@ -560,13 +633,21 @@ def capture_launch(run: Callable[[], Any], stream: int, stem: str) -> Capture:
         nodes, count = _check(drv.cuGraphGetNodes(graph, count), "cuGraphGetNodes")
         nodes = list(nodes)[:count]
         kernels = [n for n in nodes if _check(drv.cuGraphNodeGetType(n), "cuGraphNodeGetType")[0] == drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL]
-        if len(nodes) != 1 or len(kernels) != 1:
+        if len(nodes) != 2 or len(kernels) != 2:
             raise TilefishBuildError(
-                f"'{stem}': the host function enqueues {len(nodes)} operations ({len(kernels)} kernel launches): tilefish takes a host function that "
-                "launches one kernel and does nothing else on the stream"
+                f"'{stem}': the host function enqueues {max(0, len(nodes) - 1)} operations ({max(0, len(kernels) - 1)} kernel launches): tilefish takes "
+                "a host function that launches one kernel and does nothing else on the stream"
             )
-        node = kernels[0]
-        (p,) = _check(drv.cuGraphKernelNodeGetParams(node), "cuGraphKernelNodeGetParams")
+        node_params = [(n, _check(drv.cuGraphKernelNodeGetParams(n), "cuGraphKernelNodeGetParams")[0]) for n in kernels]
+        sentinel_id = int(sentinel)
+        sentinel_nodes = [n for n, p in node_params if int(p.func) == sentinel_id]
+        user_nodes = [(n, p) for n, p in node_params if int(p.func) != sentinel_id]
+        if len(sentinel_nodes) != 1 or len(user_nodes) != 1:
+            raise TilefishBuildError(
+                f"'{stem}': expected one sentinel node and one kernel launch in captured graph, found {len(user_nodes)} kernel launches"
+            )
+        sentinel_node = sentinel_nodes[0]
+        node, p = user_nodes[0]
         func = p.func
         (name,) = _check(drv.cuFuncGetName(func), "cuFuncGetName")
         name = name.decode() if isinstance(name, bytes) else str(name)
@@ -580,7 +661,7 @@ def capture_launch(run: Callable[[], Any], stream: int, stem: str) -> Capture:
         params = tuple(ctypes.string_at(slots[j], sizes[j]) for j in range(len(sizes)))
         cluster = _node_attribute(drv, node, "CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION")
         policy = _node_attribute(drv, node, "CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE")
-        pdl = _node_attribute(drv, node, "CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION")
+        pdl = _edge_is_pdl(drv, graph, sentinel_node, node, stem)
         coop = _node_attribute(drv, node, "CU_LAUNCH_ATTRIBUTE_COOPERATIVE")
         return Capture(
             name=name,
@@ -590,7 +671,7 @@ def capture_launch(run: Callable[[], Any], stream: int, stem: str) -> Capture:
             cluster=(int(cluster.clusterDim.x), int(cluster.clusterDim.y), int(cluster.clusterDim.z)) if cluster is not None else (1, 1, 1),
             policy=int(policy.clusterSchedulingPolicyPreference) if policy is not None else 0,
             params=params,
-            pdl=bool(int(pdl.programmaticStreamSerializationAllowed)) if pdl is not None else False,
+            pdl=pdl,
             cooperative=bool(int(coop.cooperative)) if coop is not None else False,
         )
     finally:
@@ -655,7 +736,7 @@ def build_cute(spec: "CompileSpec", target: CuteTarget, *, arch: "int | str", de
     :class:`~tilefish.errors.TilefishBuildError`."""
     import torch
 
-    from ._build import BuiltKernel, LaunchAttributes, check_implementation_arch, check_sass, parse_arch
+    from ._build import MIN_PDL_ARCH, BuiltKernel, LaunchAttributes, check_implementation_arch, check_sass, parse_arch
     from ._elf import code_digest, parse_elf
 
     cap = parse_arch(arch)
@@ -707,7 +788,11 @@ def build_cute(spec: "CompileSpec", target: CuteTarget, *, arch: "int | str", de
             except Exception as e:  # noqa: BLE001 - whatever the host function raises
                 raise TilefishBuildError(f"'{spec.stem}': the compiled host function {target.ref} could not be called: {type(e).__name__}: {e}") from e
     addresses = [{a.name: int(t.data_ptr()) for a, t in zip(spec.args, ts)} for ts in sets]
-    grid, block, shared, cluster = launch_of(captures, symbol, spec.stem)
+    grid, block, shared, cluster, pdl = launch_of(captures, symbol, spec.stem)
+    if pdl and cap < MIN_PDL_ARCH:
+        raise TilefishBuildError(
+            f"'{spec.stem}': programmatic dependent launch requires sm_{MIN_PDL_ARCH} or newer, got sm_{cap}"
+        )
     for t, c in enumerate(captures):
         if [len(b) for b in c.params] != [s for s, _ in layout]:
             raise TilefishBuildError(
@@ -724,7 +809,7 @@ def build_cute(spec: "CompileSpec", target: CuteTarget, *, arch: "int | str", de
     unknown = [str(k) for k in attrs if getattr(k, "name", str(k)).split(".")[-1] not in known]
     if unknown:
         raise TilefishBuildError(f"'{spec.stem}': the kernel asks for function attributes {unknown}, which no tilefish host sets")
-    launch = LaunchAttributes(0, 0, False, cluster, cluster[0] * cluster[1] * cluster[2], False)
+    launch = LaunchAttributes(0, 0, pdl, cluster, cluster[0] * cluster[1] * cluster[2], False)
     abi = {"params": params, "scratch": [], "scratch_slots": 0}
     checked = check_sass(spec, cap, cubin, ptx, symbol, {}, prebuilt=True)
     ptx_target = re.search(r"^\s*\.target\s+(\S+)", ptx, re.M)
