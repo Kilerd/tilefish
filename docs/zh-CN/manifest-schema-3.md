@@ -162,7 +162,7 @@ default_partition, worker_args, worker_partitions, worker_num_warps, worker_num_
 * `shared`：Triton 的 `metadata.shared`，即动态共享内存；
 * `launch`：`cluster_dims`、`num_ctas`、scratch 大小、PDL 以及协作启动。
 
-cluster（第 4.5 节）和全局 scratch（第 4.6 节）自 tilefish 0.0.7 和 crate 0.0.5 起可以启动；programmatic dependent launch（`launch_pdl: true`，仅限 `sm_90` 及更新的架构；新增于未发布 / next 版本）通过 `cuLaunchKernelEx` 和 `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` 启动（`sm_90` 以下拒绝，与 `global_scratch_size > 0` 组合时拒绝；对 `triton` 条目，`options.launch_pdl` 恰好在 `launch.launch_pdl` 为 `true` 时存在且为 `true`；`<= 0.0.23` 的旧版 Rust crate 读取带 `options.launch_pdl: true` 的 Triton 条目时会报未知字段错误，而 `launch_pdl: false` 的条目逐字节不变、可正常读取）。两个 host 都不设置的东西，在加载二进制文件时仍被拒绝：profile scratch、协作启动，以及 `launch_pdl: true` 与 `global_scratch_size > 0` 的组合。每次启动都使用这些值，在 Python 和 Rust 中都是如此：单次启动、plan 的一个步骤，以及在 CUDA graph（CUDA 图）中 capture（捕获）的启动。
+cluster（第 4.5 节）和全局 scratch（第 4.6 节）自 tilefish 0.0.7 和 crate 0.0.5 起可以启动；programmatic dependent launch（`launch_pdl: true`，仅限 `sm_90` 及更新的架构；新增于 0.0.24 版本）通过 `cuLaunchKernelEx` 和 `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` 启动（`sm_90` 以下拒绝，与 `global_scratch_size > 0` 组合时拒绝；对 `triton` 条目，`options.launch_pdl` 恰好在 `launch.launch_pdl` 为 `true` 时存在且为 `true`；`<= 0.0.23` 的旧版 Rust crate 读取带 `options.launch_pdl: true` 的 Triton 条目时会报未知字段错误，而 `launch_pdl: false` 的条目逐字节不变、可正常读取）。两个 host 都不设置的东西，在加载二进制文件时仍被拒绝：profile scratch、协作启动，以及 `launch_pdl: true` 与 `global_scratch_size > 0` 的组合。每次启动都使用这些值，在 Python 和 Rust 中都是如此：单次启动、plan 的一个步骤，以及在 CUDA graph（CUDA 图）中 capture（捕获）的启动。
 
 **构建**（`_build.build`）检查 Triton 做了什么：
 * TTGIR 中没有 `ttg.warp_specialize` 区域的 kernel 必须恰好有声明的 `num_warps`。悄悄的改变会被拒绝："the compile
@@ -290,7 +290,7 @@ tilefish 生成的 kernel 中，有些算子按照数值语义契约（contract�
 | `ptx_target` | PTX 的 `.target`，`sm_<arch>` 加上一个可选字母（`sm_103a`），属于条目的架构 |
 | `grid` | 只有整数（没有维度名称：形状是静态的），即启动的 program 数：其块的 grid 逐轴除以其 cluster（第 4.5 节） |
 | `block`, `shared` | 编译后 kernel 的块和动态共享内存 |
-| `launch` | 除了编译后启动的 cluster（至多 8 个 CTA，像每个 cluster 一样以 spread 调度策略启动）以及 `sm_90+` 上（未发布 / next）当 host 函数以 `use_pdl=True` 启动时的 `launch_pdl: true` 之外，其余均为零值 |
+| `launch` | 除了编译后启动的 cluster（至多 8 个 CTA，像每个 cluster 一样以 spread 调度策略启动）以及 `sm_90+` 上（自 0.0.24 起）当 host 函数以 `use_pdl=True` 启动时的 `launch_pdl: true` 之外，其余均为零值 |
 | `persistent`, `options`, `num_warps`, `num_stages`, `source_sha256` | 不存在 |
 | `abi.params` | 只有种类 `pointer`（稠密：没有 `strides`、`offset` 或 `alias`）、`tensormap` 和 `bytes`，每个一个槽位；算子的每个张量恰好出现在一个 `pointer` 或 `tensormap` 中，按声明的顺序；`scratch` 为空，`scratch_slots` 为 0 |
 

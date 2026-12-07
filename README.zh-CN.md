@@ -4,7 +4,7 @@
 
 一门面向 GPU 推理的类型化张量语言。每个张量的形状、dtype、布局和量化格式都写在它的类型里，算子来自一个类型化的算子库，一个模型只需构建一次，得到 GPU 二进制文件和一份 manifest（清单）。轻量的 Python、C++ 和 Rust host（宿主）由同一套签名生成。
 
-**状态：早期预览（PyPI 与 crates.io 统一版本 0.0.23；C++ host 暂缓）。** tilefish 为 Triton、Gluon、CuTe DSL 或 PTX 编写的 GPU kernel、已 pin（固定）的 cuBLASLt / cuDNN 调用以及少量胶水融合 kernel 赋予类型契约，将模型的 graph（计算图）构建成基于单一 arena（内存池）的 launch plan（启动计划），并在 Python（基于 `tilefish-py`）和 Rust（`crates/tilefish`）中零损耗运行同一份锁定产物。项目目标与路线图见 [`goal.md`](goal.md)，范围边界见 [`docs/zh-CN/scope.md`](docs/zh-CN/scope.md)，其他文档列在 [`docs/zh-CN/README.md`](docs/zh-CN/README.md) 中。
+**状态：早期预览（PyPI 与 crates.io 统一版本 0.0.24；C++ host 暂缓）。** tilefish 为 Triton、Gluon、CuTe DSL 或 PTX 编写的 GPU kernel、已 pin（固定）的 cuBLASLt / cuDNN 调用以及少量胶水融合 kernel 赋予类型契约，将模型的 graph（计算图）构建成基于单一 arena（内存池）的 launch plan（启动计划），并在 Python（基于 `tilefish-py`）和 Rust（`crates/tilefish`）中零损耗运行同一份锁定产物。项目目标与路线图见 [`goal.md`](goal.md)，范围边界见 [`docs/zh-CN/scope.md`](docs/zh-CN/scope.md)，其他文档列在 [`docs/zh-CN/README.md`](docs/zh-CN/README.md) 中。
 
 ## 为什么
 

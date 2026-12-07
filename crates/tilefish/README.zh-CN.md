@@ -54,7 +54,7 @@ run.launch(&stream, &mut [("x", x.into_arg()), /* the weights, */ ("out0", y.int
 
 ```toml
 cudarc = { version = "0.19.10", default-features = false, features = ["driver", "cuda-13000"] }
-tilefish = { version = "0.0.23", default-features = false, features = ["cuda-13000"] }
+tilefish = { version = "0.0.24", default-features = false, features = ["cuda-13000"] }
 ```
 
 **host 的可复现构建。** 这个 crate 不嵌入任何自身的路径：它没有 build script，只在测试中使用 `env!` 和 `file!`。曾有两件事让同一个 host 在两台机器上的构建结果不同：
