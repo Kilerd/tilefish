@@ -1199,6 +1199,7 @@ impl Manifest {
             }
         }
         let plan = Plan::for_conv(entry)?;
+        let _current = crate::ffi::Current::make(ctx)?;
         let loaded = load(entry, ctx)?;
         let conv = Conv { loaded: Arc::new(loaded), plan: Arc::new(plan) };
         let mut cache = self.conv_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

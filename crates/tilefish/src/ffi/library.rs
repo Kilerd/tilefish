@@ -9,7 +9,7 @@
 use std::ffi::{CString, c_void};
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, sys};
+use cudarc::driver::{CudaContext, DriverError, sys};
 
 use crate::error::{Error, Result};
 
@@ -157,12 +157,13 @@ impl LoadedLibrary {
         loop {
             let (mut offset, mut size) = (0usize, 0usize);
             // SAFETY: `kernel` is a live `CUkernel` from a loaded `CUlibrary`; `offset` and `size` are live locals.
-            // Passing an index past the last parameter returns an error (terminating the loop), not UB.
+            // Passing an index past the last parameter returns `CUDA_ERROR_INVALID_VALUE` (terminating the loop), not UB.
             let status = unsafe { sys::cuKernelGetParamInfo(kernel, info.len(), &mut offset, &mut size) };
-            if status != sys::CUresult::CUDA_SUCCESS {
-                return Ok(info);
+            match status {
+                sys::CUresult::CUDA_SUCCESS => info.push((offset, size)),
+                sys::CUresult::CUDA_ERROR_INVALID_VALUE => return Ok(info),
+                other => return Err(Error::driver("cuKernelGetParamInfo")(DriverError(other))),
             }
-            info.push((offset, size));
         }
     }
 

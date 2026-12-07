@@ -104,7 +104,7 @@ import threading
 import weakref
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, Sequence
 
 from . import _cache, _cuda, _cudamath, _ir, _probe, _source
 from ._build import BuiltKernel, build, check_launch_config, export_session, is_cute, resolve_triton, write_file, write_manifest_doc
@@ -548,7 +548,7 @@ def _check_given(op_name: str, p: Param, info: TensorInfo, dims: "dict[Dim, int]
     would allocate)."""
     check_tensor(p, info)
     assert p.type is not None
-    solve_dims(op_name, [(p.name, axis, pattern, actual, str(p.type), "dimension") for axis, (pattern, actual) in enumerate(zip(p.type.shape, info.shape))], dims)
+    solve_dims(op_name, [(p.name, axis, pattern, actual, p.type, "dimension") for axis, (pattern, actual) in enumerate(zip(p.type.shape, info.shape))], dims)
 
 
 def _finish_launch(
@@ -892,7 +892,12 @@ def _load_manifest(manifest: Any, instrumented: bool = False) -> Manifest:
         raise TilefishRuntimeError(f"manifest= takes a directory or a Manifest, got {manifest!r}") from None
     directory = path if path.is_dir() else path.parent
     try:
-        stamp = tuple(sorted((e.name, e.stat().st_mtime_ns, e.stat().st_size) for e in os.scandir(directory) if e.is_file()))
+        entries = []
+        for e in os.scandir(directory):
+            if e.is_file():
+                st = e.stat()
+                entries.append((e.name, st.st_mtime_ns, st.st_size))
+        stamp = tuple(sorted(entries))
     except OSError as e:
         raise TilefishManifestError(f"cannot read the manifest directory {str(directory)!r}: {e}") from e
     key = (str(path.resolve()), stamp, instrumented)
@@ -1418,6 +1423,13 @@ def _export(
     return loaded
 
 
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+def _is_hex64(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and _HEX_DIGITS.issuperset(value)
+
+
 def _run_graph(op: GraphOp, args: "tuple[Any, ...]", kwargs: "dict[str, Any]", mode: str, manifest: Any, pin: "str | None", trust_directory: bool) -> Any:
     """``run`` of a ``@tilefish.graph``: its launch plan (:mod:`tilefish._plan`), run by :mod:`tilefish._planrun`. ``plan=``, ``outputs=`` and ``taps=`` are the
     three keywords that are not arguments of the graph (a graph with a parameter of those names takes it positionally)."""
@@ -1431,7 +1443,7 @@ def _run_graph(op: GraphOp, args: "tuple[Any, ...]", kwargs: "dict[str, Any]", m
         raise TilefishRuntimeError(f"pin= and trust_directory= are for mode='replay' (they vouch for a plan directory); mode {mode!r} runs no plan directory")
     if trust_directory is not True and trust_directory is not False:
         raise TilefishRuntimeError(f"trust_directory= is True or False, got {trust_directory!r}")
-    if pin is not None and not (isinstance(pin, str) and len(pin) == 64 and all(c in "0123456789abcdef" for c in pin)):
+    if pin is not None and not _is_hex64(pin):
         raise TilefishRuntimeError(f"pin= is the 64 lowercase hex digits of a plan digest, got {pin!r}")
     from ._planrun import run_graph
 
@@ -1497,13 +1509,591 @@ def bind_weights(op: GraphOp, weights: Any, **options: Any) -> Any:
     return _bind_weights(op, weights, **options)
 
 
-def prepare(op: GraphOp, **options: Any) -> None:
+class OpRunner:
+    """Prepared, reusable single-operator replay handle returned by :func:`prepare_op`.
+
+    Verification (manifest pin, cubin hashes, source/IR digest, launch config, and module loading)
+    happens once in :func:`prepare_op`. Each call dispatches directly to the verified Rust
+    ``NativeKernel`` on the target CUDA device while still enforcing every runtime precondition
+    (dtypes, shapes, buckets, alignment, contiguity, storage bounds, aliasing, device, and grid
+    limits) before launch.
+
+    A runner freezes the verified manifest/cubins, target device, selected buckets, and active
+    :func:`sm_partition` observed at :func:`prepare_op` time (no hot-reload; re-call
+    :func:`prepare_op` after re-exporting or inside another :func:`sm_partition` scope).
+    """
+
+    def __init__(
+        self,
+        *,
+        target: _Target,
+        extern: ExternOp,
+        manifest_digest: str,
+        arch: str,
+        device_index: int,
+        torch_mod: Any,
+        entries: "list[tuple[CompileSpec, BuiltKernel, Any]]",
+        sm_partition: "int | None" = None,
+        cuda_mod: Any = None,
+    ) -> None:
+        self._target = target
+        self._extern = extern
+        self._name = target.name
+        self._manifest_digest = manifest_digest
+        self._arch = arch
+        self._device_index = device_index
+        self._sm_partition = sm_partition
+        if cuda_mod is None:
+            from . import _cuda as cuda_mod
+        self._cuda_mod = cuda_mod
+        self._torch = torch_mod
+        self._torch_device = torch_mod.device("cuda", device_index)
+        self._get_raw_stream = getattr(getattr(torch_mod, "_C", None), "_cuda_getCurrentRawStream", None)
+        self._entries = tuple(entries)
+        self._specs = tuple(spec for spec, _, _ in entries)
+        self._buckets = tuple(dict(spec.buckets) for spec, _, _ in entries)
+
+        names = _extern_names(target, extern)
+        self._names = names
+        self._public_of = {v: k for k, v in names.items()}
+        self._call_signature = target.public.call_signature
+        self._public_sig = target.public
+        self._extern_sig = extern.signature
+        self._has_by_arch = extern is not target.launch_extern() or target.public is not extern.signature
+
+        self._input_tensor_params = tuple(p for p in target.public.params if p.kind == "tensor" and p.access != "out")
+        self._n_in = len(self._input_tensor_params)
+        self._input_extern_names = tuple(names[p.name] for p in self._input_tensor_params)
+        input_idx_by_extern = {ext_name: i for i, ext_name in enumerate(self._input_extern_names)}
+
+        self._result_names = tuple(_result_names(target, extern))
+        self._n_out = len(self._result_names)
+        result_idx_by_extern = {rname: i for i, rname in enumerate(self._result_names)}
+
+        first_spec, _, first_nk = entries[0]
+        given_extern_names = tuple(a.name for a in first_spec.args if a.kind == "given")
+        self._given_params = tuple((self._public_of.get(ext, ext), ext) for ext in given_extern_names)
+        given_pub_set = {pub for pub, _ in self._given_params}
+
+        callable_params = tuple(p for p in target.public.params if p.is_callable_arg)
+        self._fast_pos_inputs = (
+            not self._given_params
+            and all(not p.keyword_only for p in self._input_tensor_params)
+            and [p.name for p in callable_params[: self._n_in]] == [p.name for p in self._input_tensor_params]
+        )
+
+        # Output allocation metadata for `outputs=None`.
+        ext_param_by_name = {p.name: p for p in extern.signature.params}
+        self._out_params = tuple(ext_param_by_name[rname] for rname in self._result_names)
+        out_dtypes: list[Any] = []
+        for p in self._out_params:
+            assert p.type is not None
+            if not isinstance(p.type.dtype, BlockScaled) and p.type.dtype.name in TORCH_DTYPE_NAMES:
+                out_dtypes.append(getattr(torch_mod, TORCH_DTYPE_NAMES[p.type.dtype.name].split(".")[1]))
+            else:
+                out_dtypes.append(None)
+        self._out_dtypes = tuple(out_dtypes)
+        self._alloc_cache: "dict[tuple[tuple[int, ...], ...], tuple[tuple[tuple[int, ...], Any], ...]]" = {}
+
+        # Map each kernel's expected `tensor_names` slots onto `(source, idx)` where source: 0=in, 1=out, 2=scratch.
+        slot_plans: list[tuple[tuple[int, int], ...]] = []
+        has_scratch = False
+        for _, _, nk in entries:
+            plan: list[tuple[int, int]] = []
+            for sname in nk.tensor_names:
+                if sname == "global_scratch":
+                    has_scratch = True
+                    plan.append((2, -1))
+                elif sname in input_idx_by_extern:
+                    plan.append((0, input_idx_by_extern[sname]))
+                elif sname in result_idx_by_extern:
+                    plan.append((1, result_idx_by_extern[sname]))
+                else:
+                    raise TilefishRuntimeError(f"prepare_op: unexpected kernel tensor parameter {sname!r} in '{target.name}'")
+            slot_plans.append(tuple(plan))
+        self._has_scratch = has_scratch
+        uniform_slots = len(set(slot_plans)) == 1
+        self._uniform_slot_plan: "tuple[tuple[int, int], ...] | None" = slot_plans[0] if uniform_slots else None
+        self._slot_plan_by_nk: "dict[int, tuple[tuple[int, int], ...]]" = {id(nk): sp for (_, _, nk), sp in zip(entries, slot_plans)}
+        self._entry_by_nk: "dict[int, tuple[CompileSpec, BuiltKernel, Any]]" = {id(nk): ent for ent in entries for nk in (ent[2],)}
+        expected_concat = tuple((0, i) for i in range(self._n_in)) + tuple((1, j) for j in range(self._n_out))
+        self._direct_concat = uniform_slots and not has_scratch and slot_plans[0] == expected_concat
+
+        # O(1) bucket dispatch table.
+        self._single_nk: Any = first_nk if len(entries) == 1 else None
+        self._single_entry: "tuple[CompileSpec, BuiltKernel, Any] | None" = entries[0] if len(entries) == 1 else None
+        self._single_bucket_extractor: "tuple[int, int, int, int] | None" = None
+        self._bucket_extractors: "tuple[tuple[int, int, int, int], ...] | None" = None
+        self._bucket_nk_map: "dict[Any, Any]" = {}
+        self._bucket_entry_map: "dict[Any, tuple[CompileSpec, BuiltKernel, Any]]" = {}
+        if len(entries) > 1:
+            dim_names = tuple(sorted(first_spec.buckets.keys()))
+            extractors: list[tuple[int, int, int, int]] = []
+            all_direct = True
+            for dname in dim_names:
+                found = self._find_dim_extractor(dname)
+                if found is None:
+                    all_direct = False
+                    break
+                extractors.append(found)
+            if all_direct and extractors:
+                if len(extractors) == 1:
+                    self._single_bucket_extractor = extractors[0]
+                    dname = dim_names[0]
+                    for ent in entries:
+                        k = int(ent[0].buckets[dname])
+                        self._bucket_nk_map[k] = ent[2]
+                        self._bucket_entry_map[k] = ent
+                else:
+                    self._bucket_extractors = tuple(extractors)
+                    for ent in entries:
+                        k = tuple(int(ent[0].buckets[d]) for d in dim_names)
+                        self._bucket_nk_map[k] = ent[2]
+                        self._bucket_entry_map[k] = ent
+
+        # Keep non-given compiled-in const names for slow-path validation.
+        self._non_given_const_names = frozenset(p.name for p in target.public.params if p.kind == "const" and p.name not in given_pub_set)
+
+    def _find_dim_extractor(self, dim_name: str) -> "tuple[int, int, int, int] | None":
+        """Locate ``(source, idx, axis, scale)`` for a bucketed dimension directly on an input or output tensor."""
+        ext_by_name = {p.name: p for p in self._extern_sig.params}
+        for src, names_seq in ((0, self._input_extern_names), (1, self._result_names)):
+            for idx, ext_name in enumerate(names_seq):
+                p = ext_by_name.get(ext_name)
+                if p is None or p.type is None:
+                    continue
+                for axis, expr in enumerate(p.type.shape):
+                    if isinstance(expr, Dim) and expr.name == dim_name:
+                        scale = 1
+                        if isinstance(p.type.dtype, BlockScaled) and p.type.dtype.elem.elems_per_byte > 1:
+                            if p.type.dtype.normalized_axis(len(p.type.shape)) == axis:
+                                scale = int(p.type.dtype.elem.elems_per_byte)
+                        return (src, idx, axis, scale)
+        return None
+
+    @property
+    def op(self) -> str:
+        """The name of the prepared operator."""
+        return self._name
+
+    @property
+    def manifest_digest(self) -> str:
+        """The verified digest of the manifest this runner loaded from."""
+        return self._manifest_digest
+
+    @property
+    def arch(self) -> str:
+        """The target CUDA architecture (for example ``'sm_120'``)."""
+        return self._arch
+
+    @property
+    def device(self) -> int:
+        """The CUDA device ordinal this runner is bound to."""
+        return self._device_index
+
+    @property
+    def buckets(self) -> "tuple[dict[str, int], ...]":
+        """The bucket combinations loaded into this runner."""
+        return tuple(dict(b) for b in self._buckets)
+
+    @property
+    def sm_partition(self) -> "int | None":
+        """The :func:`sm_partition` active when this runner was prepared (``None`` for the whole device)."""
+        return self._sm_partition
+
+    def __repr__(self) -> str:
+        part = "" if self._sm_partition is None else f" sm_partition={self._sm_partition}"
+        return f"<OpRunner {self._name!r} arch={self._arch} device={self._device_index} buckets={len(self._entries)}{part}>"
+
+    def _resolve_stream(self, stream: Any) -> "tuple[int, Any]":
+        torch = self._torch
+        if isinstance(stream, int) and not isinstance(stream, bool):
+            if stream < 0:
+                raise TilefishRuntimeError(f"stream= raw stream handle must be non-negative, got {stream!r}")
+            stream_ptr = stream
+            stream_obj = (
+                torch.cuda.default_stream(self._device_index)
+                if stream_ptr == 0
+                else torch.cuda.ExternalStream(stream_ptr, device=self._torch_device)
+            )
+            return stream_ptr, stream_obj
+        if hasattr(stream, "cuda_stream"):
+            sdev = getattr(stream, "device", None)
+            if sdev is not None:
+                sidx = getattr(sdev, "index", None)
+                if sidx is not None and int(sidx) != self._device_index:
+                    raise TilefishRuntimeError(
+                        f"stream= belongs to CUDA device {sidx}, but this OpRunner is bound to device {self._device_index}"
+                    )
+            stream_ptr = int(stream.cuda_stream)
+            stream_cls = getattr(torch.cuda, "Stream", None)
+            if stream_cls is not None and isinstance(stream, stream_cls):
+                stream_obj = stream
+            else:
+                stream_obj = (
+                    torch.cuda.default_stream(self._device_index)
+                    if stream_ptr == 0
+                    else torch.cuda.ExternalStream(stream_ptr, device=self._torch_device)
+                )
+            return stream_ptr, stream_obj
+        raise TilefishRuntimeError(f"stream= must be a CUDA stream or raw stream handle, got {stream!r}")
+
+    def _bind_args(self, args: "tuple[Any, ...]", kwargs: "dict[str, Any]") -> "tuple[tuple[Any, ...], dict[str, int] | None, dict[str, Any]]":
+        try:
+            bound = self._call_signature.bind(*args, **kwargs)
+        except TypeError as e:
+            raise TilefishTypeError(f"{self._name}: {e}; signature {self._public_sig}") from None
+        explicit = set(bound.arguments)
+        bound.apply_defaults()
+        in_tensors = tuple(bound.arguments[p.name] for p in self._input_tensor_params)
+        explicit_consts = {name: bound.arguments[name] for name in explicit if name in self._non_given_const_names}
+        if not self._given_params:
+            return in_tensors, None, explicit_consts
+        raw_given = {ext_name: bound.arguments[pub_name] for pub_name, ext_name in self._given_params}
+        given_dict = given_values(self._entries[0][0], raw_given)
+        return in_tensors, given_dict, explicit_consts
+
+    def _alloc_outputs(self, in_tensors: "tuple[Any, ...]") -> "tuple[Any, ...]":
+        try:
+            shape_key = tuple(tuple(t.shape) for t in in_tensors)
+        except AttributeError:
+            for p, t in zip(self._input_tensor_params, in_tensors):
+                if not hasattr(t, "shape"):
+                    raise TilefishTypeError(f"argument '{p.name}' must be a torch tensor, got {type(t).__name__} ({t!r})") from None
+            raise
+        cached = self._alloc_cache.get(shape_key)
+        if cached is not None:
+            torch = self._torch
+            dev = self._torch_device
+            return tuple(torch.empty(shape, dtype=dtype, device=dev) for shape, dtype in cached)
+        infos = {ext_name: tensor_info(p.name, t) for p, ext_name, t in zip(self._input_tensor_params, self._input_extern_names, in_tensors)}
+        dims = bind_infos(self._name, self._extern_sig, infos)
+        check_dim_constraints(dims, buckets=False)
+        specs: list[tuple[tuple[int, ...], Any]] = []
+        outs: list[Any] = []
+        torch = self._torch
+        dev = self._torch_device
+        for p, cached_dtype in zip(self._out_params, self._out_dtypes):
+            assert p.type is not None
+            shape: list[int] = []
+            for d in p.type.shape:
+                v = eval_dim(d, dims)
+                if v is None:
+                    raise TilefishRuntimeError(
+                        f"cannot allocate Out parameter '{p.name}': dimension {d} is not determined by the arguments "
+                        "(a dimension that only an Out parameter mentions is bound from the Out tensor: give it with outputs=)"
+                    )
+                shape.append(v)
+            dtype = cached_dtype if cached_dtype is not None else getattr(torch, TORCH_DTYPE_NAMES[tf_dtype_name(p.type.dtype, f"Out parameter '{p.name}'")].split(".")[1])
+            shape_tup = tuple(shape)
+            specs.append((shape_tup, dtype))
+            outs.append(torch.empty(shape_tup, dtype=dtype, device=dev))
+        if len(self._alloc_cache) < 1024:
+            self._alloc_cache[shape_key] = tuple(specs)
+        return tuple(outs)
+
+    def _assemble_tensors(
+        self,
+        in_tensors: "tuple[Any, ...]",
+        out_tensors: "tuple[Any, ...]",
+        nk: Any,
+        target_stream: Any = None,
+    ) -> "tuple[Any, ...]":
+        if self._direct_concat:
+            return (*in_tensors, *out_tensors)
+        slot_plan = self._uniform_slot_plan if self._uniform_slot_plan is not None else self._slot_plan_by_nk[id(nk)]
+        if not self._has_scratch:
+            return tuple(in_tensors[idx] if src == 0 else out_tensors[idx] for src, idx in slot_plan)
+        from . import _native_runtime
+
+        spec, built, _ = self._entry_by_nk[id(nk)]
+        by_name = {**dict(zip(self._input_extern_names, in_tensors)), **dict(zip(self._result_names, out_tensors))}
+        infos = {k: tensor_info(k, v) for k, v in by_name.items()}
+        dims = bind_infos(self._name, self._extern_sig, {k: infos[k] for k in self._input_extern_names})
+        dims = bind_outputs(self._name, self._extern_sig, {k: infos[k] for k in self._result_names}, dims)
+        grid = eval_grid(spec, _grid_of(self._extern, spec), dims)
+        need = _native_runtime._scratch_bytes_for_kernel(self._torch, built, grid, self._device_index)
+        scratch = _native_runtime._workspace_tensor(
+            self._torch, self._device_index, "kernel_scratch", need, launch_stream=target_stream
+        )
+        return tuple(
+            in_tensors[idx] if src == 0 else (out_tensors[idx] if src == 1 else scratch)
+            for src, idx in slot_plan
+        )
+
+    def _select_entry_slow(self, in_tensors: "tuple[Any, ...]", out_tensors: "tuple[Any, ...]") -> "tuple[CompileSpec, BuiltKernel, Any]":
+        in_infos = {ext_name: tensor_info(p.name, t) for p, ext_name, t in zip(self._input_tensor_params, self._input_extern_names, in_tensors)}
+        out_infos = {rname: tensor_info(rname, t) for rname, t in zip(self._result_names, out_tensors)}
+        dims = bind_infos(self._name, self._extern_sig, in_infos)
+        dims = bind_outputs(self._name, self._extern_sig, out_infos, dims)
+        check_dim_constraints(dims)
+        spec = select_spec(self._name, self._specs, dims)
+        for ent in self._entries:
+            if ent[0] is spec:
+                return ent
+        raise TilefishPreconditionError(
+            f"'{self._name}': bucket {spec.buckets} was not loaded into this OpRunner (loaded: {list(self._buckets)})",
+            kind="bucket",
+        )
+
+    def _raise_bucket_miss(self, in_tensors: "tuple[Any, ...]", out_tensors: "tuple[Any, ...]", given_dict: "dict[str, int] | None") -> None:
+        # Let the first bucket's native checker report non-bucket errors (wrong rank, dtype, device, non-tensor) first.
+        first_nk = self._entries[0][2]
+        tensors = self._assemble_tensors(in_tensors, out_tensors, first_nk)
+        try:
+            first_nk.check(tensors, given_dict)
+        except TilefishPreconditionError as e:
+            if e.kind != "bucket":
+                raise
+        # Raise the canonical bucket mismatch error.
+        self._select_entry_slow(in_tensors, out_tensors)
+        raise TilefishPreconditionError(
+            f"'{self._name}': no prepared bucket matches the given tensor shapes (loaded: {list(self._buckets)})",
+            kind="bucket",
+        )
+
+    def __call__(self, *args: Any, outputs: Any = None, stream: Any = None, **kwargs: Any) -> Any:
+        """Launch the prepared kernel on ``stream`` (default: the current CUDA stream of the bound device).
+
+        When ``outputs=None``, output tensors are allocated on ``stream`` so PyTorch's caching allocator tracks
+        their lifetime on the launching stream; shared kernel scratch buffers are cached per device and per stream
+        (and per thread for the per-thread default stream ``0x2``), so each stream allocates and reuses its own
+        scratch buffer. Cross-stream synchronization for caller-supplied inputs and ``outputs=`` (waiting for
+        producers, keeping buffers alive or calling ``record_stream``, and waiting before consuming results on
+        another stream) is the caller's responsibility.
+        """
+        cur_partition = self._cuda_mod.current_partition()
+        if cur_partition != self._sm_partition:
+            raise TilefishRuntimeError(
+                f"OpRunner for '{self._name}' was prepared with sm_partition={self._sm_partition!r}, "
+                f"but the current sm_partition is {cur_partition!r}: prepare a separate runner inside the target "
+                "tilefish.runtime.sm_partition(...) scope"
+            )
+
+        if stream is None:
+            if self._get_raw_stream is not None:
+                stream_ptr = int(self._get_raw_stream(self._device_index))
+            else:
+                stream_ptr = int(self._torch.cuda.current_stream(self._device_index).cuda_stream)
+            target_stream = None
+        else:
+            stream_ptr, target_stream = self._resolve_stream(stream)
+
+        explicit_consts: "dict[str, Any] | None" = None
+        if self._fast_pos_inputs and not kwargs and len(args) == self._n_in:
+            in_tensors = args
+            given_dict = None
+        else:
+            in_tensors, given_dict, explicit_consts = self._bind_args(args, kwargs)
+
+        if outputs is not None:
+            n_out = self._n_out
+            if n_out == 1:
+                if isinstance(outputs, (tuple, list)):
+                    if len(outputs) != 1:
+                        raise TilefishRuntimeError(
+                            f"outputs= gives {len(outputs)} tensor(s), but '{self._name}' has 1 result ({self._result_names[0]}): "
+                            "give one tensor per result, in the order the call returns them"
+                        )
+                    out_tensors: "tuple[Any, ...]" = (outputs[0],)
+                else:
+                    out_tensors = (outputs,)
+            elif n_out == 0:
+                if isinstance(outputs, (tuple, list)) and len(outputs) == 0:
+                    out_tensors = ()
+                else:
+                    n_given = len(outputs) if isinstance(outputs, (tuple, list)) else 1
+                    raise TilefishRuntimeError(
+                        f"outputs= gives {n_given} tensor(s), but '{self._name}' has 0 result(s) (none): "
+                        "give one tensor per result, in the order the call returns them"
+                    )
+            else:
+                if not isinstance(outputs, (tuple, list)) or len(outputs) != n_out:
+                    n_given = len(outputs) if isinstance(outputs, (tuple, list)) else 1
+                    raise TilefishRuntimeError(
+                        f"outputs= gives {n_given} tensor(s), but '{self._name}' has {n_out} result(s) ({', '.join(self._result_names)}): "
+                        "give one tensor per result, in the order the call returns them"
+                    )
+                out_tensors = tuple(outputs)
+        elif self._n_out == 0:
+            out_tensors = ()
+        elif target_stream is not None:
+            with self._torch.cuda.stream(target_stream):
+                out_tensors = self._alloc_outputs(in_tensors)
+        else:
+            out_tensors = self._alloc_outputs(in_tensors)
+
+        # Select bucket NativeKernel.
+        if self._single_nk is not None:
+            nk = self._single_nk
+        elif self._single_bucket_extractor is not None:
+            src, idx, axis, scale = self._single_bucket_extractor
+            t = in_tensors[idx] if src == 0 else out_tensors[idx]
+            try:
+                nk = self._bucket_nk_map.get(t.shape[axis] * scale)
+            except (AttributeError, IndexError, TypeError):
+                nk = None
+            if nk is None:
+                self._raise_bucket_miss(in_tensors, out_tensors, given_dict)
+        elif self._bucket_extractors is not None:
+            try:
+                bkey = tuple(
+                    (in_tensors[idx] if src == 0 else out_tensors[idx]).shape[axis] * scale
+                    for src, idx, axis, scale in self._bucket_extractors
+                )
+                nk = self._bucket_nk_map.get(bkey)
+            except (AttributeError, IndexError, TypeError):
+                nk = None
+            if nk is None:
+                self._raise_bucket_miss(in_tensors, out_tensors, given_dict)
+        else:
+            nk = self._select_entry_slow(in_tensors, out_tensors)[2]
+
+        if explicit_consts:
+            if self._has_by_arch:
+                _declared_consts(self._public_sig, explicit_consts)
+            spec = self._entry_by_nk[id(nk)][0]
+            check_consts(spec, {self._names.get(k, k): v for k, v in explicit_consts.items()})
+
+        if self._direct_concat:
+            tensors: "tuple[Any, ...]" = (*in_tensors, *out_tensors)
+        else:
+            tensors = self._assemble_tensors(in_tensors, out_tensors, nk, target_stream=target_stream)
+
+        nk.launch(stream_ptr, tensors, given_dict)
+
+        if self._n_out == 0:
+            return None
+        if self._n_out == 1:
+            return out_tensors[0]
+        return out_tensors
+
+
+def prepare_op(
+    op: Any,
+    *,
+    manifest: Any,
+    pin: "str | None" = None,
+    trust_directory: bool = False,
+    device: Any = None,
+    buckets: "Sequence[Mapping[str, int]] | None" = None,
+) -> OpRunner:
+    """Verify and load a single operator (``@tilefish.extern``, ``@tilefish.kernel``, or :class:`~tilefish.lower.LoweredKernel`)
+    from a manifest once, returning a reusable callable :class:`OpRunner` for low-overhead eager and CUDA graph replay.
+
+    All one-time checks happen here: trust anchor validation (``pin=`` or ``trust_directory=True``), manifest and cubin digest
+    verification, Triton/Gluon/CuTe IR staleness checks (under :func:`tilefish._ir.frontend_scope` so the frontend runs once per
+    distinct kernel configuration), launch config validation, and CUDA module loading. The returned runner freezes the verified
+    manifest/cubins (no hot-reload; call ``prepare_op`` again after re-exporting), the target CUDA ``device``, the selected
+    ``buckets``, and the active :func:`sm_partition` (calling the runner under a different ``sm_partition`` raises
+    :class:`~tilefish.errors.TilefishRuntimeError`). Each call still enforces every runtime precondition (dtypes, shapes, buckets,
+    alignment, contiguity, storage bounds, aliasing, device, and grid limits) in the Rust runtime before launching.
+    """
+    if isinstance(op, GraphOp) and not isinstance(op, KernelOp):
+        raise TilefishRuntimeError("prepare_op takes a single @tilefish.extern or @tilefish.kernel; use tilefish.runtime.prepare for a @tilefish.graph")
+    if isinstance(op, LibraryOp):
+        raise TilefishRuntimeError("prepare_op takes a @tilefish.extern or @tilefish.kernel; library operators are prepared through a @tilefish.graph plan")
+    target = _target(op)
+
+    if manifest is None:
+        raise TilefishRuntimeError(
+            "prepare_op runs prebuilt cubins from a manifest directory: pass manifest=<directory> (write one with "
+            "tilefish.runtime.export(op, directory) or tilefish.aot.write_manifest(built, path, cubins=True))"
+        )
+    if trust_directory is not True and trust_directory is not False:
+        raise TilefishRuntimeError(f"trust_directory= is True or False, got {trust_directory!r}")
+    if pin is not None and not (isinstance(pin, str) and len(pin) == 64 and all(c in "0123456789abcdef" for c in pin)):
+        raise TilefishRuntimeError(f"pin= is the 64 lowercase hex digits of a manifest digest, got {pin!r}")
+    if pin is not None and trust_directory:
+        raise TilefishRuntimeError(
+            "pass either pin= (a manifest with another digest is refused) or trust_directory=True (whatever the directory "
+            "holds is accepted), not both: one of them says which manifest to trust and the other that any will do"
+        )
+    if pin is None and not trust_directory:
+        raise TilefishRuntimeError(
+            "prepare_op needs a trust anchor: pass pin=<the manifest's digest> (Manifest.digest, which export returns) "
+            "or trust_directory=True to run whatever the directory holds"
+        )
+
+    loaded = _load_manifest(manifest, instrumented=False)
+    actual_digest = loaded._verified_digest if (not isinstance(manifest, Manifest) and loaded._verified_digest is not None) else loaded.digest
+    if pin is not None and actual_digest != pin:
+        raise TilefishManifestError(
+            f"the manifest in {str(loaded.directory)!r} has digest {actual_digest}, but pin= says {pin}: "
+            "it is not the manifest that was pinned (it was changed, or it is another export)"
+        )
+
+    torch = _torch()
+    if hasattr(torch.cuda, "init"):
+        torch.cuda.init()
+    if device is None:
+        device_index = int(torch.cuda.current_device())
+    else:
+        resolved = _resolve_cuda_device_index(device, torch)
+        device_index = int(torch.cuda.current_device()) if resolved is None else resolved
+    cap = _capability(torch, device_index)
+    arch = f"sm_{cap}"
+    target = target.at(cap)
+    extern = target.launch_extern()
+    all_specs = target.compile_specs()
+
+    if buckets is None:
+        selected_specs = list(all_specs)
+    else:
+        if isinstance(buckets, (str, bytes, Mapping)):
+            raise TilefishRuntimeError(f"buckets= must be a sequence of bucket mappings (e.g. [{{'M': 8}}]), got {buckets!r}")
+        requested = list(buckets)
+        if not requested:
+            raise TilefishRuntimeError("buckets= must not be empty")
+        by_key = {tuple(sorted(s.buckets.items())): s for s in all_specs}
+        selected_specs = []
+        seen: set[tuple[tuple[str, int], ...]] = set()
+        for b in requested:
+            if not isinstance(b, Mapping):
+                raise TilefishRuntimeError(f"each entry of buckets= must be a mapping, got {b!r}")
+            bkey = tuple(sorted((str(k), int(v)) for k, v in b.items()))
+            spec = by_key.get(bkey)
+            if spec is None:
+                raise TilefishRuntimeError(
+                    f"prepare_op: unknown bucket {dict(b)!r} for '{target.name}' (declared: {[s.buckets for s in all_specs]})"
+                )
+            if bkey not in seen:
+                seen.add(bkey)
+                selected_specs.append(spec)
+
+    from . import _cuda, _native_runtime
+
+    sm_partition = _cuda.current_partition()
+    entries: list[tuple[CompileSpec, BuiltKernel, Any]] = []
+    pinned = pin is not None
+    with _ir.frontend_scope():
+        for spec in selected_specs:
+            built = replay_built(target, spec, loaded, pinned, device_index)
+            check_launch_config(built, spec)
+            nk = _native_runtime.load_kernel(loaded, spec.op, spec.buckets, arch, device_index)
+            entries.append((spec, built, nk))
+
+    return OpRunner(
+        target=target,
+        extern=extern,
+        manifest_digest=actual_digest,
+        arch=arch,
+        device_index=device_index,
+        torch_mod=torch,
+        entries=entries,
+        sm_partition=sm_partition,
+        cuda_mod=_cuda,
+    )
+
+
+def prepare(op: GraphOp, **options: Any) -> Any:
     """Do ahead of time what a run of a graph's plan does for itself the first time (allocate its arena, build or load every binary, create the cuBLASLt
-    handle), none of which can happen while a CUDA graph is being captured. ``prepare(graph, mode="jit" | "replay", plan=..., pin=..., device=..., buckets=...)``;
-    see :func:`tilefish._planrun.prepare`."""
+    handle), none of which can happen while a CUDA graph is being captured, and return the reusable callable :class:`~tilefish._planrun.PlanRunner`.
+    ``runner = prepare(graph, mode="jit" | "replay", plan=..., pin=..., device=..., buckets=..., ordering="event" | "stream")``, then call
+    ``runner(*args, outputs=...)``; see :func:`tilefish._planrun.prepare`."""
     from ._planrun import prepare as _prepare_plan
 
-    _prepare_plan(op, **options)
+    return _prepare_plan(op, **options)
 
 
 def warm_cudnn(device: Any = None) -> None:
@@ -1532,12 +2122,14 @@ def run_step(op: GraphOp, step: int, buffers: Any, **options: Any) -> None:
 
 def share_arena(graphs: Any, **options: Any) -> Any:
     """The plans of several graphs (the plans of a set) on **one arena** they share and run **one at a time**: a
-    :class:`~tilefish._planrun.SharedArena`, ``s = share_arena([g1, g2, g3], mode="replay", plan="build/", pin=planset.digest)``, then ``s.run(g1, x)``,
-    ``s.capture(g2, ...)``, ``s.bind_weights(g3, {...})``, ``s.run_step(...)``, ``s.prepare()``. The arena has the bytes of the largest arena of the plans,
-    each plan's buffers at their own offsets in it, then the carried buffers the plans declare; every execution on it, of any of the plans, is ordered with
-    every other (one lock, one order event). What a later plan reads is a returned value of an earlier one, or a carried buffer (``@tilefish.graph(carried=
-    ("h",))``), which the arena holds between executions. ``name=`` makes another arena of the same plans (one per stream: executions on two arenas run
-    concurrently). See :func:`tilefish._planrun.share_arena` and ``docs/en/plan-schema-1.md``, sections 15.1 and 15.2."""
+    :class:`~tilefish._planrun.SharedArena`, ``s = share_arena([g1, g2, g3], mode="replay", plan="build/", pin=planset.digest, ordering="event")``,
+    then ``s.run(g1, x)``, ``s.capture(g2, ...)``, ``s.bind_weights(g3, {...})``, ``s.run_step(...)``, ``s.prepare()``. The arena has the bytes of
+    the largest arena of the plans, each plan's buffers at their own offsets in it, then the carried buffers the plans declare; with default
+    ``ordering="event"`` every execution on it is ordered across streams and threads (one lock, one order event), while ``ordering="stream"`` opts
+    into strict single-stream, single-thread FIFO ordering with zero external event nodes under ``torch.cuda.graph``. What a later plan reads is a
+    returned value of an earlier one, or a carried buffer (``@tilefish.graph(carried=("h",))``), which the arena holds between executions.
+    ``name=`` makes another arena of the same plans (one per stream: executions on two arenas run concurrently). See
+    :func:`tilefish._planrun.share_arena` and ``docs/en/plan-schema-1.md``, sections 10, 15.1, and 15.2."""
     from ._planrun import share_arena as _share_arena
 
     return _share_arena(graphs, **options)
@@ -1647,9 +2239,10 @@ def run(
                 f"probes= replays an instrumented export (tilefish.runtime.export(..., instrument=True), docs/en/instrument.md), and the manifest in "
                 f"{str(loaded.directory)!r} is a production one, whose binaries record nothing"
             )
-        if pin is not None and loaded.digest != pin:
+        actual_digest = loaded._verified_digest if (not isinstance(manifest, Manifest) and loaded._verified_digest is not None) else loaded.digest
+        if pin is not None and actual_digest != pin:
             raise TilefishManifestError(
-                f"the manifest in {str(loaded.directory)!r} has digest {loaded.digest}, but pin= says {pin}: "
+                f"the manifest in {str(loaded.directory)!r} has digest {actual_digest}, but pin= says {pin}: "
                 "it is not the manifest that was pinned (it was changed, or it is another export)"
             )
     if is_library:

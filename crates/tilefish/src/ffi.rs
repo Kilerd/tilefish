@@ -738,13 +738,13 @@ const CAPTURE_REFUSED: &str = "a tensor is made of a cudarc slice and the stream
 
 /// A context made current on this thread for as long as the guard lives, with what was current before put back when it is
 /// dropped (on an error as well).
-struct Current {
+pub(crate) struct Current {
     changed: bool,
     previous: Option<sys::CUcontext>,
 }
 
 impl Current {
-    fn make(context: &CudaContext) -> Result<Self> {
+    pub(crate) fn make(context: &CudaContext) -> Result<Self> {
         let previous = result::ctx::get_current().map_err(Error::driver("cuCtxGetCurrent"))?;
         if previous == Some(context.cu_ctx()) {
             return Ok(Self { changed: false, previous });

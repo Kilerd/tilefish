@@ -27,6 +27,10 @@ pub(crate) fn runtime_err(py: Python<'_>, message: impl Into<String>) -> PyErr {
     raise_class(py, "TilefishRuntimeError", message.into())
 }
 
+pub(crate) fn type_err(py: Python<'_>, message: impl Into<String>) -> PyErr {
+    raise_class(py, "TilefishTypeError", message.into())
+}
+
 pub(crate) fn to_py_err(py: Python<'_>, err: Error) -> PyErr {
     match err {
         Error::Io { .. }
