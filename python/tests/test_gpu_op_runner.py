@@ -826,3 +826,506 @@ def test_prepare_op_enforces_sm_partition_and_pinned_sm_count(tmp_path):
         assert torch.equal(y_pin, x * 2.0 + 0.25)
     with pytest.raises(TilefishRuntimeError, match=r"sm_partition=30.*current sm_partition is None"):
         r_pinned(x)
+
+
+# -- CUDA graph capture workspace isolation regressions ------------------------------------------------------
+
+
+def _graph_kernel_scratch_ptrs(graph, scratch_param_idx: int = 3) -> list[int]:
+    """Read the baked uint64 pointer at ``scratch_param_idx`` from every kernel node in a ``keep_graph=True`` CUDAGraph."""
+    import ctypes
+
+    from cuda.bindings import driver as drv
+
+    from tilefish import _cuda
+
+    cu_g = drv.CUgraph(graph.raw_cuda_graph())
+    _, count = _cuda._check(drv.cuGraphGetNodes(cu_g, 0), "cuGraphGetNodes(count)")
+    nodes, _ = _cuda._check(drv.cuGraphGetNodes(cu_g, count), "cuGraphGetNodes")
+    ptrs: list[int] = []
+    for node in nodes:
+        (ntype,) = _cuda._check(drv.cuGraphNodeGetType(node), "cuGraphNodeGetType")
+        if ntype == drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+            (params,) = _cuda._check(drv.cuGraphKernelNodeGetParams(node), "cuGraphKernelNodeGetParams")
+            kp = params.kernelParams
+            if kp:
+                arr = ctypes.cast(kp, ctypes.POINTER(ctypes.c_void_p))
+                ptr = ctypes.cast(arr[scratch_param_idx], ctypes.POINTER(ctypes.c_uint64)).contents.value
+                ptrs.append(int(ptr))
+    return ptrs
+
+
+def _launch_desc_scale(api: str, runner, manifest_dir, pin: str, x, out, stream=None):
+    if api == "runner":
+        return runner(x, outputs=out, stream=stream)
+    if stream is None:
+        return tilefish.run(lk.desc_scale, x, mode="replay", manifest=manifest_dir, pin=pin, outputs=out)
+    with torch.cuda.stream(stream):
+        return tilefish.run(lk.desc_scale, x, mode="replay", manifest=manifest_dir, pin=pin, outputs=out)
+
+
+@pytest.mark.parametrize("api", ["runner", "run"])
+def test_cuda_graph_scratch_warm_growth_no_uaf(tmp_path, api):
+    """Warming stream s, capturing a CUDA graph on s, then growing scratch on s must not cause replay UAF."""
+    from tilefish import _native_runtime
+
+    m_dir = tmp_path / f"manifest_graph_warm_{api}"
+    m = runtime.export(lk.desc_scale, m_dir)
+    _native_runtime.clear_caches()
+    runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+
+    s = torch.cuda.Stream()
+    x64 = torch.randn((64, 64), dtype=torch.float32, device="cuda")
+    y64 = torch.empty_like(x64)
+    _launch_desc_scale(api, runner, m_dir, m.digest, x64, y64, stream=s)
+    torch.cuda.synchronize()
+    cached_ptr = _native_runtime._workspaces[(0, "kernel_scratch", int(s.cuda_stream))].data_ptr()
+
+    g = torch.cuda.CUDAGraph(keep_graph=True)
+    try:
+        with torch.cuda.graph(g, stream=s):
+            _launch_desc_scale(api, runner, m_dir, m.digest, x64, y64, stream=s if api == "runner" else None)
+        torch.cuda.synchronize()
+        baked = _graph_kernel_scratch_ptrs(g, 3)
+        assert len(baked) == 1
+
+        # Grow stream s's eager scratch buffer so the old warmed buffer is returned to the allocator.
+        x4000 = torch.randn((4000, 64), dtype=torch.float32, device="cuda")
+        y4000 = torch.empty_like(x4000)
+        _launch_desc_scale(api, runner, m_dir, m.digest, x4000, y4000, stream=s)
+        torch.cuda.synchronize()
+
+        with torch.cuda.stream(s):
+            victims = [torch.full((64,), 7.0, dtype=torch.float32, device="cuda") for _ in range(256)]
+        y64.fill_(float("nan"))
+        torch.cuda.synchronize()
+        g.replay()
+        torch.cuda.synchronize()
+    finally:
+        g.reset()
+
+    bad_victims = sum(bool((v != 7.0).any()) for v in victims)
+    assert baked[0] != cached_ptr and bad_victims == 0, (
+        f"api={api}: graph capture reused warm scratch buffer and replay overwrote freed memory "
+        f"(baked_eq_cached={baked[0] == cached_ptr}, bad_victims={bad_victims})"
+    )
+    assert torch.equal(y64, x64 * 2.0)
+
+
+@pytest.mark.parametrize("api", ["runner", "run"])
+def test_cuda_graph_scratch_pooled_stream_alias_isolated(tmp_path, api):
+    """A pooled stream aliasing torch's default_capture_stream must stay isolated from bare torch.cuda.graph captures."""
+    from tilefish import _native_runtime
+
+    m_dir = tmp_path / f"manifest_graph_alias_{api}"
+    m = runtime.export(lk.desc_scale, m_dir)
+    _native_runtime.clear_caches()
+    runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+
+    # Ensure torch.cuda.graphs.graph.default_capture_stream is initialized, then deterministically
+    # obtain a pooled stream with the identical underlying CUstream handle (PyTorch pool size is 32).
+    dummy = torch.empty(1, dtype=torch.float32, device="cuda")
+    g_init = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(g_init):
+            dummy.zero_()
+    finally:
+        g_init.reset()
+    del g_init, dummy
+    cs = torch.cuda.graphs.graph.default_capture_stream
+    pool = [torch.cuda.Stream() for _ in range(64)]
+    aliased = next(p for p in pool if int(p.cuda_stream) == int(cs.cuda_stream))
+
+    x64 = torch.randn((64, 64), dtype=torch.float32, device="cuda")
+    y64 = torch.empty_like(x64)
+
+    # Part A (eager-before-capture UAF): warm on aliased -> bare capture -> grow on aliased -> victims -> replay.
+    _native_runtime._workspaces.clear()
+    _launch_desc_scale(api, runner, m_dir, m.digest, x64, y64, stream=aliased)
+    torch.cuda.synchronize()
+    p_ptr = _native_runtime._workspaces[(0, "kernel_scratch", int(aliased.cuda_stream))].data_ptr()
+
+    g = torch.cuda.CUDAGraph(keep_graph=True)
+    try:
+        with torch.cuda.graph(g):
+            _launch_desc_scale(api, runner, m_dir, m.digest, x64, y64)
+        torch.cuda.synchronize()
+        baked_a = _graph_kernel_scratch_ptrs(g, 3)
+        assert len(baked_a) == 1
+
+        x4000 = torch.randn((4000, 64), dtype=torch.float32, device="cuda")
+        y4000 = torch.empty_like(x4000)
+        _launch_desc_scale(api, runner, m_dir, m.digest, x4000, y4000, stream=aliased)
+        torch.cuda.synchronize()
+
+        with torch.cuda.stream(aliased):
+            victims = [torch.full((64,), 7.0, dtype=torch.float32, device="cuda") for _ in range(256)]
+        y64.fill_(float("nan"))
+        torch.cuda.synchronize()
+        g.replay()
+        torch.cuda.synchronize()
+    finally:
+        g.reset()
+    bad_victims = sum(bool((v != 7.0).any()) for v in victims)
+    ok_a = bool(torch.equal(y64, x64 * 2.0))
+
+    # Part B (capture-before-eager pool isolation): cold bare capture must not write to _workspaces or share with aliased eager.
+    _native_runtime._workspaces.clear()
+    y64_b = torch.empty_like(x64)
+    g2 = torch.cuda.CUDAGraph(keep_graph=True)
+    try:
+        with torch.cuda.graph(g2):
+            _launch_desc_scale(api, runner, m_dir, m.digest, x64, y64_b)
+        torch.cuda.synchronize()
+        baked_b = _graph_kernel_scratch_ptrs(g2, 3)
+        assert len(baked_b) == 1
+        cached_by_cap = (0, "kernel_scratch", int(cs.cuda_stream)) in _native_runtime._workspaces
+
+        _launch_desc_scale(api, runner, m_dir, m.digest, x64, y64_b, stream=aliased)
+        torch.cuda.synchronize()
+        eager_p_ptr = _native_runtime._workspaces[(0, "kernel_scratch", int(aliased.cuda_stream))].data_ptr()
+        ok_b = bool(torch.equal(y64_b, x64 * 2.0))
+    finally:
+        g2.reset()
+
+    assert (
+        baked_a[0] != p_ptr
+        and bad_victims == 0
+        and ok_a
+        and not cached_by_cap
+        and baked_b[0] != eager_p_ptr
+        and ok_b
+    ), (
+        f"api={api}: pooled stream alias not isolated "
+        f"(A: baked_eq_P={baked_a[0] == p_ptr}, bad_victims={bad_victims}, ok_a={ok_a}; "
+        f"B: cached_by_cap={cached_by_cap}, baked_eq_eagerP={baked_b[0] == eager_p_ptr}, ok_b={ok_b})"
+    )
+
+
+@pytest.mark.parametrize("api", ["runner", "run"])
+def test_cuda_graph_scratch_two_graphs_same_capture_stream_isolated(tmp_path, api):
+    """Two graphs captured sequentially on the same capture stream must bake distinct scratch pointers and replay concurrently."""
+    from tilefish import _native_runtime
+
+    m_dir = tmp_path / f"manifest_graph_two_{api}"
+    m = runtime.export(lk.desc_scale, m_dir)
+    _native_runtime.clear_caches()
+    runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+
+    rows = 64 * 680
+    xa = torch.randn((rows, 64), dtype=torch.float32, device="cuda")
+    ya = torch.empty_like(xa)
+    xb = torch.randn((rows, 64), dtype=torch.float32, device="cuda") + 100.0
+    yb = torch.empty_like(xb)
+
+    g1, g2 = torch.cuda.CUDAGraph(keep_graph=True), torch.cuda.CUDAGraph(keep_graph=True)
+    try:
+        with torch.cuda.graph(g1):
+            _launch_desc_scale(api, runner, m_dir, m.digest, xa, ya)
+        with torch.cuda.graph(g2):
+            _launch_desc_scale(api, runner, m_dir, m.digest, xb, yb)
+        torch.cuda.synchronize()
+
+        p1 = _graph_kernel_scratch_ptrs(g1, 3)
+        p2 = _graph_kernel_scratch_ptrs(g2, 3)
+        assert len(p1) == 1 and len(p2) == 1
+        cache_empty = len(_native_runtime._workspaces) == 0
+
+        n = 15
+        r1, r2, gate_stream = torch.cuda.Stream(), torch.cuda.Stream(), torch.cuda.Stream()
+        with torch.cuda.stream(gate_stream):
+            torch.cuda._sleep(1_200_000_000)
+            gate = torch.cuda.Event()
+            gate.record(gate_stream)
+        r1.wait_event(gate)
+        r2.wait_event(gate)
+        sa, sb = [], []
+        for _ in range(n):
+            with torch.cuda.stream(r1):
+                g1.replay()
+                sa.append(ya.clone())
+            with torch.cuda.stream(r2):
+                g2.replay()
+                sb.append(yb.clone())
+        torch.cuda.synchronize()
+    finally:
+        g1.reset()
+        g2.reset()
+    bad_a = sum(not bool(torch.equal(t, xa * 2.0)) for t in sa)
+    bad_b = sum(not bool(torch.equal(t, xb * 2.0)) for t in sb)
+
+    assert p1[0] != p2[0] and cache_empty and bad_a == 0 and bad_b == 0, (
+        f"api={api}: two graphs on same capture stream shared scratch "
+        f"(ptrs_distinct={p1[0] != p2[0]}, cache_empty={cache_empty}, bad={bad_a}/{n},{bad_b}/{n})"
+    )
+
+
+def test_cuda_graph_scratch_multistream_raw_stream_and_lib_workspaces(tmp_path):
+    """Multi-stream fork/join capture, raw int stream handles, and replay_gemm/replay_conv all bypass workspace cache during capture."""
+    from tilefish import _native_runtime, f16
+
+    m_dir = tmp_path / "manifest_graph_multi"
+    m = runtime.export(lk.desc_scale, m_dir)
+    _native_runtime.clear_caches()
+    runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+    failures: list[str] = []
+
+    # 1. Multi-stream fork/join inside one CUDA graph capture (both OpRunner and tilefish.run).
+    s_main = torch.cuda.Stream()
+    s_side = torch.cuda.Stream()
+    while int(s_side.cuda_stream) == int(s_main.cuda_stream):
+        s_side = torch.cuda.Stream()
+
+    rows = 64 * 680
+    xa = torch.randn((rows, 64), dtype=torch.float32, device="cuda")
+    ya = torch.empty_like(xa)
+    xb = torch.randn((rows, 64), dtype=torch.float32, device="cuda") + 100.0
+    yb = torch.empty_like(xb)
+
+    for api in ("runner", "run"):
+        _native_runtime._workspaces.clear()
+        g_fork = torch.cuda.CUDAGraph(keep_graph=True)
+        try:
+            with torch.cuda.graph(g_fork, stream=s_main):
+                ev_fork = torch.cuda.Event()
+                ev_fork.record(s_main)
+                s_side.wait_event(ev_fork)
+                _launch_desc_scale(api, runner, m_dir, m.digest, xa, ya, stream=s_main if api == "runner" else None)
+                _launch_desc_scale(api, runner, m_dir, m.digest, xb, yb, stream=s_side)
+                ev_join = torch.cuda.Event()
+                ev_join.record(s_side)
+                s_main.wait_event(ev_join)
+            torch.cuda.synchronize()
+            baked_fork = _graph_kernel_scratch_ptrs(g_fork, 3)
+            fork_cache_empty = len(_native_runtime._workspaces) == 0
+            bad_a = bad_b = 0
+            for _ in range(20):
+                ya.fill_(float("nan"))
+                yb.fill_(float("nan"))
+                g_fork.replay()
+                torch.cuda.synchronize()
+                if not torch.equal(ya, xa * 2.0):
+                    bad_a += 1
+                if not torch.equal(yb, xb * 2.0):
+                    bad_b += 1
+        finally:
+            g_fork.reset()
+        if not (len(baked_fork) == 2 and baked_fork[0] != baked_fork[1] and fork_cache_empty and bad_a == 0 and bad_b == 0):
+            failures.append(
+                f"multistream/{api}: len={len(baked_fork)}, distinct={len(set(baked_fork)) == 2}, "
+                f"cache_empty={fork_cache_empty}, bad={bad_a}/20,{bad_b}/20"
+            )
+
+    # 2. Raw int stream handle passed to OpRunner (both cur_stream == s and cur_stream != s).
+    _native_runtime._workspaces.clear()
+    x64 = torch.randn((64, 64), dtype=torch.float32, device="cuda")
+    y64 = torch.empty_like(x64)
+    runner(x64, outputs=y64, stream=s_main)
+    torch.cuda.synchronize()
+    cached_ptr = _native_runtime._workspaces[(0, "kernel_scratch", int(s_main.cuda_stream))].data_ptr()
+
+    g_raw1 = torch.cuda.CUDAGraph(keep_graph=True)
+    g_raw2 = torch.cuda.CUDAGraph(keep_graph=True)
+    try:
+        with torch.cuda.graph(g_raw1, stream=s_main):
+            runner(x64, outputs=y64, stream=int(s_main.cuda_stream))
+        with torch.cuda.graph(g_raw2, stream=s_main):
+            with torch.cuda.stream(s_side):
+                runner(x64, outputs=y64, stream=int(s_main.cuda_stream))
+        torch.cuda.synchronize()
+        p_raw1 = _graph_kernel_scratch_ptrs(g_raw1, 3)
+        p_raw2 = _graph_kernel_scratch_ptrs(g_raw2, 3)
+        assert len(p_raw1) == 1 and len(p_raw2) == 1
+        side_polluted = (0, "kernel_scratch", int(s_side.cuda_stream)) in _native_runtime._workspaces
+
+        x4000 = torch.randn((4000, 64), dtype=torch.float32, device="cuda")
+        y4000 = torch.empty_like(x4000)
+        runner(x4000, outputs=y4000, stream=s_main)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(s_main):
+            victims = [torch.full((64,), 7.0, dtype=torch.float32, device="cuda") for _ in range(256)]
+        ok_raw = True
+        for gr in (g_raw1, g_raw2):
+            y64.fill_(float("nan"))
+            torch.cuda.synchronize()
+            gr.replay()
+            torch.cuda.synchronize()
+            ok_raw = ok_raw and bool(torch.equal(y64, x64 * 2.0))
+    finally:
+        g_raw1.reset()
+        g_raw2.reset()
+    raw_bad_victims = sum(bool((v != 7.0).any()) for v in victims)
+    if not (
+        p_raw1[0] != cached_ptr
+        and p_raw2[0] != cached_ptr
+        and not side_polluted
+        and raw_bad_victims == 0
+        and ok_raw
+    ):
+        failures.append(
+            f"raw_int_stream: p1_eq_cached={p_raw1[0] == cached_ptr}, p2_eq_cached={p_raw2[0] == cached_ptr}, "
+            f"side_polluted={side_polluted}, bad_victims={raw_bad_victims}, ok={ok_raw}"
+        )
+
+    # 3. replay_gemm ('gemm' workspace): capture must not overwrite warm cache or pollute cold capture stream cache.
+    gm_m = Dim("M", buckets=[64, 1024])
+    gm_k = Dim("K", 1024)
+    gm_n = Dim("N", 3072)
+
+    @tilefish.library("gemm", acc=f32, impl="cublaslt.gemm")
+    def g_small(a: Tensor[gm_m, gm_k, bf16], b: Tensor[gm_n, gm_k, bf16]) -> Tensor[gm_m, gm_n, bf16]: ...
+
+    @tilefish.library("gemm", acc=f32, impl="cublaslt.gemm", workspace_bytes=16 * 1024 * 1024)
+    def g_big(a: Tensor[gm_m, gm_k, bf16], b: Tensor[gm_n, gm_k, bf16]) -> Tensor[gm_m, gm_n, bf16]: ...
+
+    d_g1, d_g2 = tmp_path / "m_gemm1", tmp_path / "m_gemm2"
+    mg1 = runtime.export(g_small, d_g1)
+    mg2 = runtime.export(g_big, d_g2)
+    a_g = torch.randn((64, 1024), dtype=torch.bfloat16, device="cuda")
+    b_g = torch.randn((3072, 1024), dtype=torch.bfloat16, device="cuda")
+
+    # Pre-load NativeGemm handles before capture, then test workspace cache isolation.
+    with torch.cuda.stream(s_side):
+        ref_g_big = tilefish.run(g_big, a_g, b_g, mode="replay", manifest=d_g2, pin=mg2.digest)
+        ref_g_small = tilefish.run(g_small, a_g, b_g, mode="replay", manifest=d_g1, pin=mg1.digest)
+    torch.cuda.synchronize()
+    _native_runtime._workspaces.clear()
+
+    with torch.cuda.stream(s_main):
+        tilefish.run(g_small, a_g, b_g, mode="replay", manifest=d_g1, pin=mg1.digest)
+    torch.cuda.synchronize()
+    g_ws0 = _native_runtime._workspaces[(0, "gemm", int(s_main.cuda_stream))]
+    g_ptr0, g_n0 = g_ws0.data_ptr(), g_ws0.numel()
+    del g_ws0
+
+    gg_big, gg_small, gg_cold = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(gg_big, stream=s_main):
+            out_g_big = tilefish.run(g_big, a_g, b_g, mode="replay", manifest=d_g2, pin=mg2.digest)
+        torch.cuda.synchronize()
+        g_ws_after_cap = _native_runtime._workspaces[(0, "gemm", int(s_main.cuda_stream))]
+        gemm_warm_preserved = g_ws_after_cap.data_ptr() == g_ptr0 and g_ws_after_cap.numel() == g_n0
+        del g_ws_after_cap
+
+        with torch.cuda.graph(gg_small, stream=s_main):
+            out_g_small = tilefish.run(g_small, a_g, b_g, mode="replay", manifest=d_g1, pin=mg1.digest)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(s_main):
+            tilefish.run(g_big, a_g, b_g, mode="replay", manifest=d_g2, pin=mg2.digest)
+        torch.cuda.synchronize()
+        out_g_small.zero_()
+        out_g_big.zero_()
+        gg_small.replay()
+        gg_big.replay()
+        torch.cuda.synchronize()
+
+        _native_runtime._workspaces.clear()
+        with torch.cuda.graph(gg_cold):
+            out_g_cold = tilefish.run(g_small, a_g, b_g, mode="replay", manifest=d_g1, pin=mg1.digest)
+        torch.cuda.synchronize()
+        cs = torch.cuda.graphs.graph.default_capture_stream
+        gemm_cold_clean = (0, "gemm", int(cs.cuda_stream)) not in _native_runtime._workspaces
+        out_g_cold.zero_()
+        gg_cold.replay()
+        torch.cuda.synchronize()
+        gemm_ok = (
+            gemm_warm_preserved
+            and gemm_cold_clean
+            and bool(torch.equal(out_g_small, ref_g_small))
+            and bool(torch.equal(out_g_big, ref_g_big))
+            and bool(torch.equal(out_g_cold, ref_g_small))
+        )
+        gemm_diag = (
+            f"replay_gemm: warm_preserved={gemm_warm_preserved}, cold_clean={gemm_cold_clean}, "
+            f"eq_small={bool(torch.equal(out_g_small, ref_g_small))}, "
+            f"eq_big={bool(torch.equal(out_g_big, ref_g_big))}, "
+            f"eq_cold={bool(torch.equal(out_g_cold, ref_g_small))}"
+        )
+    finally:
+        gg_big.reset()
+        gg_small.reset()
+        gg_cold.reset()
+    if not gemm_ok:
+        failures.append(gemm_diag)
+
+    # 4. replay_conv ('conv' workspace): same cache isolation under CUDA graph capture.
+    cv_n = Dim("N", buckets=[1])
+    cv_l = Dim("L", buckets=[64])
+    cv_c = Dim("C", 32)
+    cv_k = Dim("K", 32)
+
+    @tilefish.library("conv", acc=f32, impl="cudnn.conv_fwd", stride=1, padding=1, dilation=1, workspace_bytes=4 * 1024 * 1024)
+    def c_small(x: Tensor[cv_n, cv_c, cv_l, f16], w: Tensor[cv_k, cv_c, 3, f16]) -> Tensor[cv_n, cv_k, cv_l, f16]: ...
+
+    @tilefish.library("conv", acc=f32, impl="cudnn.conv_fwd", stride=1, padding=1, dilation=1, workspace_bytes=16 * 1024 * 1024)
+    def c_big(x: Tensor[cv_n, cv_c, cv_l, f16], w: Tensor[cv_k, cv_c, 3, f16]) -> Tensor[cv_n, cv_k, cv_l, f16]: ...
+
+    d_c1, d_c2 = tmp_path / "m_conv1", tmp_path / "m_conv2"
+    mc1 = runtime.export(c_small, d_c1)
+    mc2 = runtime.export(c_big, d_c2)
+    x_c = torch.randn((1, 32, 64), dtype=torch.float16, device="cuda")
+    w_c = torch.randn((32, 32, 3), dtype=torch.float16, device="cuda")
+
+    with torch.cuda.stream(s_side):
+        ref_c_big = tilefish.run(c_big, x_c, w_c, mode="replay", manifest=d_c2, pin=mc2.digest)
+        ref_c_small = tilefish.run(c_small, x_c, w_c, mode="replay", manifest=d_c1, pin=mc1.digest)
+    torch.cuda.synchronize()
+    _native_runtime._workspaces.clear()
+
+    with torch.cuda.stream(s_main):
+        tilefish.run(c_small, x_c, w_c, mode="replay", manifest=d_c1, pin=mc1.digest)
+    torch.cuda.synchronize()
+    c_ws0 = _native_runtime._workspaces[(0, "conv", int(s_main.cuda_stream))]
+    c_ptr0, c_n0 = c_ws0.data_ptr(), c_ws0.numel()
+    del c_ws0
+
+    gc_big, gc_small, gc_cold = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(gc_big, stream=s_main):
+            out_c_big = tilefish.run(c_big, x_c, w_c, mode="replay", manifest=d_c2, pin=mc2.digest)
+        torch.cuda.synchronize()
+        c_ws_after_cap = _native_runtime._workspaces[(0, "conv", int(s_main.cuda_stream))]
+        conv_warm_preserved = c_ws_after_cap.data_ptr() == c_ptr0 and c_ws_after_cap.numel() == c_n0
+        del c_ws_after_cap
+
+        with torch.cuda.graph(gc_small, stream=s_main):
+            out_c_small = tilefish.run(c_small, x_c, w_c, mode="replay", manifest=d_c1, pin=mc1.digest)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(s_main):
+            tilefish.run(c_big, x_c, w_c, mode="replay", manifest=d_c2, pin=mc2.digest)
+        torch.cuda.synchronize()
+        out_c_small.zero_()
+        out_c_big.zero_()
+        gc_small.replay()
+        gc_big.replay()
+        torch.cuda.synchronize()
+
+        _native_runtime._workspaces.clear()
+        with torch.cuda.graph(gc_cold):
+            out_c_cold = tilefish.run(c_small, x_c, w_c, mode="replay", manifest=d_c1, pin=mc1.digest)
+        torch.cuda.synchronize()
+        conv_cold_clean = (0, "conv", int(cs.cuda_stream)) not in _native_runtime._workspaces
+        out_c_cold.zero_()
+        gc_cold.replay()
+        torch.cuda.synchronize()
+        conv_ok = (
+            conv_warm_preserved
+            and conv_cold_clean
+            and bool(torch.equal(out_c_small, ref_c_small))
+            and bool(torch.equal(out_c_big, ref_c_big))
+            and bool(torch.equal(out_c_cold, ref_c_small))
+        )
+        conv_diag = (
+            f"replay_conv: warm_preserved={conv_warm_preserved}, cold_clean={conv_cold_clean}, "
+            f"eq_small={bool(torch.equal(out_c_small, ref_c_small))}, "
+            f"eq_big={bool(torch.equal(out_c_big, ref_c_big))}, "
+            f"eq_cold={bool(torch.equal(out_c_cold, ref_c_small))}"
+        )
+    finally:
+        gc_big.reset()
+        gc_small.reset()
+        gc_cold.reset()
+    if not conv_ok:
+        failures.append(conv_diag)
+
+    assert not failures, "CUDA graph workspace capture regressions:\n  " + "\n  ".join(failures)
