@@ -67,7 +67,7 @@ def test_the_memsets_zero_the_callers_tensors_in_every_mode(exported, rs):
     assert same_bytes(acc, x + x) and same_bytes(state, x) and not zeros.any()
 
 
-def test_the_memsets_capture_as_memset_nodes_and_zero_again_at_every_replay(exported):
+def test_the_memsets_capture_and_zero_again_at_every_replay(exported):
     directory, plan = exported
     opts = {"mode": "replay", "plan": directory, "pin": plan.digest}
     x = randn((24, 64), F32, seed=7)
@@ -600,3 +600,76 @@ def test_plan_small_memset_pdl_edges_with_launch_pdl_steps(tmp_path):
         g_large.replay()
     s.synchronize()
     assert same_bytes(y_large, want_y_large) and same_bytes(out_large, want_out_large)
+
+
+def test_small_memset_falls_back_to_cuMemsetD8Async_when_ptx_jit_disabled(tmp_path):
+    """With CUDA_DISABLE_PTX_JIT=1 and a cold JIT cache, a small-memset plan falls back cleanly to
+    cuMemsetD8Async (captured as a MEMSET node), remembers the fallback per context, and still zeroes."""
+    drv_mod = _cuda._driver()
+    torch.zeros(1, device="cuda")
+    _ctx, _ctx_key, dev = _zero._current_context_and_key(drv_mod)
+    (mode,) = _cuda._check(
+        drv_mod.cuDeviceGetAttribute(drv_mod.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_MODE, dev),
+        "cuDeviceGetAttribute(COMPUTE_MODE)",
+    )
+    if int(mode) == int(drv_mod.CUcomputemode.CU_COMPUTEMODE_EXCLUSIVE_PROCESS):
+        pytest.skip("GPU is in Exclusive_Process compute mode; subprocess cannot share device")
+
+    cache_dir = tmp_path / "empty_jit_cache"
+    cache_dir.mkdir()
+    code = """
+import pathlib, tempfile
+from collections import Counter
+import torch, tilefish
+from cuda.bindings import driver as drv
+from tilefish import Tensor, _cuda, _zero, f32, runtime
+
+@tilefish.graph
+def zero_buf(x: Tensor[8, 64, f32]):
+    return tilefish.zeros_like(x)
+
+with tempfile.TemporaryDirectory() as tmp:
+    pdir = pathlib.Path(tmp) / "p"
+    p = runtime.export(zero_buf, pdir)
+    runtime.clear_caches()
+    runtime.prepare(zero_buf, mode="replay", plan=pdir, pin=p.digest)
+
+    # Fallback must be recorded for this context with no cached zeroing library.
+    _ctx, ctx_key, _dev = _zero._current_context_and_key(_cuda._driver())
+    assert ctx_key in _zero._fallback_ctxs, f"expected fallback ctx, got {_zero._fallback_ctxs}"
+    assert not _zero._libraries, f"expected empty zero libraries, got {_zero._libraries}"
+
+    # Eager replay zeroes correctly.
+    x = torch.empty((8, 64), dtype=torch.float32, device="cuda")
+    out = torch.full((8, 64), float("nan"), dtype=torch.float32, device="cuda")
+    tilefish.run(zero_buf, x, outputs=out, mode="replay", plan=pdir, pin=p.digest)
+    torch.cuda.synchronize()
+    assert not out.any().item()
+
+    # CUDA graph capture falls back to a MEMSET node (0 KERNEL nodes) and zeroes on every replay.
+    s = torch.cuda.Stream()
+    g = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(g, stream=s):
+        tilefish.run(zero_buf, x, outputs=out, mode="replay", plan=pdir, pin=p.digest)
+    cu_g = drv.CUgraph(g.raw_cuda_graph())
+    _, n = _cuda._check(drv.cuGraphGetNodes(cu_g, 0), "cuGraphGetNodes(count)")
+    nodes, _ = _cuda._check(drv.cuGraphGetNodes(cu_g, n), "cuGraphGetNodes")
+    counts = Counter(
+        _cuda._check(drv.cuGraphNodeGetType(nd), "cuGraphNodeGetType")[0].name.replace("CU_GRAPH_NODE_TYPE_", "")
+        for nd in nodes
+    )
+    assert counts["MEMSET"] == 1 and counts["KERNEL"] == 0, f"expected MEMSET fallback node, got {counts}"
+    out.fill_(float("nan"))
+    with torch.cuda.stream(s):
+        g.replay()
+    s.synchronize()
+    assert not out.any().item()
+print("NO_JIT_FALLBACK_OK")
+"""
+    env = dict(os.environ)
+    env["CUDA_DISABLE_PTX_JIT"] = "1"
+    env["CUDA_CACHE_DISABLE"] = "1"
+    env["CUDA_CACHE_PATH"] = str(cache_dir)
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "NO_JIT_FALLBACK_OK" in proc.stdout

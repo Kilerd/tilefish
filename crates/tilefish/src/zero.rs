@@ -29,6 +29,34 @@ use crate::ffi::library::{LibraryFunction, LoadedLibrary};
 /// `cuMemsetD8Async` (both eager and CUDA graph capture).
 pub const ZERO_KERNEL_MAX_BYTES: usize = 1 << 20;
 
+/// Whether a CUDA driver status indicates PTX JIT is unavailable or refused for the embedded zeroing kernel,
+/// allowing a safe fallback to `cuMemsetD8Async`.
+pub(crate) fn is_ptx_jit_fallback_status(status: sys::CUresult) -> bool {
+    matches!(
+        status,
+        sys::CUresult::CUDA_ERROR_JIT_COMPILATION_DISABLED
+            | sys::CUresult::CUDA_ERROR_UNSUPPORTED_PTX_VERSION
+            | sys::CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU
+            | sys::CUresult::CUDA_ERROR_INVALID_PTX
+            | sys::CUresult::CUDA_ERROR_JIT_COMPILER_NOT_FOUND
+    )
+}
+
+/// Whether numeric CUDA driver error code `code` triggers the PTX JIT fallback to `cuMemsetD8Async`.
+///
+/// Matches Python's `tilefish._zero.is_ptx_jit_fallback_code` exactly (held equal by unit tests).
+pub fn is_ptx_jit_fallback_code(code: u32) -> bool {
+    code == sys::CUresult::CUDA_ERROR_JIT_COMPILATION_DISABLED as u32
+        || code == sys::CUresult::CUDA_ERROR_UNSUPPORTED_PTX_VERSION as u32
+        || code == sys::CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU as u32
+        || code == sys::CUresult::CUDA_ERROR_INVALID_PTX as u32
+        || code == sys::CUresult::CUDA_ERROR_JIT_COMPILER_NOT_FOUND as u32
+}
+
+pub(crate) fn is_ptx_jit_fallback_error(err: &Error) -> bool {
+    matches!(err, Error::Driver { source, .. } if is_ptx_jit_fallback_status(source.0))
+}
+
 const ZERO_MAX_BLOCKS: u32 = 4096;
 const ZERO_MAX_THREADS: u32 = 256;
 const ZERO_WARP_SIZE: u32 = 32;
@@ -123,11 +151,83 @@ pub struct ZeroKernels {
     context: Arc<CudaContext>,
 }
 
+enum ZeroCacheEntry<T, C> {
+    Loaded(Weak<T>),
+    /// PTX JIT failed with a fallback error code for this context (e.g. `CUDA_DISABLE_PTX_JIT=1` with a cold cache).
+    /// Holding a `Weak<C>` binds the negative entry to this context's lifetime without blocking `GreenContext::try_destroy`.
+    Fallback(Weak<C>),
+}
+
+impl<T, C> ZeroCacheEntry<T, C> {
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Loaded(w) => w.strong_count() > 0,
+            Self::Fallback(w) => w.strong_count() > 0,
+        }
+    }
+}
+
 type ZeroLibraryCache = HashMap<i32, Weak<LoadedLibrary>>;
-type ZeroKernelCache = HashMap<usize, Weak<ZeroKernels>>;
+type ZeroKernelCache = HashMap<usize, ZeroCacheEntry<ZeroKernels, CudaContext>>;
 
 static ZERO_LIBRARIES: LazyLock<Mutex<ZeroLibraryCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static ZERO_KERNELS: LazyLock<Mutex<ZeroKernelCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn try_load_cached<T, C>(
+    cache: &Mutex<HashMap<usize, ZeroCacheEntry<T, C>>>,
+    ctx_key: usize,
+    ctx: &Arc<C>,
+    loader: impl FnOnce() -> Result<Arc<T>>,
+) -> Result<Option<Arc<T>>> {
+    {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, entry| entry.is_live());
+        match guard.get(&ctx_key) {
+            Some(ZeroCacheEntry::Loaded(w)) => {
+                if let Some(found) = w.upgrade() {
+                    return Ok(Some(found));
+                }
+            }
+            Some(ZeroCacheEntry::Fallback(w)) if w.upgrade().is_some() => {
+                return Ok(None);
+            }
+            Some(ZeroCacheEntry::Fallback(_)) | None => {}
+        }
+    }
+    match loader() {
+        Ok(loaded) => {
+            let existing = {
+                let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(ZeroCacheEntry::Loaded(w)) = guard.get(&ctx_key)
+                    && let Some(prev) = w.upgrade()
+                {
+                    Some(prev)
+                } else {
+                    guard.insert(ctx_key, ZeroCacheEntry::Loaded(Arc::downgrade(&loaded)));
+                    None
+                }
+            };
+            match existing {
+                Some(prev) => {
+                    drop(loaded);
+                    Ok(Some(prev))
+                }
+                None => Ok(Some(loaded)),
+            }
+        }
+        Err(err) if is_ptx_jit_fallback_error(&err) => {
+            let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(ZeroCacheEntry::Loaded(w)) = guard.get(&ctx_key)
+                && let Some(prev) = w.upgrade()
+            {
+                return Ok(Some(prev));
+            }
+            guard.insert(ctx_key, ZeroCacheEntry::Fallback(Arc::downgrade(ctx)));
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
 
 fn load_zero_library_cached(device_ordinal: i32) -> Result<Arc<LoadedLibrary>> {
     {
@@ -157,16 +257,7 @@ fn load_zero_library_cached(device_ordinal: i32) -> Result<Arc<LoadedLibrary>> {
 }
 
 impl ZeroKernels {
-    /// Load (or reuse cached) zeroing kernels for `ctx`, eagerly calling `cuFuncLoad` on both entry points.
-    pub fn load(ctx: &Arc<CudaContext>) -> Result<Arc<Self>> {
-        let ctx_key = ctx.cu_ctx() as usize;
-        {
-            let mut cache = ZERO_KERNELS.lock().unwrap_or_else(|p| p.into_inner());
-            cache.retain(|_, weak| weak.strong_count() > 0);
-            if let Some(found) = cache.get(&ctx_key).and_then(Weak::upgrade) {
-                return Ok(found);
-            }
-        }
+    fn load_uncached(ctx: &Arc<CudaContext>) -> Result<Arc<Self>> {
         let functions = match ffi::green::device_cache_domain(ctx) {
             DeviceCacheDomain::PrimaryVa { device_ordinal } => {
                 let library = load_zero_library_cached(device_ordinal)?;
@@ -190,13 +281,32 @@ impl ZeroKernels {
                 ZeroFunctions::Module { v4, bytes, _module: module }
             }
         };
-        let loaded = Arc::new(Self { functions, context: Arc::clone(ctx) });
+        Ok(Arc::new(Self { functions, context: Arc::clone(ctx) }))
+    }
+
+    /// Load (or reuse cached) zeroing kernels for `ctx`, eagerly calling `cuFuncLoad` on both entry points.
+    ///
+    /// Unlike [`Self::try_load`], this returns the underlying driver error when PTX JIT is unavailable.
+    pub fn load(ctx: &Arc<CudaContext>) -> Result<Arc<Self>> {
+        let ctx_key = ctx.cu_ctx() as usize;
+        {
+            let mut cache = ZERO_KERNELS.lock().unwrap_or_else(|p| p.into_inner());
+            cache.retain(|_, entry| entry.is_live());
+            if let Some(ZeroCacheEntry::Loaded(w)) = cache.get(&ctx_key)
+                && let Some(found) = w.upgrade()
+            {
+                return Ok(found);
+            }
+        }
+        let loaded = Self::load_uncached(ctx)?;
         let existing = {
             let mut cache = ZERO_KERNELS.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(prev) = cache.get(&ctx_key).and_then(Weak::upgrade) {
+            if let Some(ZeroCacheEntry::Loaded(w)) = cache.get(&ctx_key)
+                && let Some(prev) = w.upgrade()
+            {
                 Some(prev)
             } else {
-                cache.insert(ctx_key, Arc::downgrade(&loaded));
+                cache.insert(ctx_key, ZeroCacheEntry::Loaded(Arc::downgrade(&loaded)));
                 None
             }
         };
@@ -207,6 +317,17 @@ impl ZeroKernels {
             }
             None => Ok(loaded),
         }
+    }
+
+    /// Load (or reuse cached) zeroing kernels for `ctx`, returning `Ok(None)` when PTX JIT is unavailable
+    /// (for example under `CUDA_DISABLE_PTX_JIT=1` with a cold JIT cache) so plan execution falls back to
+    /// `cuMemsetD8Async`.
+    ///
+    /// A PTX JIT fallback is cached per context for the lifetime of `ctx` so subsequent instantiations do not
+    /// retry JIT compilation. Non-JIT driver errors (such as `CUDA_ERROR_INVALID_CONTEXT` or `CUDA_ERROR_OUT_OF_MEMORY`)
+    /// are never swallowed or cached.
+    pub fn try_load(ctx: &Arc<CudaContext>) -> Result<Option<Arc<Self>>> {
+        try_load_cached(&ZERO_KERNELS, ctx.cu_ctx() as usize, ctx, || Self::load_uncached(ctx))
     }
 
     /// Whether `self` and `other` share the same underlying loaded `CUlibrary` (or `CUmodule`).
@@ -305,5 +426,99 @@ mod tests {
         assert!(ZERO_PTX.contains(".target sm_70"));
         assert!(ZERO_PTX.contains(".visible .entry tilefish_zero_v4("));
         assert!(ZERO_PTX.contains(".visible .entry tilefish_zero_bytes("));
+    }
+
+    #[test]
+    fn ptx_jit_fallback_predicate_matches_only_jit_errors() {
+        let jit_statuses = [
+            sys::CUresult::CUDA_ERROR_JIT_COMPILATION_DISABLED,
+            sys::CUresult::CUDA_ERROR_UNSUPPORTED_PTX_VERSION,
+            sys::CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU,
+            sys::CUresult::CUDA_ERROR_INVALID_PTX,
+            sys::CUresult::CUDA_ERROR_JIT_COMPILER_NOT_FOUND,
+        ];
+        for s in jit_statuses {
+            assert!(is_ptx_jit_fallback_status(s), "expected fallback for {s:?}");
+            assert!(is_ptx_jit_fallback_code(s as u32), "expected code fallback for {s:?}");
+            let err = Error::driver("cuLibraryGetKernel")(cudarc::driver::DriverError(s));
+            assert!(is_ptx_jit_fallback_error(&err));
+        }
+        let fatal_statuses = [
+            sys::CUresult::CUDA_SUCCESS,
+            sys::CUresult::CUDA_ERROR_INVALID_VALUE,
+            sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY,
+            sys::CUresult::CUDA_ERROR_NOT_INITIALIZED,
+            sys::CUresult::CUDA_ERROR_INVALID_CONTEXT,
+            sys::CUresult::CUDA_ERROR_UNKNOWN,
+        ];
+        for s in fatal_statuses {
+            assert!(!is_ptx_jit_fallback_status(s), "must not fall back for {s:?}");
+            assert!(!is_ptx_jit_fallback_code(s as u32), "must not fall back for code {s:?}");
+            let err = Error::driver("cuLibraryGetKernel")(cudarc::driver::DriverError(s));
+            assert!(!is_ptx_jit_fallback_error(&err));
+        }
+        assert!(!is_ptx_jit_fallback_error(&Error::Unsupported("other".to_owned())));
+    }
+
+    #[test]
+    fn try_load_cached_remembers_jit_fallback_per_context_and_propagates_other_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache: Mutex<HashMap<usize, ZeroCacheEntry<u32, u8>>> = Mutex::new(HashMap::new());
+        let ctx_a = Arc::new(1u8);
+        let ctx_b = Arc::new(2u8);
+        let calls = AtomicUsize::new(0);
+
+        // 1. Non-JIT error propagates and is NOT cached as fallback.
+        let err = try_load_cached(&cache, 10, &ctx_a, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(Error::driver("cuLibraryLoadData")(cudarc::driver::DriverError(
+                sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY,
+            )))
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Driver { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. PTX JIT disabled returns Ok(None) and caches fallback for ctx_a (no retry on subsequent calls).
+        let r1 = try_load_cached(&cache, 10, &ctx_a, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(Error::driver("cuLibraryGetKernel")(cudarc::driver::DriverError(
+                sys::CUresult::CUDA_ERROR_JIT_COMPILATION_DISABLED,
+            )))
+        })
+        .unwrap();
+        assert!(r1.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let r2 = try_load_cached(&cache, 10, &ctx_a, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(99))
+        })
+        .unwrap();
+        assert!(r2.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "must not retry JIT for the same live context");
+
+        // 3. A distinct context still loads independently and caches its Loaded handle.
+        let rb = try_load_cached(&cache, 20, &ctx_b, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(42))
+        })
+        .unwrap()
+        .expect("ctx_b should load");
+        assert_eq!(*rb, 42);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // 4. Once ctx_a is dropped, a new context reusing key 10 gets a fresh attempt.
+        drop(ctx_a);
+        let ctx_a_new = Arc::new(3u8);
+        let r3 = try_load_cached(&cache, 10, &ctx_a_new, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(77))
+        })
+        .unwrap()
+        .expect("fresh context at recycled key must retry");
+        assert_eq!(*r3, 77);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 }

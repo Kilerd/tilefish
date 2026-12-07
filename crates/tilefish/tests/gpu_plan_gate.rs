@@ -2124,3 +2124,153 @@ fn zero_kernels_handle_unaligned_sentinels_graph_nodes_and_green_context_sharing
         assert_eq!(e_down_large.type_, sys::CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_DEFAULT as u8);
     }
 }
+
+/// With `CUDA_DISABLE_PTX_JIT=1` and a cold JIT cache, Rust's `ZeroKernels::try_load` and `PlanRun::instantiate`
+/// fall back cleanly to `cuMemsetD8Async` (remembering the fallback per context) and zero small buffers in both
+/// eager launch and `CapturedPlan::replay`, without breaking plans that previously worked on `main`.
+#[test]
+fn small_memset_falls_back_to_cu_memset_when_ptx_jit_disabled() {
+    use std::process::Command;
+    use tilefish::{Arch, Manifest, ZeroKernels};
+
+    const CHILD_ENV: &str = "TILEFISH_TEST_NO_JIT_CHILD";
+    if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
+        // Check whether device 0 is in Exclusive_Process compute mode without activating a CUDA context.
+        // SAFETY: `cuInit` + `cuDeviceGet` + `cuDeviceGetAttribute` do not create a CUDA context.
+        let exclusive = unsafe {
+            let mut mode = 0i32;
+            let mut dev = 0i32;
+            sys::cuInit(0) == sys::CUresult::CUDA_SUCCESS
+                && sys::cuDeviceGet(&mut dev, 0) == sys::CUresult::CUDA_SUCCESS
+                && sys::cuDeviceGetAttribute(
+                    &mut mode,
+                    sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_MODE,
+                    dev,
+                ) == sys::CUresult::CUDA_SUCCESS
+                && mode == sys::CUcomputemode::CU_COMPUTEMODE_EXCLUSIVE_PROCESS as i32
+        };
+        if exclusive {
+            // Only skip if this parent test process already holds an active primary context.
+            // SAFETY: checking primary ctx state does not activate it.
+            let active = unsafe {
+                let mut dev = 0i32;
+                let mut flags = 0u32;
+                let mut act = 0i32;
+                sys::cuDeviceGet(&mut dev, 0) == sys::CUresult::CUDA_SUCCESS
+                    && sys::cuDevicePrimaryCtxGetState(dev, &mut flags, &mut act) == sys::CUresult::CUDA_SUCCESS
+                    && act != 0
+            };
+            if active {
+                eprintln!("skipping subprocess no-JIT test: GPU is in Exclusive_Process mode with active parent ctx");
+                return;
+            }
+        }
+        let cache_dir = std::env::temp_dir().join(format!("tilefish-nojit-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = Command::new(exe)
+            .args(["--exact", "small_memset_falls_back_to_cu_memset_when_ptx_jit_disabled", "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .env("CUDA_DISABLE_PTX_JIT", "1")
+            .env("CUDA_CACHE_DISABLE", "1")
+            .env("CUDA_CACHE_PATH", &cache_dir)
+            .output()
+            .expect("spawn no-JIT child");
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        assert!(
+            output.status.success(),
+            "no-JIT child failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let gpu = Gpu::new();
+    // 1. Confirm PTX JIT is genuinely disabled in this child process: direct `load()` fails with JIT disabled.
+    let err = ZeroKernels::load(&gpu.ctx).expect_err("direct ZeroKernels::load must fail under CUDA_DISABLE_PTX_JIT=1");
+    assert!(
+        matches!(err, Error::Driver { source, .. } if source.0 == sys::CUresult::CUDA_ERROR_JIT_COMPILATION_DISABLED),
+        "expected CUDA_ERROR_JIT_COMPILATION_DISABLED, got {err:?}",
+    );
+
+    // 2. `try_load()` falls back cleanly (`Ok(None)`) and caches the fallback for this context.
+    assert!(ZeroKernels::try_load(&gpu.ctx).expect("try_load first call").is_none());
+    assert!(ZeroKernels::try_load(&gpu.ctx).expect("try_load cached fallback").is_none());
+
+    // 3. A real LaunchPlan with a 2048-byte (<= 1 MiB) memset step instantiates, launches, and captures/replays cleanly.
+    let arch = Arch::of_context(&gpu.ctx).unwrap().to_string();
+    let work = std::env::temp_dir().join(format!("tilefish-nojit-plan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+
+    let manifest_json = serde_json::json!({
+        "schema": 3,
+        "tilefish": "0.0.23",
+        "kernels": [],
+        "library": [],
+    });
+    std::fs::write(work.join("manifest.json"), serde_json::to_string_pretty(&manifest_json).unwrap()).unwrap();
+    let manifest = Manifest::load(&work, Pin::TrustDirectory).expect("load empty manifest");
+
+    let mut plan_doc = serde_json::json!({
+        "schema": "tilefish.plan.v1",
+        "tilefish": "0.0.23",
+        "graph": "zero_only",
+        "arch": arch,
+        "manifest_digest": manifest.digest(),
+        "dims": {},
+        "reuse": false,
+        "arena_alignment": 256,
+        "arena_bytes": 0,
+        "buffers": [
+            {"name": "x", "role": "weight", "dtype": "f32", "shape": [512], "offset": null, "bytes": 2048},
+            {"name": "out0", "role": "output", "dtype": "f32", "shape": [512], "offset": null, "bytes": 2048}
+        ],
+        "outputs": ["out0"],
+        "buckets": [
+            {
+                "values": {},
+                "steps": [
+                    {"kind": "memset", "args": [{"name": "dst", "binding": "out0"}]}
+                ]
+            }
+        ]
+    });
+    let digest = plan_digest(&plan_doc);
+    plan_doc["plan_digest"] = Value::String(digest.clone());
+    std::fs::write(work.join("plan.json"), serde_json::to_string_pretty(&plan_doc).unwrap()).unwrap();
+
+    let plan = LaunchPlan::load(&work, Pin::Digest(&digest)).expect("load small-memset plan");
+    let run = plan.instantiate_all(&gpu.stream).expect("instantiate small-memset plan under CUDA_DISABLE_PTX_JIT=1");
+
+    let x_slice = gpu.stream.alloc_zeros::<u8>(2048).unwrap();
+    let mut out_slice = gpu.stream.alloc_zeros::<u8>(2048).unwrap();
+    let shape = [512usize];
+
+    // Eager launch zeroes a 0x5A-filled buffer.
+    let fill = vec![0x5Au8; 2048];
+    gpu.stream.memcpy_htod(&fill, &mut out_slice).unwrap();
+    let x_ref = TensorRef::<F32>::from_cuda(&x_slice, &shape).unwrap();
+    let out_mut = TensorMut::<F32>::from_cuda(&mut out_slice, &shape).unwrap();
+    run.launch(&gpu.stream, &mut [("x", x_ref.into_arg()), ("out0", out_mut.into_arg())], &[])
+        .expect("launch small-memset plan with cuMemsetD8Async fallback");
+    let got = gpu.stream.clone_dtoh(&out_slice).unwrap();
+    assert!(got.iter().all(|&b| b == 0), "eager fallback launch did not zero output");
+
+    // Capture and replay also zeroes after refilling with 0x5A.
+    let x_ref2 = TensorRef::<F32>::from_cuda(&x_slice, &shape).unwrap();
+    let out_mut2 = TensorMut::<F32>::from_cuda(&mut out_slice, &shape).unwrap();
+    let mut cap = run
+        .capture(&gpu.stream, vec![("x", x_ref2.into_arg()), ("out0", out_mut2.into_arg())], &[])
+        .expect("capture small-memset plan with cuMemsetD8Async fallback");
+    gpu.stream.memcpy_htod(&fill, &mut cap.external_mut("out0").unwrap()).unwrap();
+    cap.replay(&gpu.stream).expect("replay small-memset plan with cuMemsetD8Async fallback");
+    let got_cap = gpu.stream.clone_dtoh(&cap.external("out0").unwrap()).unwrap();
+    assert!(got_cap.iter().all(|&b| b == 0), "captured fallback replay did not zero output");
+    drop(cap);
+
+    let _ = std::fs::remove_dir_all(&work);
+}

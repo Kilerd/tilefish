@@ -25,6 +25,24 @@ ZERO_MAX_BLOCKS = 4096
 ZERO_MAX_THREADS = 256
 ZERO_WARP_SIZE = 32
 
+# Numeric CUDA Driver API CUresult codes indicating PTX JIT is unavailable or refused.
+# Matches Rust's `tilefish::is_ptx_jit_fallback_code` (held equal by unit tests):
+#   209 = CUDA_ERROR_NO_BINARY_FOR_GPU
+#   218 = CUDA_ERROR_INVALID_PTX
+#   221 = CUDA_ERROR_JIT_COMPILATION_DISABLED
+#   222 = CUDA_ERROR_UNSUPPORTED_PTX_VERSION
+#   223 = CUDA_ERROR_JIT_COMPILER_NOT_FOUND
+PTX_JIT_FALLBACK_CODES: "frozenset[int]" = frozenset({209, 218, 221, 222, 223})
+
+
+def is_ptx_jit_fallback_code(code: int) -> bool:
+    """Return whether numeric CUDA driver status code ``code`` triggers PTX JIT fallback to ``cuMemsetD8Async``."""
+    return int(code) in PTX_JIT_FALLBACK_CODES
+
+
+class _PtxJitFallbackError(Exception):
+    """Internal signal that PTX JIT failed with an expected fallback CUresult code."""
+
 
 def plan_zero(dst: int, nbytes: int) -> "tuple[str, int, int, int]":
     """Return ``(mode, grid_x, block_x, count)`` matching Rust's ``tilefish::plan_zero``."""
@@ -43,110 +61,225 @@ def plan_zero(dst: int, nbytes: int) -> "tuple[str, int, int, int]":
 
 
 _lock = threading.Lock()
+_MISSING = object()
 # device_ordinal -> (CUlibrary, CUkernel_v4, CUkernel_bytes)
 _libraries: "dict[int, tuple[Any, Any, Any]]" = {}
 # ctx_key (cuCtxGetId or int(ctx)) -> (CUcontext, fn_v4, fn_bytes, owned_CUmodule_or_None)
 _ctx_funcs: "dict[int, tuple[Any, Any, Any, Any]]" = {}
+# ctx_key values where PTX JIT failed with a fallback code (do not retry JIT in this context)
+_fallback_ctxs: "set[int]" = set()
+# Lock-free hot-path lookup: ctx_key -> (fn_v4, fn_bytes) or None (PTX JIT fallback).
+# Mutated only under _lock; CPython dict.get() reads are atomic.
+_ctx_fast: "dict[int, Any]" = {}
+
+_tls = threading.local()
+_cuda_mod: Any = None
+_cached_drv: Any = None
+_drv_ok: Any = None
+_drv_ok_tuple: Any = None
+_drv_cuCtxGetId: Any = None
+_drv_null_ctx: Any = None
+_drv_cuLaunchKernel: Any = None
+_drv_cuMemsetD8Async: Any = None
+_drv_CUstream: Any = None
+_drv_CUdeviceptr: Any = None
+
+
+def _get_cuda_mod() -> Any:
+    global _cuda_mod
+    if _cuda_mod is None:
+        from . import _cuda as _c
+
+        _cuda_mod = _c
+    return _cuda_mod
+
+
+def _bind_driver(drv: Any) -> None:
+    global _cached_drv, _drv_ok, _drv_ok_tuple, _drv_cuCtxGetId, _drv_null_ctx
+    global _drv_cuLaunchKernel, _drv_cuMemsetD8Async, _drv_CUstream, _drv_CUdeviceptr
+    _drv_ok = drv.CUresult.CUDA_SUCCESS
+    _drv_ok_tuple = (_drv_ok,)
+    _drv_cuCtxGetId = getattr(drv, "cuCtxGetId", None)
+    _drv_null_ctx = drv.CUcontext(0) if _drv_cuCtxGetId is not None else None
+    _drv_cuLaunchKernel = drv.cuLaunchKernel
+    _drv_cuMemsetD8Async = drv.cuMemsetD8Async
+    _drv_CUstream = drv.CUstream
+    _drv_CUdeviceptr = drv.CUdeviceptr
+    _cached_drv = drv
+
+
+def _init_tls_args() -> "tuple[ctypes.c_uint64, ctypes.c_uint64, Any, int]":
+    p_dst = ctypes.c_uint64(0)
+    p_count = ctypes.c_uint64(0)
+    slots = (ctypes.c_void_p * 2)(ctypes.addressof(p_dst), ctypes.addressof(p_count))
+    buf = (p_dst, p_count, slots, ctypes.addressof(slots))
+    _tls.args = buf
+    return buf
+
+
+def _check_zero_load(res: Any, what: str) -> Any:
+    cuda_mod = _get_cuda_mod()
+    err = res[0] if isinstance(res, tuple) else res
+    try:
+        code = int(err)
+    except (TypeError, ValueError):
+        code = -1
+    if code in PTX_JIT_FALLBACK_CODES:
+        raise _PtxJitFallbackError(what)
+    return cuda_mod._check(res, what)
 
 
 def _current_context_and_key(drv: Any) -> "tuple[Any, int, int]":
-    from ._cuda import _check
+    cuda_mod = _get_cuda_mod()
     from .errors import TilefishRuntimeError
 
-    (ctx,) = _check(drv.cuCtxGetCurrent(), "cuCtxGetCurrent")
+    (ctx,) = cuda_mod._check(drv.cuCtxGetCurrent(), "cuCtxGetCurrent")
     if not int(ctx):
         raise TilefishRuntimeError(
             "no CUDA context is current on this thread; touch the device with torch first (for example torch.zeros(1, device='cuda'))"
         )
-    (device,) = _check(drv.cuCtxGetDevice(), "cuCtxGetDevice")
+    (device,) = cuda_mod._check(drv.cuCtxGetDevice(), "cuCtxGetDevice")
     get_id = getattr(drv, "cuCtxGetId", None)
     if get_id is not None:
-        (ctx_id,) = _check(get_id(ctx), "cuCtxGetId")
+        (ctx_id,) = cuda_mod._check(get_id(ctx), "cuCtxGetId")
         key = int(ctx_id)
     else:
         key = int(ctx)
     return ctx, key, int(device)
 
 
-def _load_for_current_context() -> "tuple[Any, Any]":
-    """Return eagerly loaded ``(fn_v4, fn_bytes)`` for the thread's current CUDA context."""
-    from ._cuda import _check, _driver
-
-    drv = _driver()
+def _load_for_current_context() -> "tuple[Any, Any] | None":
+    """Return eagerly loaded ``(fn_v4, fn_bytes)`` for the thread's current CUDA context, or ``None`` if PTX JIT
+    is unavailable for this context (in which case callers fall back to ``cuMemsetD8Async``)."""
+    drv = _get_cuda_mod()._driver()
     ctx, ctx_key, device_ordinal = _current_context_and_key(drv)
     with _lock:
         found = _ctx_funcs.get(ctx_key)
         if found is not None:
-            return found[1], found[2]
+            pair = (found[1], found[2])
+            _ctx_fast[ctx_key] = pair
+            return pair
+        if ctx_key in _fallback_ctxs:
+            _ctx_fast[ctx_key] = None
+            return None
 
         owned_mod = None
-        if hasattr(drv, "cuLibraryLoadData") and hasattr(drv, "cuLibraryGetKernel") and hasattr(drv, "cuKernelGetFunction"):
-            lib_entry = _libraries.get(device_ordinal)
-            if lib_entry is None:
+        created_lib = None
+        try:
+            if hasattr(drv, "cuLibraryLoadData") and hasattr(drv, "cuLibraryGetKernel") and hasattr(drv, "cuKernelGetFunction"):
+                lib_entry = _libraries.get(device_ordinal)
+                if lib_entry is None:
+                    ptx_bytes = ZERO_PTX.encode("ascii") + b"\x00"
+                    (lib,) = _check_zero_load(drv.cuLibraryLoadData(ptx_bytes, [], [], 0, [], [], 0), "cuLibraryLoadData(zero.ptx)")
+                    created_lib = lib
+                    (k_v4,) = _check_zero_load(drv.cuLibraryGetKernel(lib, b"tilefish_zero_v4"), "cuLibraryGetKernel(tilefish_zero_v4)")
+                    (k_bytes,) = _check_zero_load(drv.cuLibraryGetKernel(lib, b"tilefish_zero_bytes"), "cuLibraryGetKernel(tilefish_zero_bytes)")
+                    lib_entry = (lib, k_v4, k_bytes)
+                _, k_v4, k_bytes = lib_entry
+                (fn_v4,) = _check_zero_load(drv.cuKernelGetFunction(k_v4), "cuKernelGetFunction(tilefish_zero_v4)")
+                (fn_bytes,) = _check_zero_load(drv.cuKernelGetFunction(k_bytes), "cuKernelGetFunction(tilefish_zero_bytes)")
+            else:
                 ptx_bytes = ZERO_PTX.encode("ascii") + b"\x00"
-                (lib,) = _check(drv.cuLibraryLoadData(ptx_bytes, [], [], 0, [], [], 0), "cuLibraryLoadData(zero.ptx)")
-                try:
-                    (k_v4,) = _check(drv.cuLibraryGetKernel(lib, b"tilefish_zero_v4"), "cuLibraryGetKernel(tilefish_zero_v4)")
-                    (k_bytes,) = _check(drv.cuLibraryGetKernel(lib, b"tilefish_zero_bytes"), "cuLibraryGetKernel(tilefish_zero_bytes)")
-                except BaseException:
-                    drv.cuLibraryUnload(lib)
-                    raise
-                lib_entry = _libraries[device_ordinal] = (lib, k_v4, k_bytes)
-            _, k_v4, k_bytes = lib_entry
-            (fn_v4,) = _check(drv.cuKernelGetFunction(k_v4), "cuKernelGetFunction(tilefish_zero_v4)")
-            (fn_bytes,) = _check(drv.cuKernelGetFunction(k_bytes), "cuKernelGetFunction(tilefish_zero_bytes)")
-        else:
-            ptx_bytes = ZERO_PTX.encode("ascii") + b"\x00"
-            (owned_mod,) = _check(drv.cuModuleLoadData(ptx_bytes), "cuModuleLoadData(zero.ptx)")
-            try:
-                (fn_v4,) = _check(drv.cuModuleGetFunction(owned_mod, b"tilefish_zero_v4"), "cuModuleGetFunction(tilefish_zero_v4)")
-                (fn_bytes,) = _check(drv.cuModuleGetFunction(owned_mod, b"tilefish_zero_bytes"), "cuModuleGetFunction(tilefish_zero_bytes)")
-            except BaseException:
+                (owned_mod,) = _check_zero_load(drv.cuModuleLoadData(ptx_bytes), "cuModuleLoadData(zero.ptx)")
+                (fn_v4,) = _check_zero_load(drv.cuModuleGetFunction(owned_mod, b"tilefish_zero_v4"), "cuModuleGetFunction(tilefish_zero_v4)")
+                (fn_bytes,) = _check_zero_load(drv.cuModuleGetFunction(owned_mod, b"tilefish_zero_bytes"), "cuModuleGetFunction(tilefish_zero_bytes)")
+
+            func_load = getattr(drv, "cuFuncLoad", None)
+            if func_load is not None:
+                _check_zero_load(func_load(fn_v4), "cuFuncLoad(tilefish_zero_v4)")
+                _check_zero_load(func_load(fn_bytes), "cuFuncLoad(tilefish_zero_bytes)")
+
+            if created_lib is not None:
+                _libraries[device_ordinal] = lib_entry
+        except _PtxJitFallbackError:
+            if created_lib is not None:
+                drv.cuLibraryUnload(created_lib)
+            if owned_mod is not None:
                 drv.cuModuleUnload(owned_mod)
-                raise
+            _fallback_ctxs.add(ctx_key)
+            _ctx_fast[ctx_key] = None
+            return None
+        except BaseException:
+            if created_lib is not None:
+                drv.cuLibraryUnload(created_lib)
+            if owned_mod is not None:
+                drv.cuModuleUnload(owned_mod)
+            raise
 
-        func_load = getattr(drv, "cuFuncLoad", None)
-        if func_load is not None:
-            try:
-                _check(func_load(fn_v4), "cuFuncLoad(tilefish_zero_v4)")
-                _check(func_load(fn_bytes), "cuFuncLoad(tilefish_zero_bytes)")
-            except BaseException:
-                if owned_mod is not None:
-                    drv.cuModuleUnload(owned_mod)
-                raise
-
+        pair = (fn_v4, fn_bytes)
         _ctx_funcs[ctx_key] = (ctx, fn_v4, fn_bytes, owned_mod)
-        return fn_v4, fn_bytes
+        _ctx_fast[ctx_key] = pair
+        return pair
 
 
 def warm() -> None:
-    """Eagerly load and ``cuFuncLoad`` the zeroing kernels in the thread's current CUDA context (outside capture)."""
+    """Eagerly load and ``cuFuncLoad`` the zeroing kernels in the thread's current CUDA context (outside capture).
+
+    Falls back silently to ``cuMemsetD8Async`` for this context if PTX JIT is disabled or fails with a JIT error.
+    """
     _load_for_current_context()
 
 
 def zero_async(dst: int, nbytes: int, stream: int) -> None:
     """Zero ``nbytes`` bytes at ``dst`` on ``stream`` using the zeroing kernel up to :data:`ZERO_KERNEL_MAX_BYTES`,
-    else ``cuMemsetD8Async``."""
-    mode, grid_x, block_x, count = plan_zero(dst, nbytes)
-    if mode == "noop":
+    else ``cuMemsetD8Async`` (also used if PTX JIT is unavailable in the current context)."""
+    if nbytes <= 0:
         return
-    from ._cuda import _check, _driver
-
-    drv = _driver()
-    if mode == "memset":
-        _check(drv.cuMemsetD8Async(drv.CUdeviceptr(dst), 0, nbytes, drv.CUstream(stream)), "cuMemsetD8Async")
+    cuda_mod = _cuda_mod
+    if cuda_mod is None:
+        cuda_mod = _get_cuda_mod()
+    drv = cuda_mod._driver()
+    if drv is not _cached_drv:
+        _bind_driver(drv)
+    if nbytes > ZERO_KERNEL_MAX_BYTES:
+        res = _drv_cuMemsetD8Async(_drv_CUdeviceptr(dst), 0, nbytes, _drv_CUstream(stream))
+        if res != _drv_ok_tuple and res != _drv_ok:
+            cuda_mod._check(res, "cuMemsetD8Async")
         return
 
-    fn_v4, fn_bytes = _load_for_current_context()
-    fn = fn_v4 if mode == "v4" else fn_bytes
-    what = "cuLaunchKernel(tilefish_zero_v4)" if mode == "v4" else "cuLaunchKernel(tilefish_zero_bytes)"
-    p_dst = ctypes.c_uint64(dst)
-    p_count = ctypes.c_uint64(count)
-    slots = (ctypes.c_void_p * 2)(ctypes.addressof(p_dst), ctypes.addressof(p_count))
-    _check(
-        drv.cuLaunchKernel(fn, grid_x, 1, 1, block_x, 1, 1, 0, drv.CUstream(stream), ctypes.addressof(slots), 0),
-        what,
-    )
+    fns = _MISSING
+    if _drv_cuCtxGetId is not None:
+        res_id = _drv_cuCtxGetId(_drv_null_ctx)
+        if res_id[0] == _drv_ok:
+            fns = _ctx_fast.get(res_id[1], _MISSING)
+    if fns is _MISSING:
+        fns = _load_for_current_context()
+    if fns is None:
+        res = _drv_cuMemsetD8Async(_drv_CUdeviceptr(dst), 0, nbytes, _drv_CUstream(stream))
+        if res != _drv_ok_tuple and res != _drv_ok:
+            cuda_mod._check(res, "cuMemsetD8Async")
+        return
+
+    use_v4 = ((dst | nbytes) & 15) == 0
+    if use_v4:
+        nvecs = nbytes >> 4
+        count = nvecs
+        fn = fns[0]
+    else:
+        nvecs = (nbytes + 15) >> 4
+        count = nbytes
+        fn = fns[1]
+    if nvecs >= ZERO_MAX_THREADS:
+        block_x = ZERO_MAX_THREADS
+    else:
+        block_x = ((nvecs + 31) >> 5) << 5
+        if block_x < ZERO_WARP_SIZE:
+            block_x = ZERO_WARP_SIZE
+    grid_x = (nvecs + block_x - 1) // block_x
+    if grid_x < 1:
+        grid_x = 1
+    elif grid_x > ZERO_MAX_BLOCKS:
+        grid_x = ZERO_MAX_BLOCKS
+
+    try:
+        buf = _tls.args
+    except AttributeError:
+        buf = _init_tls_args()
+    buf[0].value = dst
+    buf[1].value = count
+    res = _drv_cuLaunchKernel(fn, grid_x, 1, 1, block_x, 1, 1, 0, _drv_CUstream(stream), buf[3], 0)
+    if res != _drv_ok_tuple and res != _drv_ok:
+        cuda_mod._check(res, "cuLaunchKernel(tilefish_zero_v4)" if use_v4 else "cuLaunchKernel(tilefish_zero_bytes)")
 
 
 def unload_all() -> None:
@@ -154,11 +287,14 @@ def unload_all() -> None:
     with _lock:
         entries = list(_ctx_funcs.items())
         libs = list(_libraries.items())
-    if not entries and not libs:
-        return
-    from ._cuda import _check, _driver
-
-    drv = _driver()
+        has_fallback = bool(_fallback_ctxs)
+        if not entries and not libs:
+            if has_fallback:
+                _fallback_ctxs.clear()
+                _ctx_fast.clear()
+            return
+    cuda_mod = _get_cuda_mod()
+    drv = cuda_mod._driver()
     # Synchronize the current context if one is active, plus the primary context of every device that loaded a library.
     # Never push raw CUcontext handles recorded for temporary contexts (such as green contexts that may have already been
     # destroyed via cuGreenCtxDestroy, which drains its streams before freeing the context pointer).
@@ -168,18 +304,18 @@ def unload_all() -> None:
     if cur_err == drv.CUresult.CUDA_SUCCESS:
         cur_ctx = res_cur[1]
         if int(cur_ctx):
-            _check(drv.cuCtxSynchronize(), "cuCtxSynchronize")
+            cuda_mod._check(drv.cuCtxSynchronize(), "cuCtxSynchronize")
             synced_ptrs.add(int(cur_ctx))
 
     dev_ordinals: "set[int]" = {dev for dev, _ in libs}
     for dev_ord in sorted(dev_ordinals):
-        (dev,) = _check(drv.cuDeviceGet(dev_ord), "cuDeviceGet")
-        (pctx,) = _check(drv.cuDevicePrimaryCtxRetain(dev), "cuDevicePrimaryCtxRetain")
+        (dev,) = cuda_mod._check(drv.cuDeviceGet(dev_ord), "cuDeviceGet")
+        (pctx,) = cuda_mod._check(drv.cuDevicePrimaryCtxRetain(dev), "cuDevicePrimaryCtxRetain")
         try:
             if int(pctx) not in synced_ptrs:
-                _check(drv.cuCtxPushCurrent(pctx), "cuCtxPushCurrent")
+                cuda_mod._check(drv.cuCtxPushCurrent(pctx), "cuCtxPushCurrent")
                 try:
-                    _check(drv.cuCtxSynchronize(), "cuCtxSynchronize")
+                    cuda_mod._check(drv.cuCtxSynchronize(), "cuCtxSynchronize")
                 finally:
                     drv.cuCtxPopCurrent()
                 synced_ptrs.add(int(pctx))
@@ -190,8 +326,9 @@ def unload_all() -> None:
         for key, (ctx, _, _, mod) in entries:
             if _ctx_funcs.get(key) is not None and _ctx_funcs[key][0] == ctx:
                 del _ctx_funcs[key]
+                _ctx_fast.pop(key, None)
             if mod is not None and int(ctx) in synced_ptrs:
-                _check(drv.cuCtxPushCurrent(ctx), "cuCtxPushCurrent")
+                cuda_mod._check(drv.cuCtxPushCurrent(ctx), "cuCtxPushCurrent")
                 try:
                     drv.cuModuleUnload(mod)
                 finally:
@@ -200,6 +337,10 @@ def unload_all() -> None:
             if _libraries.get(dev) is entry:
                 del _libraries[dev]
             drv.cuLibraryUnload(entry[0])
+        for key in list(_fallback_ctxs):
+            _fallback_ctxs.discard(key)
+            if _ctx_fast.get(key) is None:
+                _ctx_fast.pop(key, None)
 
 
 # the crate's src/zero.ptx, character for character (test_plan_memset.py holds them equal)

@@ -364,7 +364,7 @@ pub use quant::{
 pub use region::DevicePtr;
 pub use tensor::{Bf16, DType, E4m3, E5m2, Element, F16, F32, I32, I64, Readable, TensorArg, TensorMut, TensorRef, U8};
 pub use weight_arena::{WEIGHT_ALIGNMENT, WeightArena, WeightArenaBuilder, WeightEntry, WeightedSetRun};
-pub use zero::{ZERO_KERNEL_MAX_BYTES, ZeroDispatch, ZeroKernels, plan_zero};
+pub use zero::{ZERO_KERNEL_MAX_BYTES, ZeroDispatch, ZeroKernels, is_ptx_jit_fallback_code, plan_zero};
 
 /// What the compiler refuses, as tests (`cargo test --doc`): each `compile_fail` block is paired with a `no_run` block that is the
 /// same program without the one line that must not compile, so a failure of the first is about that line.

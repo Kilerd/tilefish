@@ -295,8 +295,11 @@ axes of a size other than 1 have the row-major strides: one run of elements from
 every byte of the run is zero (`+0.0` for a float, `0` for an integer). For buffers up to 1 MiB (`ZERO_KERNEL_MAX_BYTES = 1_048_576`, in both eager execution and CUDA graph
 capture), both Python and Rust hosts launch an embedded PTX zeroing kernel via plain `cuLaunchKernel` (never programmatic dependent launch, so an upstream kernel to a zeroing
 step keeps a `DEFAULT` dependency edge and never overlaps an arena reuse boundary; in a captured graph it is a kernel node, avoiding small-buffer compute-to-memset transition
-overhead). Buffers larger than 1 MiB continue to use `cuMemsetD8Async` (a memset node in a captured graph). The plan document, manifest, and lock files are unchanged; every
-replay zeroes again.
+overhead). Loading the embedded PTX uses the CUDA driver's PTX JIT compiler; if JIT is unavailable or refused for that context (for example `CUDA_DISABLE_PTX_JIT=1` with a
+cold JIT cache, returning `CUDA_ERROR_JIT_COMPILATION_DISABLED`, `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`, `CUDA_ERROR_NO_BINARY_FOR_GPU`, `CUDA_ERROR_INVALID_PTX`, or
+`CUDA_ERROR_JIT_COMPILER_NOT_FOUND`), both hosts record the fallback for that context (without retrying JIT on every launch or instantiation) and fall back to
+`cuMemsetD8Async` (a memset node in a captured graph), while still propagating all other driver errors (such as `CUDA_ERROR_INVALID_CONTEXT` or `CUDA_ERROR_OUT_OF_MEMORY`).
+Buffers larger than 1 MiB always use `cuMemsetD8Async` (a memset node in a captured graph). The plan document, manifest, and lock files are unchanged; every replay zeroes again.
 
 **Where they come from.** `tilefish.zeros_like(x, dtype=None)` in a graph body: a new tensor of the shape of `x` (nothing of `x` is read) and its dtype or `dtype`,
 all zero, which an in-place call may then update (an accumulator) or the graph may return (the memset then writes the caller's output buffer). `param[...] =
@@ -411,7 +414,7 @@ its own launches it from the manifest the plan pins (`LaunchPlan::manifest().ker
 
 A plan does nothing during execution that a stream capture forbids: no allocation (the workspace of a GEMM, the intermediates and the device scalars are in the arena), no synchronization of
 the host (the order event of the arena is waited for and recorded on the stream, as event nodes: item 7), no host write to device memory but the copy of a device scalar, no module loading, no
-handle creation, every launch on one stream (a copy step is a memcpy node; a memset step up to 1 MiB is a kernel node launched without PDL, and above 1 MiB is a memset node). So **a plan can be captured once per bucket, at fixed addresses, and the
+handle creation, every launch on one stream (a copy step is a memcpy node; a memset step up to 1 MiB is a kernel node launched without PDL — falling back to a memset node if PTX JIT is unavailable for that context — and above 1 MiB is a memset node). So **a plan can be captured once per bucket, at fixed addresses, and the
 graph replays byte-identically** (Python gate: `test_gpu_plan.py`, byte-identical to the uncaptured replay and to per-op eager execution, with 0 allocations inside the capture).
 
 A plan is captured in one of two kinds of graph. **A graph the host owns** (Python: `tilefish.capture`, which returns a `CapturedPlan`; Rust: `PlanRun::capture`, a `CapturedPlan`) holds
@@ -576,7 +579,7 @@ and 9 240 832 with it (720 896 for the intermediates).
 | buffers whose strides are products of sizes (`[4, Lb, Lb]`: views at a stride and an offset of `Lb*Lb`, section 7.1) | `test_product_strides.py`; on a GPU `test_gpu_product_strides.py`; the Rust gate's plan `product_strides` (`gpu_plan_gate.rs`) |
 | copy steps (`tilefish.copy`, a store into an `InOut` parameter; section 7.5) | `test_plan_copy.py`; on a GPU `test_gpu_plan_copy.py`; the Rust reader: `python_plans.json` (`copy ...` documents) |
 | a view that is not dense stored into an `InOut` parameter: a launch of `tilefish.contiguous` (section 7.5) | `test_plan_strided_store.py`, `test_trace.py`; on a GPU `test_gpu_plan_strided_store.py` (jit, replay, reference, `tilefish.capture`, `torch.cuda.graph`) and the gate plan `strided_store` |
-| memset steps (`tilefish.zeros_like`; section 7.6) | `test_plan_memset.py`; the Rust reader: `python_plans.json` (`memset ...` documents); on a GPU `test_gpu_plan_memset.py` (the caller's tensors filled with NaN first; captured as memset nodes) and the gate plan `memset_steps` |
+| memset steps (`tilefish.zeros_like`; section 7.6) | `test_plan_memset.py`; the Rust reader: `python_plans.json` (`memset ...` documents); on a GPU `test_gpu_plan_memset.py` (the caller's tensors filled with NaN first; captured as kernel nodes up to 1 MiB and memset nodes above, with fallback to memset nodes when PTX JIT is disabled) and the gate plan `memset_steps` |
 | carried buffers (section 15.2): the role, the store written by the step that makes the value, the layout of the carried region, the order of what each holds, the dimensions bound from it, the refusals | `test_plan_carried.py`; `test_plan_fixtures.py` and `launch_plans.rs` (the golden set `carried`: `the_golden_set_of_carried_buffers_...`); the Rust reader: `python_plans.json` (`carried ...` documents); on a GPU `test_gpu_plan_carried.py` (jit and replay against torch, `tilefish.capture` between runs on other streams, a `torch.cuda.graph` of two stages, two arenas from two threads) and `gpu_plan_gate.rs` (`carried_buffers_handed_from_plan_to_plan_...`: the calls of `rust_gate.py`'s `CARRIED_CALLS` on one `SharedArena`, launched and replayed) |
 | an arena per stream (`share_arena(..., name=)`, section 9) and the warning and `replay_graph` for a graph of the caller's (section 10, item 7) | `test_arena_lanes.py`; on a GPU `test_gpu_arena_lanes.py` (a run on another arena does not wait for a sleeping stream; two threads; 0 of 3 000 runs wrong against `replay_graph` on another thread) |
 | returned views and parameters (section 12) | `test_plan_returns.py`; on a GPU `test_gpu_plan_returns.py` |

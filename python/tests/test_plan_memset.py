@@ -270,3 +270,201 @@ def test_plan_runner_warms_memset_only_for_small_buffers():
     be_large = CountingBackend()
     PlanRunner(large_plan, FakeProvider(), be_large).prepare(0)
     assert be_large.warm_memset_calls == []
+
+
+def test_ptx_jit_fallback_codes_match_rust_crate():
+    """Python and Rust agree on the exact set of CUDA driver status codes that trigger PTX JIT fallback."""
+    expected = {209, 218, 221, 222, 223}
+    for code in range(1000):
+        py_ok = _zero.is_ptx_jit_fallback_code(code)
+        rs_ok = _native.is_ptx_jit_fallback_code(code)
+        assert py_ok == rs_ok, f"fallback code mismatch for {code}: py={py_ok} rs={rs_ok}"
+        assert py_ok == (code in expected), f"unexpected fallback classification for code={code}"
+
+
+def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(monkeypatch):
+    """When PTX JIT fails with a JIT error code, Python falls back to cuMemsetD8Async, unloads any partial
+    library/module, remembers the fallback per context without retrying, and still raises on non-JIT errors."""
+    import enum
+    from tilefish import TilefishRuntimeError, _cuda
+
+    class FakeCUresult(enum.IntEnum):
+        CUDA_SUCCESS = 0
+        CUDA_ERROR_OUT_OF_MEMORY = 2
+        CUDA_ERROR_INVALID_CONTEXT = 201
+        CUDA_ERROR_NO_BINARY_FOR_GPU = 209
+        CUDA_ERROR_INVALID_PTX = 218
+        CUDA_ERROR_JIT_COMPILATION_DISABLED = 221
+        CUDA_ERROR_UNSUPPORTED_PTX_VERSION = 222
+        CUDA_ERROR_JIT_COMPILER_NOT_FOUND = 223
+
+    class FakeDriver:
+        CUresult = FakeCUresult
+        CUcontext = int
+        CUdeviceptr = int
+        CUstream = int
+
+        def __init__(self, *, fail_at: str, fail_code: FakeCUresult, use_library: bool = True):
+            self.fail_at = fail_at
+            self.fail_code = fail_code
+            self.cur_ctx = 0x100
+            self.cur_ctx_id = 1001
+            self.load_attempts = 0
+            self.unloaded_libs = 0
+            self.unloaded_mods = 0
+            self.memset_calls: list[tuple[int, int, int]] = []
+            self.launch_calls = 0
+            if not use_library:
+                self.cuLibraryLoadData = None  # triggers hasattr False via __getattribute__ below
+
+        def __getattribute__(self, name):
+            val = super().__getattribute__(name)
+            if name in ("cuLibraryLoadData", "cuLibraryGetKernel", "cuKernelGetFunction") and val is None:
+                raise AttributeError(name)
+            return val
+
+        def cuCtxGetCurrent(self):
+            return (FakeCUresult.CUDA_SUCCESS, self.cur_ctx)
+
+        def cuCtxGetDevice(self):
+            return (FakeCUresult.CUDA_SUCCESS, 0)
+
+        def cuCtxGetId(self, ctx):
+            return (FakeCUresult.CUDA_SUCCESS, self.cur_ctx_id)
+
+        def cuCtxSynchronize(self):
+            return (FakeCUresult.CUDA_SUCCESS,)
+
+        def cuDeviceGet(self, ordinal):
+            return (FakeCUresult.CUDA_SUCCESS, ordinal)
+
+        def cuDevicePrimaryCtxRetain(self, dev):
+            return (FakeCUresult.CUDA_SUCCESS, 0x100)
+
+        def cuDevicePrimaryCtxRelease(self, dev):
+            return (FakeCUresult.CUDA_SUCCESS,)
+
+        def cuCtxPushCurrent(self, ctx):
+            return (FakeCUresult.CUDA_SUCCESS,)
+
+        def cuCtxPopCurrent(self):
+            return (FakeCUresult.CUDA_SUCCESS, self.cur_ctx)
+
+        def cuLibraryLoadData(self, *args):
+            self.load_attempts += 1
+            if self.fail_at == "load_lib":
+                return (self.fail_code, 0)
+            return (FakeCUresult.CUDA_SUCCESS, 0xAAA)
+
+        def cuLibraryGetKernel(self, lib, name):
+            if self.fail_at == "get_kernel":
+                return (self.fail_code, 0)
+            return (FakeCUresult.CUDA_SUCCESS, 0xBBB if b"v4" in name else 0xBBC)
+
+        def cuKernelGetFunction(self, k):
+            if self.fail_at == "get_func":
+                return (self.fail_code, 0)
+            return (FakeCUresult.CUDA_SUCCESS, k + 0x100)
+
+        def cuLibraryUnload(self, lib):
+            self.unloaded_libs += 1
+            return (FakeCUresult.CUDA_SUCCESS,)
+
+        def cuModuleLoadData(self, *args):
+            self.load_attempts += 1
+            if self.fail_at == "load_mod":
+                return (self.fail_code, 0)
+            return (FakeCUresult.CUDA_SUCCESS, 0xDDD)
+
+        def cuModuleGetFunction(self, mod, name):
+            if self.fail_at == "mod_get_func":
+                return (self.fail_code, 0)
+            return (FakeCUresult.CUDA_SUCCESS, 0xE01 if b"v4" in name else 0xE02)
+
+        def cuModuleUnload(self, mod):
+            self.unloaded_mods += 1
+            return (FakeCUresult.CUDA_SUCCESS,)
+
+        def cuFuncLoad(self, fn):
+            if self.fail_at == "func_load":
+                return (self.fail_code, )
+            return (FakeCUresult.CUDA_SUCCESS,)
+
+        def cuLaunchKernel(self, *args):
+            self.launch_calls += 1
+            return (FakeCUresult.CUDA_SUCCESS,)
+
+        def cuMemsetD8Async(self, dst, val, nbytes, stream):
+            assert val == 0
+            self.memset_calls.append((int(dst), int(nbytes), int(stream)))
+            return (FakeCUresult.CUDA_SUCCESS,)
+
+    def reset_zero_state():
+        with _zero._lock:
+            _zero._libraries.clear()
+            _zero._ctx_funcs.clear()
+            _zero._fallback_ctxs.clear()
+            _zero._ctx_fast.clear()
+        _zero._cached_drv = None
+
+    try:
+        # 1. JIT disabled at cuLibraryGetKernel -> unloads partial CUlibrary, caches fallback per ctx, no retries.
+        reset_zero_state()
+        fake = FakeDriver(fail_at="get_kernel", fail_code=FakeCUresult.CUDA_ERROR_JIT_COMPILATION_DISABLED)
+        monkeypatch.setattr(_cuda, "_driver", lambda: fake)
+        _cuda.warm_zero()
+        assert fake.load_attempts == 1
+        assert fake.unloaded_libs == 1
+        assert not _zero._libraries
+        assert 1001 in _zero._fallback_ctxs
+
+        _cuda.memset_async(0x4000, 512, 7)
+        _cuda.memset_async(0x4000, 4096, 7)
+        _cuda.warm_zero()
+        assert fake.load_attempts == 1, "must not retry PTX JIT in the same context"
+        assert fake.launch_calls == 0
+        assert fake.memset_calls == [(0x4000, 512, 7), (0x4000, 4096, 7)]
+
+        # Distinct context still attempts its own load.
+        fake.cur_ctx = 0x200
+        fake.cur_ctx_id = 2002
+        _cuda.memset_async(0x5000, 256, 8)
+        assert fake.load_attempts == 2
+        assert fake.unloaded_libs == 2
+        assert 2002 in _zero._fallback_ctxs
+
+        # unload_all clears negative cache cleanly.
+        _zero.unload_all()
+        assert not _zero._fallback_ctxs and not _zero._ctx_fast
+
+        # 2. JIT disabled at cuFuncLoad (CUlibrary path) -> unloads partial CUlibrary, falls back cleanly.
+        reset_zero_state()
+        fake_fl = FakeDriver(fail_at="func_load", fail_code=FakeCUresult.CUDA_ERROR_UNSUPPORTED_PTX_VERSION)
+        monkeypatch.setattr(_cuda, "_driver", lambda: fake_fl)
+        _cuda.memset_async(0x6000, 128, 9)
+        assert fake_fl.load_attempts == 1 and fake_fl.unloaded_libs == 1
+        assert fake_fl.memset_calls == [(0x6000, 128, 9)]
+
+        # 3. JIT disabled on legacy CUmodule path -> unloads partial CUmodule, falls back cleanly.
+        reset_zero_state()
+        fake_mod = FakeDriver(fail_at="func_load", fail_code=FakeCUresult.CUDA_ERROR_JIT_COMPILATION_DISABLED, use_library=False)
+        monkeypatch.setattr(_cuda, "_driver", lambda: fake_mod)
+        _cuda.memset_async(0x7000, 64, 10)
+        assert fake_mod.load_attempts == 1 and fake_mod.unloaded_mods == 1
+        assert fake_mod.memset_calls == [(0x7000, 64, 10)]
+
+        # 4. Non-JIT error (OOM / INVALID_CONTEXT) MUST propagate and MUST NOT be cached as fallback.
+        for fatal in (FakeCUresult.CUDA_ERROR_OUT_OF_MEMORY, FakeCUresult.CUDA_ERROR_INVALID_CONTEXT):
+            reset_zero_state()
+            fake_err = FakeDriver(fail_at="get_kernel", fail_code=fatal)
+            monkeypatch.setattr(_cuda, "_driver", lambda: fake_err)
+            with pytest.raises(TilefishRuntimeError):
+                _cuda.warm_zero()
+            assert fake_err.unloaded_libs == 1
+            assert not _zero._fallback_ctxs and not _zero._ctx_fast
+            with pytest.raises(TilefishRuntimeError):
+                _cuda.memset_async(0x8000, 512, 11)
+            assert fake_err.load_attempts == 2, "fatal non-JIT error must not be cached as fallback"
+            assert fake_err.memset_calls == []
+    finally:
+        reset_zero_state()

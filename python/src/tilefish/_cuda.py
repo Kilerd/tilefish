@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 from ._specvalid import decode_scalar
 from ._tensormap import DESCRIPTOR_BYTES, EncodeArguments, TensorMapArg
+from . import _zero
 from .errors import TilefishRuntimeError
 
 if TYPE_CHECKING:
@@ -631,17 +632,14 @@ def copy_async(dst: int, src: int, nbytes: int, stream: int) -> None:
 
 def warm_zero() -> None:
     """Eagerly load and ``cuFuncLoad`` the embedded zeroing kernels for the thread's current CUDA context."""
-    from . import _zero
-
     _zero.warm()
 
 
 def memset_async(dst: int, nbytes: int, stream: int) -> None:
     """Set ``nbytes`` bytes of device memory at ``dst`` to zero on ``stream``: launches the embedded zeroing kernel
     (a kernel node in a captured graph, without PDL) when ``0 < nbytes <= _zero.ZERO_KERNEL_MAX_BYTES``, and falls
-    back to ``cuMemsetD8Async`` (a memset node) for larger buffers. The memset step of a launch plan."""
-    from . import _zero
-
+    back to ``cuMemsetD8Async`` (a memset node) for larger buffers or when PTX JIT is unavailable in the current
+    context. The memset step of a launch plan."""
     _zero.zero_async(dst, nbytes, stream)
 
 

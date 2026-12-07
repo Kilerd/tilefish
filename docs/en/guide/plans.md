@@ -55,7 +55,7 @@ plan is made, and so is a store of one: `state[...] = t.permute(1, 0)` writes th
 
 **Memset steps.** `acc = tilefish.zeros_like(x)` (or `zeros_like(x, dtype=i32)`) in a graph is a step of kind `memset`: a buffer of its own whose bytes are
 set to zero on the plan's stream (both Python and Rust hosts launch an embedded PTX zeroing kernel without PDL for buffers up to 1 MiB — a kernel node in a
-CUDA graph — and fall back to `cuMemsetD8Async` above 1 MiB), which an in-place call may then accumulate into, or which the graph returns (the memset
+CUDA graph — and fall back to `cuMemsetD8Async` above 1 MiB or when PTX JIT is unavailable in that context), which an in-place call may then accumulate into, or which the graph returns (the memset
 writes your output). `state[...] = tilefish.zeros_like(state)` is one memset of your `InOut` tensor. No user kernel has to zero a buffer any more
 (`docs/en/plan-schema-1.md`, section 7.6).
 

@@ -994,7 +994,7 @@ impl PlanRun {
 
         // -- every entry of the chosen buckets, loaded once (and its function loaded now, not inside a capture)
         let mut ops: HashMap<(bool, String), Op> = HashMap::new();
-        let mut zero_kernels: Option<Arc<ZeroKernels>> = None;
+        let mut zero_kernels: Option<Option<Arc<ZeroKernels>>> = None;
         let mut runs = Vec::with_capacity(buckets.len());
         for &index in buckets {
             let bucket = &plan.buckets()[index];
@@ -1012,14 +1012,14 @@ impl PlanRun {
                         let bytes = dst_shape.iter().product::<usize>() * buffers[dst_arg.buffer].dtype.size();
                         if bytes > 0 && bytes <= ZERO_KERNEL_MAX_BYTES {
                             let zk = match &zero_kernels {
-                                Some(cached) => Arc::clone(cached),
+                                Some(cached) => cached.clone(),
                                 None => {
-                                    let loaded = ZeroKernels::load(&ctx)?;
-                                    zero_kernels = Some(Arc::clone(&loaded));
+                                    let loaded = ZeroKernels::try_load(&ctx)?;
+                                    zero_kernels = Some(loaded.clone());
                                     loaded
                                 }
                             };
-                            Op::Memset(Some(zk))
+                            Op::Memset(zk)
                         } else {
                             Op::Memset(None)
                         }

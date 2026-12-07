@@ -233,3 +233,9 @@ pub(crate) fn plan_zero(dst: u64, nbytes: usize) -> (&'static str, u32, u32, u64
         }
     }
 }
+
+/// Whether numeric CUDA driver status code `code` triggers PTX JIT fallback to `cuMemsetD8Async`.
+#[pyfunction]
+pub(crate) fn is_ptx_jit_fallback_code(code: u32) -> bool {
+    tilefish::is_ptx_jit_fallback_code(code)
+}
