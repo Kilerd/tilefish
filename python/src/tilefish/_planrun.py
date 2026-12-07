@@ -221,7 +221,9 @@ def clear_caches() -> None:
     progress on any thread to have enqueued its last launch and recorded the order event, and the ones that start meanwhile wait until this returns (they then
     find no arena and no binary, and make them again, cleanly). Then, under each arena's lock, the arena is freed only once the work of every run on it is done:
     every run waits for the one before it (the arena's order event), so waiting on the host for the last record of that event (``cuEventSynchronize``) waits for
-    all of them, whatever streams they ran on, and for the replays of a captured graph issued before this call. ``tilefish.runtime.clear_caches`` holds the gate
+    all of them, whatever streams they ran on, and for the replays of a captured graph issued before this call. For ``ordering="stream"`` arenas (which have no
+    order event), ``clear_caches`` synchronizes the arena's CUDA device so in-flight work on any stream of that device (including a per-thread default stream bound
+    on another host thread) finishes before the arena is freed. ``tilefish.runtime.clear_caches`` holds the gate
     across this and the unloading of the modules (after ``cuCtxSynchronize`` of every context that has one).
 
     A :class:`CapturedPlan` keeps its arena alive (the memory is not given back while it lives), but it cannot be replayed after this (its binaries are
@@ -241,10 +243,16 @@ def clear_caches() -> None:
         for b in backends:
             registry = b.arena_registry()
             arenas = list(registry.items())
+            synced_devices: "set[int]" = set()
             for (_, index), arena in arenas:
                 with arena.lock:
                     if arena.event is not None:
                         b.synchronize_event(arena.event, index)  # raises (and frees nothing) if it cannot wait: memory a kernel may still use is not given back
+                    elif arena.ordering == "stream" and arena.bound_stream is not None and index not in synced_devices:
+                        # Synchronize the whole device rather than `bound_stream`: a per-thread default stream (0x2)
+                        # resolves to the calling thread's own stream, not the thread that bound the arena.
+                        b.synchronize_device(index)
+                        synced_devices.add(index)
             for key, arena in arenas:
                 with arena.lock:
                     if registry.get(key) is arena:
@@ -322,6 +330,10 @@ class Backend:
 
     def synchronize_stream(self, stream: int) -> None:
         """Wait on the host for everything enqueued on ``stream`` (what a run does when it cannot record the order event after its launches)."""
+        raise NotImplementedError
+
+    def synchronize_device(self, index: int) -> None:
+        """Wait on the host for all work queued on device ``index`` (used by ``clear_caches`` for ``ordering="stream"`` arenas)."""
         raise NotImplementedError
 
     def capture_id(self, stream: int) -> "int | None":
@@ -528,6 +540,9 @@ class TorchBackend(Backend):
         from . import _cuda
 
         _cuda.synchronize_stream(stream)
+
+    def synchronize_device(self, index: int) -> None:
+        self.torch.cuda.synchronize(index)
 
     def capture_id(self, stream: int) -> "int | None":
         from . import _cuda
@@ -744,6 +759,40 @@ class _Arena:
     threads: "set[int]" = dataclasses.field(default_factory=set)
     warned: bool = False
     ordered: bool = False
+    ordering: str = "event"
+    bound_stream: "int | None" = None
+    bound_thread: "int | None" = None
+
+
+_ARENA_ORDERINGS = ("event", "stream")
+
+
+def _check_ordering(ordering: Any) -> str:
+    if not isinstance(ordering, str) or ordering not in _ARENA_ORDERINGS:
+        raise TilefishRuntimeError(f"ordering= must be 'event' or 'stream', got {ordering!r}")
+    return ordering
+
+
+def _check_stream_ordering(arena: _Arena, stream: int, graph: str, *, bind: bool = True) -> None:
+    """Enforce the single-thread, single-stream contract of an ``ordering='stream'`` arena under ``arena.lock``."""
+    tid = threading.get_ident()
+    if arena.bound_thread is None:
+        if bind:
+            arena.bound_thread = tid
+            arena.bound_stream = stream
+        return
+    if arena.bound_thread != tid:
+        raise TilefishRuntimeError(
+            f"the arena of graph '{graph}' uses ordering='stream' and is bound to thread {arena.bound_thread}, "
+            f"but was called from thread {tid}: an ordering='stream' arena may only be used from one thread and one stream "
+            "(use ordering='event' or separate arenas with share_arena(..., name=...) for multi-thread use)"
+        )
+    if arena.bound_stream != stream:
+        raise TilefishRuntimeError(
+            f"the arena of graph '{graph}' uses ordering='stream' and is bound to stream {arena.bound_stream:#x}, "
+            f"but was called on stream {stream:#x}: an ordering='stream' arena may only be used on one stream "
+            "(use ordering='event' or separate arenas with share_arena(..., name=...) for multi-stream use)"
+        )
 
 
 @dataclass
@@ -905,6 +954,9 @@ def _ordered(be: Backend, arena: _Arena, stream: int, capturing: bool, work: Any
     a ``torch.cuda.graph`` captured (``arena.caller_graphs``: the graph's replays record the event where tilefish does not see them). A stream is told by its
     handle: the driver releases a destroyed stream (whose handle a new stream could get) only once its work is done, so a new stream at the handle of
     the last record's stream comes after that work too."""
+    if arena.ordering == "stream":  # caller opted into strict single-stream FIFO ordering: no external event nodes or per-run records
+        work()
+        return
     event = arena.event
     if event is None:  # a plan with no arena shares no memory between its runs: nothing to order
         work()
@@ -1049,7 +1101,9 @@ class PlanRunner:
         *,
         arena: "tuple[str, _plan.CarriedLayout] | None" = None,
         instrumented: bool = False,
+        ordering: str = "event",
     ) -> None:
+        self._ordering = _check_ordering(ordering)
         self.plan = plan
         self.provider = provider
         self.instrumented = instrumented  # its binaries may record probes (docs/en/instrument.md): each bucket gets a probe region for them
@@ -1067,7 +1121,11 @@ class PlanRunner:
         self.has_library = any(s["kind"] == "library" for s in self._doc["buckets"][0]["steps"])
         self.shared = arena is not None  # the arena is a SharedArena's (other plans run on it too)
         # an arena of its own: the plan's region, then the regions of its carried buffers (section 15.2), which a plan alone keeps between its runs
-        self._arena_key, self._carried = arena if arena is not None else (plan.layout_key, _plan.carried_layout([self._doc]))
+        if arena is not None:
+            self._arena_key, self._carried = arena
+        else:
+            own_key = plan.layout_key if self._ordering == "event" else f"{plan.layout_key}:ordering={self._ordering}"
+            self._arena_key, self._carried = own_key, _plan.carried_layout([self._doc])
         self._arena_bytes = self._carried.total
         missing = [b["name"] for b in self._doc["buffers"] if b["role"] == _plan.CARRIED and b["name"] not in self._carried.regions]
         if self._arena_bytes < self._doc["arena_bytes"] or missing:  # pragma: no cover - a SharedArena is laid out for every plan it has
@@ -1128,6 +1186,11 @@ class PlanRunner:
     ) -> Any:
         """Run this prepared plan on ``args`` and ``kwargs`` (reusable callable handle returned by :func:`prepare`)."""
         return self.run(args, kwargs, outputs, taps, probes)
+
+    @property
+    def ordering(self) -> str:
+        """The arena ordering mode: ``'event'`` (default, cross-stream safe) or ``'stream'`` (single-stream FIFO, zero external event nodes)."""
+        return self._ordering
 
     @property
     def backend(self) -> Backend:
@@ -1279,18 +1342,25 @@ class PlanRunner:
                 handle, ptr = be.alloc_arena(nbytes, index) if nbytes else (None, 0)
                 if nbytes and ptr % _plan.ARENA_ALIGNMENT:
                     raise TilefishRuntimeError(f"the arena was allocated at {ptr:#x}, which is not aligned to {_plan.ARENA_ALIGNMENT} bytes")
-                event = be.new_event(index) if nbytes else None  # a plan with no arena shares no memory between its runs: nothing to order
-                arena = _Arena(handle, ptr, nbytes, threading.Lock(), event, carried=self._carried)
-                if event is not None:
-                    # the memory was allocated on the current stream, after whatever used it before there (torch's allocator reuses it in stream
-                    # order): the event stands for that from the start, so a first run on another stream waits for it, and one on this stream need not
-                    try:
+                if self._ordering == "stream":
+                    arena = _Arena(handle, ptr, nbytes, threading.Lock(), None, carried=self._carried, ordering="stream")
+                    if nbytes:
+                        # ensure any prior work on the allocator's stream has finished before the caller's chosen stream uses this memory
                         with be.scope(index):
-                            _record(be, arena, be.stream(index), False)
-                    except BaseException:
-                        with contextlib.suppress(Exception):
-                            be.destroy_event(event, index)
-                        raise
+                            be.synchronize_stream(be.stream(index))
+                else:
+                    event = be.new_event(index) if nbytes else None  # a plan with no arena shares no memory between its runs: nothing to order
+                    arena = _Arena(handle, ptr, nbytes, threading.Lock(), event, carried=self._carried, ordering="event")
+                    if event is not None:
+                        # the memory was allocated on the current stream, after whatever used it before there (torch's allocator reuses it in stream
+                        # order): the event stands for that from the start, so a first run on another stream waits for it, and one on this stream need not
+                        try:
+                            with be.scope(index):
+                                _record(be, arena, be.stream(index), False)
+                        except BaseException:
+                            with contextlib.suppress(Exception):
+                                be.destroy_event(event, index)
+                            raise
                 be.arena_registry()[(self._arena_key, index)] = arena
         return arena
 
@@ -1627,6 +1697,21 @@ class PlanRunner:
         ds_vals: "tuple[Any, ...] | None",
         capturing: bool,
     ) -> int:
+        if arena.ordering == "stream":
+            _check_stream_ordering(arena, stream, self.plan.name, bind=False)
+            try:
+                res = int(ex.launch_on_arena(stream, arena.ptr, arena.nbytes, externals, ds_vals, capturing, None))
+            except (TilefishPreconditionError, TilefishTypeError):
+                raise
+            except BaseException:
+                if arena.bound_thread is None:
+                    arena.bound_thread = threading.get_ident()
+                    arena.bound_stream = stream
+                raise
+            if res >= 0 and arena.bound_thread is None:
+                arena.bound_thread = threading.get_ident()
+                arena.bound_stream = stream
+            return res
         event = arena.event
         if event is None:
             _note_thread(arena, self.plan.name, caller_graph=capturing)
@@ -1695,10 +1780,15 @@ class PlanRunner:
             arena = call.arena
             with arena.lock, be.scope(index):
                 stream = be.stream(index)
+                if arena.ordering == "stream":
+                    _check_stream_ordering(arena, stream, self.plan.name, bind=False)
                 _check_carried(arena, call.rt, self.plan.name)  # (before the capture is noted: a refused run is no run of the capture)
                 if capturing:
                     self._check_one_stream_per_capture(arena, stream)
-                _note_thread(arena, self.plan.name, caller_graph=capturing)
+                if arena.ordering == "stream":
+                    _check_stream_ordering(arena, stream, self.plan.name, bind=True)
+                else:
+                    _note_thread(arena, self.plan.name, caller_graph=capturing)
                 done = False
                 try:
                     _ordered(be, arena, stream, capturing, lambda: self._enqueue(call, stream, index, slots=True))
@@ -1757,8 +1847,11 @@ class PlanRunner:
             n = len(steps)
             with arena.lock, be.scope(index):
                 stream = be.stream(index)
+                if arena.ordering == "stream":
+                    _check_stream_ordering(arena, stream, self.plan.name)
                 _check_carried(arena, call.rt, self.plan.name)
-                _note_thread(arena, self.plan.name)
+                if arena.ordering != "stream":
+                    _note_thread(arena, self.plan.name)
                 # what the runs change that outlives them: the carried buffers the plan writes (and what the arena notes of them) and the caller's
                 # InOut tensors. Copied aside before the first run and back after the last, so that profiling leaves the state a run would find
                 state: "list[tuple[int, int]]" = []
@@ -2613,7 +2706,10 @@ class PlanRunner:
                 descs = self._descriptors(st, real)  # of the caller's tensors
             with arena.lock, be.scope(index):
                 stream = be.stream(index)
-                _note_thread(arena, self.plan.name)
+                if arena.ordering == "stream":
+                    _check_stream_ordering(arena, stream, self.plan.name)
+                else:
+                    _note_thread(arena, self.plan.name)
                 _ordered(be, arena, stream, False, lambda: self._enqueue_step(st, real, bases, stream, index, descs))
 
     def _check_output(self, name: str, t: Any, dtype: str, shape: "tuple[int, ...]", index: int) -> None:
@@ -2780,9 +2876,12 @@ class CapturedPlan:
                 assert self._call is not None
                 with arena.lock:
                     s = be.stream(index)
+                    if arena.ordering == "stream":
+                        _check_stream_ordering(arena, s, runner.plan.name)
                     rt = self._call.rt
                     _check_carried(arena, rt, runner.plan.name)
-                    _note_thread(arena, runner.plan.name)
+                    if arena.ordering != "stream":
+                        _note_thread(arena, runner.plan.name)
                     done = False
                     try:
                         _ordered(be, arena, s, False, lambda: self._enqueue(s))
@@ -3259,7 +3358,8 @@ class SharedArena:
     event and carried buffers, so executions on two of them run concurrently (one arena per stream, say). A plan run alone (``tilefish.run``) has its
     own arena, not this one."""
 
-    def __init__(self, runners: "Sequence[PlanRunner]", name: "str | None" = None) -> None:
+    def __init__(self, runners: "Sequence[PlanRunner]", name: "str | None" = None, *, ordering: str = "event") -> None:
+        self._ordering = _check_ordering(ordering)
         runners = list(runners)
         if not runners:
             raise TilefishRuntimeError("a shared arena is the arena of one plan or more: give the plans that share it")
@@ -3279,14 +3379,24 @@ class SharedArena:
         self.key = "shared:" + hashlib.sha256(SHARED_ARENA_TAG + "\0".join(layouts).encode("ascii")).hexdigest()
         if name is not None:  # another arena of the same plans: its own memory, lock, order event and carried buffers
             self.key += ":" + hashlib.sha256(name.encode("utf-8")).hexdigest()
+        if self._ordering != "event":
+            self.key += f":ordering={self._ordering}"
         self.layout = _plan.carried_layout([r.plan._doc for r in runners])
         self.arena_bytes = self.layout.total
-        self._runners = {r.plan.name: PlanRunner(r.plan, r.provider, r._backend, arena=(self.key, self.layout)) for r in runners}
+        self._runners = {
+            r.plan.name: PlanRunner(r.plan, r.provider, r._backend, arena=(self.key, self.layout), ordering=self._ordering) for r in runners
+        }
         self._by_graph: "dict[int, tuple[Any, PlanRunner]]" = {id(r.plan.graph): (r.plan.graph, r) for r in self._runners.values()}
+
+    @property
+    def ordering(self) -> str:
+        """The arena ordering mode: ``'event'`` (default) or ``'stream'``."""
+        return self._ordering
 
     def __repr__(self) -> str:
         named = "" if self.name is None else f", name={self.name!r}"
-        return f"SharedArena(plans={list(self._runners)}, arena_bytes={self.arena_bytes}{named})"
+        ordered = "" if self._ordering == "event" else f", ordering={self._ordering!r}"
+        return f"SharedArena(plans={list(self._runners)}, arena_bytes={self.arena_bytes}{named}{ordered})"
 
     @property
     def carried(self) -> "dict[str, tuple[int, int, str]]":
@@ -3372,6 +3482,7 @@ def share_arena(
     pin: "str | None" = None,
     trust_directory: bool = False,
     name: "str | None" = None,
+    ordering: str = "event",
 ) -> SharedArena:
     """The plans of ``graphs`` on **one arena** they share, run one at a time (:class:`SharedArena`; ``docs/en/plan-schema-1.md``, section 15.1).
 
@@ -3380,7 +3491,12 @@ def share_arena(
 
     ``name=`` names the arena: every ``share_arena`` of the same plans with the same name (or without one) on a device is one arena, and another name
     is another one. The executions on one arena run one after the other on the device, whatever their streams; executions that must run concurrently
-    (on two streams) need an arena each: ``share_arena([g], name="lane0")``, ``share_arena([g], name="lane1")`` for one plan on two streams."""
+    (on two streams) need an arena each: ``share_arena([g], name="lane0")``, ``share_arena([g], name="lane1")`` for one plan on two streams.
+
+    ``ordering=`` chooses how executions on the arena are ordered: ``"event"`` (default) uses an arena order event (cross-stream safe; emits
+    external event nodes under ``torch.cuda.graph``); ``"stream"`` opts into strict single-stream, single-thread FIFO ordering (zero external event
+    nodes under capture, no per-run ``cuEventRecord``; raises :class:`~tilefish.errors.TilefishRuntimeError` if used from another stream or thread)."""
+    _check_ordering(ordering)
     if isinstance(graphs, (str, GraphOp, Plan)) or not isinstance(graphs, (list, tuple)):
         raise TilefishRuntimeError(f"share_arena takes a list of graphs (or of plans, in jit), got {graphs!r}")
     if mode not in ("jit", "replay"):
@@ -3395,7 +3511,7 @@ def share_arena(
             runners.append(_runner_for(item, "share_arena", mode, plan, pin, trust_directory))
         else:
             raise TilefishRuntimeError(f"share_arena takes @tilefish.graph objects{' (or plans)' if mode == 'jit' else ''}, got {item!r}")
-    return SharedArena(runners, name=name)
+    return SharedArena(runners, name=name, ordering=ordering)
 
 
 def replay_graph(graph: Any, stream: Any = None) -> None:
@@ -3441,17 +3557,23 @@ def prepare(
     trust_directory: bool = False,
     device: Any = None,
     buckets: "Sequence[Mapping[str, int]] | None" = None,
+    ordering: str = "event",
 ) -> PlanRunner:
     """Do ahead of time everything that a run of the plan does for itself the first time and that cannot happen while a CUDA graph is being captured:
     allocate the arena on ``device`` (default: torch's current device), build (``jit``) or load and verify (``replay``) the binary of every step of
     ``buckets`` (default: all), load them into the device and create the cuBLASLt handle. Returns the reusable callable :class:`PlanRunner`
-    (call it directly as ``runner(*args, outputs=...)``). Call it before ``torch.cuda.graph`` instead of running the plan once."""
+    (call it directly as ``runner(*args, outputs=...)``). Call it before ``torch.cuda.graph`` instead of running the plan once.
+
+    ``ordering=`` is ``"event"`` (default, cross-stream safe) or ``"stream"`` (strict single-stream, single-thread FIFO ordering with zero external
+    event nodes under ``torch.cuda.graph`` and no per-run ``cuEventRecord``)."""
+    _check_ordering(ordering)
     if mode not in ("jit", "replay"):
         raise TilefishRuntimeError(f"prepare: mode is 'jit' or 'replay', got {mode!r}")
     if mode == "jit":
-        runner = _jit_runner(plan if isinstance(plan, Plan) else _default_plan(graph))
+        base = _jit_runner(plan if isinstance(plan, Plan) else _default_plan(graph))
     else:
-        runner = _replay_runner(graph, _plan_directory(plan), pin, trust_directory)
+        base = _replay_runner(graph, _plan_directory(plan), pin, trust_directory)
+    runner = base if ordering == "event" else PlanRunner(base.plan, base.provider, base._backend, ordering=ordering)
     torch = runtime._torch()
     index = torch.cuda.current_device() if device is None else runner.backend.device_index(device)
     runner.prepare(index, buckets)

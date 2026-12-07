@@ -76,6 +76,9 @@ class FakeBackend(Backend):
     def synchronize_stream(self, stream):
         self.log.append(("drain", stream))
 
+    def synchronize_device(self, index):
+        self.log.append(("sync_device", index))
+
     def capture_id(self, stream):
         return self.capture_ident if self.capture else None
 
