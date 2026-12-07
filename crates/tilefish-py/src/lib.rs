@@ -12,6 +12,7 @@ mod error;
 mod json_elf;
 mod manifest;
 mod plan;
+mod plan_exec;
 mod tensor;
 
 use pyo3::prelude::*;
@@ -36,6 +37,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Phase 2: CUDA context & library queries
     m.add_function(wrap_pyfunction!(context::driver_available, m)?)?;
+    m.add_function(wrap_pyfunction!(context::stream_is_capturing, m)?)?;
     m.add_function(wrap_pyfunction!(context::device_info, m)?)?;
     m.add_function(wrap_pyfunction!(context::cublaslt_version, m)?)?;
     m.add_function(wrap_pyfunction!(context::cudnn_version, m)?)?;
@@ -57,6 +59,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<plan::NativeSharedArena>()?;
     m.add_class::<plan::NativeSetRun>()?;
     m.add_class::<plan::NativePlanRun>()?;
+    m.add_class::<plan_exec::NativePlanExecutor>()?;
     m.add_class::<plan::NativeWeightedRun>()?;
     m.add_class::<plan::NativeCapturedPlan>()?;
 

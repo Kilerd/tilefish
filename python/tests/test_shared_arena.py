@@ -248,10 +248,15 @@ def test_share_arena_in_replay_takes_the_plans_of_a_set_through_its_pin_and_chan
         runtime.share_arena(pm.STAGES, mode="replay", plan=directory, pin="0" * 64)
     with pytest.raises(TilefishManifestError, match="lists no plan of graph 'block'"):
         runtime.share_arena([pm.stage_attn, pm.block], mode="replay", plan=directory, pin=planset.digest)
-    # a plan whose layout was edited (a larger arena) is not the plan the set's pin covers: refused, so the arena cannot be sized from it
+    # a plan whose layout was edited (a larger arena) is not the plan the set's pin covers: refused when loaded from disk, so the arena cannot be sized from it
     doc = json.loads((directory / "stage_mix.plan.json").read_text())
     doc["arena_bytes"] += 256
     (directory / "stage_mix.plan.json").write_text(json.dumps(doc))
+    # trust_directory=True re-checks the directory immediately and refuses the tampered plan...
+    with pytest.raises(TilefishManifestError, match="has digest .* but the pin is|was edited"):
+        runtime.share_arena(pm.STAGES, mode="replay", plan=directory, trust_directory=True)
+    # ...and a pinned reload after clear_caches() reads disk again and refuses it too.
+    _planrun.clear_caches()
     with pytest.raises(TilefishManifestError, match="has digest .* but the pin is|was edited"):
         runtime.share_arena(pm.STAGES, mode="replay", plan=directory, pin=planset.digest)
 

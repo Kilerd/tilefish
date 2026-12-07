@@ -756,12 +756,19 @@ def test_a_plan_directory_loads_through_the_runner_cache_with_the_same_refusals(
     _, p = exported
     runner = _planrun._replay_runner(pm.block, directory, p.digest, False)
     assert runner.plan.digest == p.digest
-    assert _planrun._replay_runner(pm.block, directory, p.digest, False) is runner  # cached until a file in the directory changes
+    assert _planrun._replay_runner(pm.block, directory, p.digest, False) is runner  # cached verified pinned runner
     with pytest.raises(TilefishManifestError, match="but the pin is"):
         _planrun._replay_runner(pm.block, directory, WRONG, False)
     with pytest.raises(TilefishRuntimeError, match="not both"):
         _planrun._replay_runner(pm.block, directory, p.digest, True)
+    # Tampering on disk after pin verification does not alter the already-loaded in-memory runner...
     (directory / "plan.json").write_text((directory / "plan.json").read_text().replace('"offset": 256', '"offset": 512', 1))
+    assert _planrun._replay_runner(pm.block, directory, p.digest, False) is runner
+    # ...while trust_directory=True still checks the directory and refuses the tampered plan...
+    with pytest.raises(TilefishManifestError, match="was edited"):
+        _planrun._replay_runner(pm.block, directory, None, True)
+    # ...and after clear_caches(), a pinned reload reads disk again and refuses the tampered plan.
+    _planrun.clear_caches()
     with pytest.raises(TilefishManifestError, match="but the pin is"):
-        _planrun._replay_runner(pm.block, directory, p.digest, False)  # the directory changed: it is read again, and refused
+        _planrun._replay_runner(pm.block, directory, p.digest, False)
     _planrun.clear_caches()

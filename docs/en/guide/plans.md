@@ -17,6 +17,8 @@ plan = tilefish.plan(block, buckets={"M": [32, 64, 128]}, reuse=False)       # n
 p = tilefish.runtime.export(block, "build/")                                  # binaries, manifest.json and plan.json (schema "tilefish.plan.v1"); p.digest is the pin
 y = tilefish.run(block, x, n, *weights)                                       # jit: the same plan, binaries built in memory
 y = tilefish.run(block, x, n, *weights, mode="replay", plan="build/", pin=p.digest)   # a verified plan directory, or trust_directory=True
+runner = tilefish.runtime.prepare(block, mode="replay", plan="build/", pin=p.digest)  # prepare arena and binaries once; returns a callable runner
+y = runner(x, n, *weights, outputs=y)                                         # direct low-overhead eager or graph-captured call
 y = tilefish.run(block, x, n, *weights, mode="reference")                     # each op's reference composed in torch
 cap = tilefish.capture(block, x, *weights, devscalars={"n": n}, outputs=y)    # the plan in a CUDA graph of its own
 cap.set_devscalar("n", 17); cap.replay()                                      # a replay ordered with every run of the plan, from any thread
@@ -41,6 +43,8 @@ of the same plan overlaps that run** (wrong bytes, no error), so order the two y
 `tilefish.capture`. The second thread that uses an arena such a graph holds gets a `TilefishOrderWarning` (an error with `warnings.simplefilter("error", tilefish.TilefishOrderWarning)`).
 `jit` and `replay` are one code path over binaries from two places, so they are identical by construction, and the gate checks on a GPU that plan replay, plan jit and the per-op
 eager composition of the same ops give the same bytes for every bucket and two values of `n`.
+
+**Reusable prepared runner and pinned cache.** `tilefish.runtime.prepare(graph, ...)` allocates the arena, verifies and loads every selected bucket's binaries, and returns the reusable callable `PlanRunner` (`y = runner(x, ..., outputs=y)`). For `tilefish.run(..., mode="replay", plan=directory, pin=digest)`, the first load verifies `plan.json`, `manifest.json`, and every cubin against `pin` and loads the verified bytes into memory and GPU VRAM; subsequent calls with the same `(directory, graph, pin)` hit the in-memory verified runner directly without re-scanning or `stat`-ing the directory (the digest identifies an immutable artifact, a new export has a new `pin`, and `tilefish.runtime.clear_caches()` clears the cache to force a reload from disk). Calls using `trust_directory=True` still check the directory on each call so in-place re-exports are picked up immediately.
 
 **An `Out` written over its input.** A hand-written kernel `k(x, r, y, r_out)` that reads every element of `r` before it writes the same element of `r_out`
 declares `r_out: Out[Tensor[M, D, f32], MayAlias("r")]`: a launch (Python or Rust) then accepts `r_out` and `r` that are exactly one tensor and refuses any

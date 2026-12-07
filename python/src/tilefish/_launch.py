@@ -184,6 +184,31 @@ class Call:
     dims: "dict[Dim, int]"
 
 
+def bind_bound_arguments(
+    op_name: str,
+    sig: "Signature",
+    arguments: "Mapping[str, Any]",
+    explicit: "set[str] | frozenset[str] | None" = None,
+) -> Call:
+    """Build a :class:`Call` from already-bound ``Signature.call_signature`` arguments (avoids a second ``Signature.bind``)."""
+    tensors: dict[str, Any] = {}
+    infos: dict[str, TensorInfo] = {}
+    consts: dict[str, Any] = {}
+    for p in sig.params:
+        if p.kind == "const":
+            if explicit is None or p.name in explicit:
+                consts[p.name] = arguments[p.name]
+            continue
+        if p.kind != "tensor" or p.access == "out":
+            continue
+        t = arguments[p.name]
+        info = tensor_info(p.name, t)
+        check_tensor(p, info)  # in argument order: the first argument that is wrong is the one reported
+        tensors[p.name] = t
+        infos[p.name] = info
+    return Call(tensors, infos, consts, bind_infos(op_name, sig, infos))
+
+
 def bind_call(op_name: str, sig: "Signature", args: Sequence[Any], kwargs: Mapping[str, Any]) -> Call:
     """Match positional and keyword arguments to the callable parameters of ``sig`` (like a call in a trace).
 
@@ -196,22 +221,7 @@ def bind_call(op_name: str, sig: "Signature", args: Sequence[Any], kwargs: Mappi
         raise TilefishTypeError(f"{op_name}: {e}; signature {sig}") from None
     explicit = set(bound.arguments)
     bound.apply_defaults()
-    tensors: dict[str, Any] = {}
-    infos: dict[str, TensorInfo] = {}
-    consts: dict[str, Any] = {}
-    for p in sig.params:
-        if p.kind == "const":
-            if p.name in explicit:
-                consts[p.name] = bound.arguments[p.name]
-            continue
-        if p.kind != "tensor" or p.access == "out":
-            continue
-        t = bound.arguments[p.name]
-        info = tensor_info(p.name, t)
-        check_tensor(p, info)  # in argument order: the first argument that is wrong is the one reported
-        tensors[p.name] = t
-        infos[p.name] = info
-    return Call(tensors, infos, consts, bind_infos(op_name, sig, infos))
+    return bind_bound_arguments(op_name, sig, bound.arguments, explicit)
 
 
 def _logical_shape_for_param(p: "Param", actual_shape: "tuple[int, ...]") -> "tuple[int, ...]":
@@ -233,7 +243,7 @@ def bind_infos(op_name: str, sig: "Signature", infos: "Mapping[str, TensorInfo]"
     This is the part of :func:`bind_call` that needs no tensor, only facts about one: a plan binds the dimensions of a step from the shapes
     and strides of the views it launches with, which are not torch tensors.
     """
-    equations: list[tuple[str, int, DimExpr, int, str, str]] = []
+    equations: list[tuple[str, int, DimExpr, int, Any, str]] = []
     for p in sig.params:
         if p.kind != "tensor" or p.access == "out":
             continue
@@ -242,13 +252,13 @@ def bind_infos(op_name: str, sig: "Signature", infos: "Mapping[str, TensorInfo]"
         assert p.type is not None
         logical_shape = _logical_shape_for_param(p, info.shape)
         for axis, (pattern, actual) in enumerate(zip(p.type.shape, logical_shape)):
-            equations.append((p.name, axis, pattern, actual, str(p.type), "dimension"))
+            equations.append((p.name, axis, pattern, actual, p.type, "dimension"))
         if p.strided:  # the strides of the view bind the stride dimensions (and must be the fixed ones where the signature fixes them)
             assert p.type.strides is not None
             actual_strides = canonical_strides(info.shape, info.strides)
             for axis, (pattern, actual) in enumerate(zip(p.type.strides, actual_strides)):
                 if pattern is not None:
-                    equations.append((p.name, axis, pattern, actual, str(p), "stride"))
+                    equations.append((p.name, axis, pattern, actual, p, "stride"))
     return solve_dims(op_name, equations)
 
 
@@ -261,7 +271,7 @@ def bind_outputs(op_name: str, sig: "Signature", infos: "Mapping[str, TensorInfo
     open_params = [
         p for p in sig.tensor_outputs if any(d not in dims for s in p.type.shape for d in s.free_dims())  # type: ignore[union-attr]
     ]
-    equations: list[tuple[str, int, DimExpr, int, str, str]] = []
+    equations: list[tuple[str, int, DimExpr, int, Any, str]] = []
     for p in open_params:
         info = infos.get(p.name)
         if info is None:  # not given: what is left unbound is refused where it is needed
@@ -270,7 +280,7 @@ def bind_outputs(op_name: str, sig: "Signature", infos: "Mapping[str, TensorInfo
         assert p.type is not None
         logical_shape = _logical_shape_for_param(p, info.shape)
         for axis, (pattern, actual) in enumerate(zip(p.type.shape, logical_shape)):
-            equations.append((p.name, axis, pattern, actual, str(p.type), "dimension"))
+            equations.append((p.name, axis, pattern, actual, p.type, "dimension"))
     return solve_dims(op_name, equations, dims) if equations else dict(dims)
 
 
@@ -397,11 +407,12 @@ def _solve_one(op_name: str, eq: "tuple[Any, ...]", dims: "dict[Dim, int]") -> b
     if base is None:
         return False
     target = actual - base
-    cannot = f"{op_name}: argument '{pname}' ({ptype}): {_what(what, axis)} is {actual}, which cannot match {pattern}"
     if target % coef:
+        cannot = f"{op_name}: argument '{pname}' ({ptype}): {_what(what, axis)} is {actual}, which cannot match {pattern}"
         raise TilefishPreconditionError(f"{cannot} (would need {var} = {target}/{coef})", kind="shape", arg=pname)
     value = target // coef
     if value < (1 if what == "dimension" else 0):  # a stride can be 0 (an expanded view)
+        cannot = f"{op_name}: argument '{pname}' ({ptype}): {_what(what, axis)} is {actual}, which cannot match {pattern}"
         raise TilefishPreconditionError(f"{cannot} (would need {var} = {value})", kind="shape", arg=pname)
     dims[var] = value
     return True
