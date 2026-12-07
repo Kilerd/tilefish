@@ -454,7 +454,7 @@ impl NativePlanRun {
 
     /// Bind weights once; keeps references to the Python weight tensors alive for the lifetime of the run.
     fn bind_weights(&self, py: Python<'_>, weights: &Bound<'_, PyAny>) -> PyResult<NativeWeightedRun> {
-        let owned = OwnedNamed::from_py(py, weights, Access::In)?;
+        let mut owned = OwnedNamed::from_py(py, weights, Access::In)?;
         // SAFETY: `owned` is stored inside `Weighted` in a field declared AFTER `run`, so shapes/strides
         // and Python tensor owners outlive `WeightedRun<'static>`.
         let args = unsafe { owned.as_static_args(py)? };
@@ -471,7 +471,7 @@ impl NativePlanRun {
         externals: &Bound<'_, PyAny>,
         devscalars: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<NativeCapturedPlan> {
-        let owned = OwnedNamed::from_py(py, externals, Access::InOut)?;
+        let mut owned = OwnedNamed::from_py(py, externals, Access::InOut)?;
         let scalars = extract_devscalars(py, devscalars)?;
         let s_refs: Vec<(&str, _)> = scalars.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         let _keep = KeepCurrent::new(py)?;
@@ -499,15 +499,15 @@ impl NativePlanRun {
         devscalars: Option<&Bound<'_, PyAny>>,
         taps: &Bound<'_, PyAny>,
     ) -> PyResult<NativeCapturedPlan> {
-        let owned = OwnedNamed::from_py(py, externals, Access::InOut)?;
+        let mut owned = OwnedNamed::from_py(py, externals, Access::InOut)?;
         let scalars = extract_devscalars(py, devscalars)?;
-        let owned_taps = extract_taps(py, taps)?;
+        let mut owned_taps = extract_taps(py, taps)?;
         let s_refs: Vec<(&str, _)> = scalars.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         let _keep = KeepCurrent::new(py)?;
         // SAFETY: `owned` and `owned_taps` are stored after `plan`.
         let args = unsafe { owned.as_static_args(py)? };
         let mut tap_args: Vec<Tap<'static>> = Vec::with_capacity(owned_taps.len());
-        for t in &owned_taps {
+        for t in &mut owned_taps {
             let buf_str: &'static str =
                 unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(t.buffer.as_ptr(), t.buffer.len())) };
             tap_args.push(Tap { buffer: buf_str, after: t.after, into: unsafe { t.into.as_static_arg(py)? } });
@@ -627,7 +627,7 @@ impl NativeWeightedRun {
         externals: &Bound<'_, PyAny>,
         devscalars: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<NativeCapturedPlan> {
-        let owned = OwnedNamed::from_py(py, externals, Access::InOut)?;
+        let mut owned = OwnedNamed::from_py(py, externals, Access::InOut)?;
         let scalars = extract_devscalars(py, devscalars)?;
         let s_refs: Vec<(&str, _)> = scalars.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         let _keep = KeepCurrent::new(py)?;

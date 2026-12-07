@@ -184,6 +184,7 @@ class Manifest:
         self._library = library if library is not None else {}
         self.pinned = pinned  # whether its digest was compared with one from a trusted place (see :meth:`check_pin`)
         self._native = native  # tilefish._native.NativeManifest (verified Rust handle)
+        self._verified_digest: "str | None" = native.digest if native is not None else None
 
     def __deepcopy__(self, memo: "dict[int, Any]") -> "Manifest":
         import copy

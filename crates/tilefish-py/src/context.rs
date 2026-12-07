@@ -38,8 +38,14 @@ impl KeepCurrent {
 
 impl Drop for KeepCurrent {
     fn drop(&mut self) {
-        // SAFETY: restores the context handle observed on entry.
-        let _ = unsafe { result::ctx::set_current(self.0) };
+        let mut current: CUcontext = std::ptr::null_mut();
+        // SAFETY: `current` is a valid out-pointer; driver was initialized before `KeepCurrent::new`.
+        let unchanged =
+            unsafe { sys::cuCtxGetCurrent(&mut current) } == sys::CUresult::CUDA_SUCCESS && current == self.0;
+        if !unchanged {
+            // SAFETY: restores the context handle observed on entry.
+            let _ = unsafe { result::ctx::set_current(self.0) };
+        }
     }
 }
 

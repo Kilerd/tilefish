@@ -3526,6 +3526,7 @@ impl Manifest {
         let arch = Arch::of_context(ctx)?;
         let arch_str = arch.to_string();
         let targets = self.resolve_preload_stems(stems, &arch_str)?;
+        let _current = crate::ffi::Current::make(ctx)?;
         let cu_ctx = ctx.cu_ctx() as usize;
         let partition_domain = crate::ffi::green::partition_cache_domain(ctx)?;
 
