@@ -248,13 +248,15 @@ impl OwnedTensor {
         let offset = storage_offset as usize;
         let is_contiguous: bool = obj.call_method0(intern!(py, "is_contiguous"))?.extract()?;
 
-        // Fast path: contiguous, offset == 0, non-neg, non-conj skips `.stride()` and `.untyped_storage()`.
+        // Fast path: contiguous, offset == 0, non-neg, non-conj skips `.stride()` and `storage.data_ptr()`,
+        // while still checking `untyped_storage().nbytes()` so resized/shrunk storages are caught identically to `run`.
         if is_contiguous && offset == 0 {
             let ptr: u64 = obj.call_method0(intern!(py, "data_ptr"))?.extract()?;
+            let storage = obj.call_method0(intern!(py, "untyped_storage"))?;
+            let storage_nbytes: u64 = storage.call_method0(intern!(py, "nbytes"))?.extract()?;
             let numel = shape.as_slice().iter().try_fold(1u128, |acc, &d| acc.checked_mul(d as u128));
             if let Some(numel) = numel
                 && let Some(bytes) = numel.checked_mul(dtype.size() as u128)
-                && let Ok(len_bytes) = u64::try_from(bytes)
             {
                 if numel > 0 && ptr == 0 {
                     return Err(type_err(
@@ -265,9 +267,20 @@ impl OwnedTensor {
                         ),
                     ));
                 }
+                if numel > 0 && bytes > u128::from(storage_nbytes) {
+                    return Err(type_err(
+                        py,
+                        format!(
+                            "tensor reaches {bytes} bytes into its storage (from storage offset 0, {bytes} bytes of elements of {} bytes, shape {:?}), \
+                             but its storage holds {storage_nbytes} bytes: the storage was resized under it, and a kernel would read and write past its end",
+                            dtype.size(),
+                            shape.as_slice(),
+                        ),
+                    ));
+                }
                 return Ok(Self {
                     addr: ptr,
-                    len_bytes,
+                    len_bytes: storage_nbytes,
                     device,
                     dtype,
                     access: default_access,
@@ -297,6 +310,28 @@ impl OwnedTensor {
                     shape.as_slice()
                 ),
             ));
+        }
+        if has_elements && strides_vec.len() == shape.as_slice().len() {
+            let max_elem =
+                shape.as_slice().iter().zip(strides_vec.iter()).try_fold(offset as u128, |acc, (&d, &st)| {
+                    acc.checked_add(((d - 1) as u128).checked_mul(st as u128)?)
+                });
+            let reached = max_elem.and_then(|m| m.checked_add(1)?.checked_mul(dtype.size() as u128));
+            if reached.is_none_or(|r| r > u128::from(storage_nbytes)) {
+                let reached_str = reached.map_or_else(|| "overflow".to_owned(), |r| r.to_string());
+                let span_bytes = max_elem
+                    .and_then(|m| m.checked_sub(offset as u128)?.checked_add(1)?.checked_mul(dtype.size() as u128))
+                    .map_or_else(|| "overflow".to_owned(), |b| b.to_string());
+                return Err(type_err(
+                    py,
+                    format!(
+                        "tensor reaches {reached_str} bytes into its storage (from storage offset {offset}, {span_bytes} bytes of elements of {} bytes, shape {:?}), \
+                         but its storage holds {storage_nbytes} bytes: the storage was resized under it, and a kernel would read and write past its end",
+                        dtype.size(),
+                        shape.as_slice(),
+                    ),
+                ));
+            }
         }
 
         let (addr, len_bytes, strides, elem_offset) = if is_contiguous && offset == 0 {
