@@ -352,6 +352,17 @@ class Manifest:
             launch = LaunchAttributes.from_dict(entry["launch"])
         except (KeyError, TypeError, ValueError) as e:
             raise TilefishManifestError(f"'{spec.stem}' ({arch}): the launch attributes are malformed: {e}") from e
+        if launch.launch_pdl and parse_arch(arch) < MIN_PDL_ARCH:
+            raise TilefishManifestError(
+                f"the manifest entry for '{spec.stem}' ({arch}) enables programmatic dependent launch (launch_pdl=True), which requires "
+                f"sm_{MIN_PDL_ARCH} or newer"
+            )
+        if launch.launch_pdl and launch.global_scratch_size:
+            raise TilefishManifestError(
+                f"the manifest entry for '{spec.stem}' ({arch}) combines programmatic dependent launch (launch_pdl=True) with "
+                f"global_scratch_size={launch.global_scratch_size}: PDL overlaps with earlier kernels on the stream and cannot share the host's "
+                "global scratch or plan workspace"
+            )
         # the cluster, the global scratch and the persistent grid a launch is given are the declaration's (a binary of another one is another
         # binary): a prebuilt binary's cluster as declared, a Triton kernel's num_ctas CTAs (its compiler lays them out); the persistent grid both
         # ways (a host launches an entry's own)
@@ -371,17 +382,6 @@ class Manifest:
                 f"persistent grid {entry.get('persistent')}, the spec gives "
                 f"{spec.binary.get('cluster', [1, 1, 1]) if spec.binary is not None else spec.num_ctas} CTAs, launch_pdl={spec.launch_pdl}, "
                 f"{spec.global_scratch} and {spec.persistent}"
-            )
-        if launch.launch_pdl and parse_arch(arch) < MIN_PDL_ARCH:
-            raise TilefishManifestError(
-                f"the manifest entry for '{spec.stem}' ({arch}) enables programmatic dependent launch (launch_pdl=True), which requires "
-                f"sm_{MIN_PDL_ARCH} or newer"
-            )
-        if launch.launch_pdl and launch.global_scratch_size:
-            raise TilefishManifestError(
-                f"the manifest entry for '{spec.stem}' ({arch}) combines programmatic dependent launch (launch_pdl=True) with "
-                f"global_scratch_size={launch.global_scratch_size}: PDL overlaps with earlier kernels on the stream and cannot share the host's "
-                "global scratch or plan workspace"
             )
         try:
             return BuiltKernel(

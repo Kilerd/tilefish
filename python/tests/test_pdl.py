@@ -557,16 +557,16 @@ def test_launch_pdl_and_global_scratch_are_mutually_exclusive(tmp_path, monkeypa
     mpath.write_text(json.dumps(doc))
 
     with pytest.raises(TilefishManifestError, match="global_scratch_size=256"):
-        Manifest.load(out_dir, trust_directory=True)
+        Manifest.load(out_dir)
 
     # Python Manifest.built_kernel also refuses it directly if bypassed
     clean_dir = tmp_path / "m_pdl_clean"
     clean_dir.mkdir()
     write_manifest([built], clean_dir / "manifest.json", cubins=True)
     loaded_clean = Manifest.load(clean_dir)
-    loaded_clean._entries[("pdl_only", "sm_103")]["launch"]["global_scratch_size"] = 256
-    loaded_clean._entries[("pdl_only", "sm_103")]["launch"]["global_scratch_align"] = 128
-    with pytest.raises(TilefishManifestError):
+    loaded_clean._artifacts[("pdl_only", "sm_103")].entry["launch"]["global_scratch_size"] = 256
+    loaded_clean._artifacts[("pdl_only", "sm_103")].entry["launch"]["global_scratch_align"] = 128
+    with pytest.raises(TilefishManifestError, match="global_scratch_size=256"):
         loaded_clean.built_kernel(pdl_only_spec, "sm_103", pinned=True)
 
     # LaunchAttributes.replay_blockers and _cuda.refuse_unsupported also refuse it
