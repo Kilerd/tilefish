@@ -364,6 +364,9 @@ class CompileSpec:
     # The bytes of global scratch each CTA of the compiled kernel addresses (``extern(global_scratch=)``), which the build checks against Triton's
     # metadata. 0 (and not written) for any other spec.
     global_scratch: int = 0
+    # Programmatic dependent launch (``extern(launch_pdl=True)``, ``sm_90`` and newer): host launches via ``cuLaunchKernelEx`` with
+    # ``CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION``. False (and not written) for every other spec.
+    launch_pdl: bool = False
     # A fingerprint of the content this spec had when it was verified (None: not verified). Not an init
     # argument, so ``dataclasses.replace`` never carries it over to an edited copy; not compared, not
     # shown, and not in to_dict, so it never round-trips as "verified".
@@ -445,6 +448,8 @@ class CompileSpec:
             options["enable_fp_fusion"] = self.enable_fp_fusion
         if self.num_ctas != 1:  # a cluster of CTAs per program (only then: every other spec compiles with the options it always had)
             options["num_ctas"] = self.num_ctas
+        if self.launch_pdl:  # programmatic dependent launch (only then: every other spec compiles with the options it always had)
+            options["launch_pdl"] = True
         return AstSourceInputs(
             signature=dict(self.signature),
             attrs=copy.deepcopy(self.attrs),
@@ -471,6 +476,7 @@ class CompileSpec:
             or self.num_ctas != 1
             or self.persistent is not None
             or self.global_scratch != 0
+            or self.launch_pdl
         )
 
     @property
@@ -530,6 +536,8 @@ class CompileSpec:
             doc["persistent"] = dict(self.persistent)
         if self.global_scratch:
             doc["global_scratch"] = self.global_scratch
+        if self.launch_pdl:
+            doc["launch_pdl"] = True
         return doc
 
     def to_json(self, indent: int | None = 2) -> str:
@@ -581,6 +589,7 @@ class CompileSpec:
                 num_ctas=d.get("num_ctas", 1),
                 persistent=copy.deepcopy(d.get("persistent")),
                 global_scratch=d.get("global_scratch", 0),
+                launch_pdl=bool(d.get("launch_pdl", False)),
             )
 
     def verify_against(self, op: ExternOp) -> None:
@@ -873,6 +882,8 @@ def _canonical_declaration(op: ExternOp) -> dict[str, Any]:
         doc["persistent"] = op.persistent.to_json()
     if op.global_scratch:
         doc["global_scratch"] = op.global_scratch
+    if op.launch_pdl:
+        doc["launch_pdl"] = True
     if op.binary is not None and op.binary.kind != "cute" and tuple(op.binary.cluster) != (1, 1, 1):
         doc["binary"]["cluster"] = list(op.binary.cluster)
     if getattr(op, "sass", None) is not None:  # the SASS assertions (tilefish.sass), only when declared: every other digest is as it was
@@ -1265,6 +1276,7 @@ def _build(op: ExternOp, mapping: dict[Dim, int], digest: str) -> CompileSpec:
         num_ctas=chosen["num_ctas"] if chosen is not None else op.num_ctas,
         persistent=op.persistent.to_json() if op.persistent is not None else None,
         global_scratch=op.global_scratch,
+        launch_pdl=op.launch_pdl,
     )
     parent = op.__dict__.get("_tf_of") if op.implementation is not None else None  # the op declared with by_arch= this is an implementation of
     if parent is not None and parent.selection is not None:

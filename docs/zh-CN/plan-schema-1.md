@@ -229,7 +229,7 @@ plan 被 capture 进两种 graph 之一。**host 拥有的 graph**（Python：`t
    - **多 plan 共享 arena**：通过 `share_arena([g1, g2, ...], ordering="stream")` 共享同一 arena 的多个 plan 必须在该单流单线程上顺序执行；各 plan 自身区域内的中间结果不会跨 plan 存活（跨 plan 仅保留调用方的输出张量或显式声明的 `carried` 缓冲区）。
    - **PDL 场景下相邻 plan 共用 arena**：当相邻 plan 共用同一个 `ordering="stream"` arena 且上游 kernel 使用 PDL（`launch_dependents`）时，上游 kernel 在调用 `launch_dependents` 之后不得再读或写下游 plan 会写入的任何 arena 区域（因为 PDL 允许下游 plan 的首步——包括共享偏移处的 `memset` 或中间缓冲区写入——与上游 kernel 的尾声重叠执行）。
    - **清理（`clear_caches`）**：在释放任何已绑定的 `ordering="stream"` arena 之前，`clear_caches()` 会对其所在 CUDA 设备执行整卡同步（`torch.cuda.synchronize(device)`），确保该设备上全部在途工作（包括在另一线程绑定的 per-thread 默认流以及任意流上的图回放）全部完成后才将显存归还给 torch 分配器。
-8. 不是 plan 造成的、但会导致 capture 失败的原因：本身不能被 capture 的二进制文件（两个 host 都拒绝 cooperative launch、PDL 和 profile scratch，所以这些都不会出现在 plan 中；使用 cluster 的 kernel 连同其 cluster 一起被 capture，global scratch 是 arena 的 workspace，位于 graph 持有的地址），以及框架的 capture 模式（torch 的 `global` 模式在 capture 期间拒绝来自另一个线程的不安全调用）。
+8. 不是 plan 造成的、但会导致 capture 失败的原因：本身不能被 capture 的二进制文件（两个 host 都拒绝 cooperative launch 和 profile scratch，所以这两者不会出现在 plan 中；使用 cluster 的 kernel 连同其 cluster 一起被 capture，`sm_90+` 上带 `launch_pdl=True` 的 kernel 会与紧邻前驱 kernel 形成 programmatic 依赖边，global scratch 是 arena 的 workspace，位于 graph 持有的地址），以及框架的 capture 模式（torch 的 `global` 模式在 capture 期间拒绝来自另一个线程的不安全调用）。
 
 ## 11. Python API
 

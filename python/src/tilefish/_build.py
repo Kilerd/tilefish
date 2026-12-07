@@ -326,6 +326,7 @@ def write_file(path: pathlib.Path, data: bytes) -> None:
 
 MAX_CLUSTER = 8  # the CTAs of a portable thread-block cluster: a launch of more needs CUDA's non-portable cluster size, which no host asks for
 SCRATCH_ALIGNMENT = 256  # every global scratch a host gives starts on this (an arena offset, an allocation): an alignment that divides it is met
+MIN_PDL_ARCH = 90  # programmatic dependent launch (CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION) requires sm_90 (Hopper) or newer
 
 
 @dataclass(frozen=True)
@@ -344,10 +345,11 @@ class LaunchAttributes:
     global_scratch_align: int = 0
 
     def replay_blockers(self) -> "list[str]":
-        """The attributes neither host sets up, as ``name=value`` strings: profile scratch, programmatic dependent launch, a cooperative launch, a
-        cluster that is not ``num_ctas`` CTAs or is larger than the portable 8, and a global scratch aligned to more than the 256 bytes every scratch
-        a host gives starts on. (A cluster of ``num_ctas`` CTAs is launched with ``cuLaunchKernelEx``, and a global scratch of the size a launch
-        needs is given from the caller's memory or a plan's arena: manifest schema 3, sections 4.5 and 4.6.)"""
+        """The attributes neither host sets up, as ``name=value`` strings: profile scratch, a cooperative launch, a cluster that is not ``num_ctas``
+        CTAs or is larger than the portable 8, a global scratch aligned to more than the 256 bytes every scratch a host gives starts on, and
+        programmatic dependent launch combined with a global scratch (shared across launches on the stream). (A cluster of ``num_ctas`` CTAs and
+        programmatic dependent launch without global scratch are launched with ``cuLaunchKernelEx``, and a non-PDL global scratch of the size a
+        launch needs is given from the caller's memory or a plan's arena: manifest schema 3, sections 4.5 and 4.6.)"""
         out = []
         if self.global_scratch_size and self.global_scratch_align < 1:
             out.append(f"global_scratch_size={self.global_scratch_size} of an alignment the manifest does not record (export it again)")
@@ -355,8 +357,8 @@ class LaunchAttributes:
             out.append(f"global_scratch_size={self.global_scratch_size} aligned to {self.global_scratch_align} bytes")
         if self.profile_scratch_size:
             out.append(f"profile_scratch_size={self.profile_scratch_size}")
-        if self.launch_pdl:
-            out.append("launch_pdl=True")
+        if self.launch_pdl and self.global_scratch_size:
+            out.append(f"launch_pdl=True with global_scratch_size={self.global_scratch_size}")
         if math.prod(self.cluster_dims) != self.num_ctas or self.num_ctas > MAX_CLUSTER or min(self.cluster_dims) < 1:
             out.append(f"cluster_dims={tuple(self.cluster_dims)}, num_ctas={self.num_ctas}")
         if self.cooperative:
@@ -642,10 +644,18 @@ def _launch_attributes(md: Any) -> LaunchAttributes:
     )
 
 
-def check_launch_attributes(spec: "CompileSpec", launch: LaunchAttributes) -> None:
+def check_launch_attributes(spec: "CompileSpec", launch: LaunchAttributes, *, cap: "int | None" = None) -> None:
     """What the compiled kernel asks of a launch must be what its spec declares and what both hosts set up: the global scratch its declaration
     states (``extern(global_scratch=)``: Triton's ``global_scratch_size``, per CTA), aligned to a divisor of 256 bytes; a cluster of exactly
-    ``num_ctas`` CTAs (Triton's ``cluster_dims``, whose product is its ``num_ctas``), at most 8; no profile scratch, PDL or cooperative launch."""
+    ``num_ctas`` CTAs (Triton's ``cluster_dims``, whose product is its ``num_ctas``), at most 8; programmatic dependent launch matching the declaration
+    on ``sm_90`` and newer and never combined with global scratch; no profile scratch or cooperative launch."""
+    if (launch.launch_pdl or spec.launch_pdl) and (launch.global_scratch_size or spec.global_scratch):
+        size = launch.global_scratch_size or spec.global_scratch
+        raise TilefishBuildError(
+            f"'{spec.stem}': the compiled kernel uses {size} bytes of global scratch per CTA "
+            "(for example from tl.make_tensor_descriptor), which cannot be combined with launch_pdl=True "
+            "(programmatic dependent launch overlaps with earlier kernels on the stream and cannot share the host's global scratch or plan workspace)"
+        )
     if launch.global_scratch_size != spec.global_scratch:
         if spec.global_scratch == 0:
             hint = f"declare global_scratch={launch.global_scratch_size} on the extern (bytes per CTA; device-side tensor descriptors write theirs there)"
@@ -656,6 +666,14 @@ def check_launch_attributes(spec: "CompileSpec", launch: LaunchAttributes) -> No
         raise TilefishBuildError(
             f"'{spec.stem}': Triton compiled a cluster of {tuple(launch.cluster_dims)} with num_ctas={launch.num_ctas}, but the declaration says "
             f"num_ctas={spec.num_ctas} (a program is a cluster of num_ctas CTAs along x)"
+        )
+    if launch.launch_pdl != spec.launch_pdl:
+        raise TilefishBuildError(
+            f"'{spec.stem}': the compiled kernel has launch_pdl={launch.launch_pdl}, but the declaration says launch_pdl={spec.launch_pdl}"
+        )
+    if launch.launch_pdl and cap is not None and cap < MIN_PDL_ARCH:
+        raise TilefishBuildError(
+            f"'{spec.stem}': programmatic dependent launch (launch_pdl=True) requires sm_{MIN_PDL_ARCH} or newer, got sm_{cap}"
         )
     blockers = launch.replay_blockers()
     if blockers:
@@ -1151,13 +1169,22 @@ def build(
     want_line_info = _source.resolve_line_info(line_info)
     inp = spec.ast_source_inputs()  # raises TilefishSpecError for a spec that is not verified
     check_implementation_arch(spec, cap)
+    opts: dict[str, Any] = {**inp.options, **dict(options or {})}
+    if (spec.launch_pdl or bool(opts.get("launch_pdl"))) and cap < MIN_PDL_ARCH:
+        raise TilefishBuildError(
+            f"'{spec.stem}': programmatic dependent launch (launch_pdl=True) requires sm_{MIN_PDL_ARCH} or newer, got sm_{cap}"
+        )
+    if (spec.launch_pdl or bool(opts.get("launch_pdl"))) and spec.global_scratch > 0:
+        raise TilefishBuildError(
+            f"'{spec.stem}': launch_pdl=True cannot be combined with global_scratch={spec.global_scratch}: "
+            "programmatic dependent launch overlaps with earlier kernels on the stream and cannot share the host's global scratch or plan workspace"
+        )
     triton = _import_triton()
     jit = fn if fn is not None else resolve_triton(spec.triton)
     _check_jit_function(jit, spec)
     _check_identity(jit, spec)  # before anything is built, so that no digest, key or binary is of a function the spec is not for
     _check_generated(jit, spec)
     _refuse_unidentified(triton, spec)
-    opts: dict[str, Any] = {**inp.options, **dict(options or {})}
     cuda_math = _generated_cuda_math(jit, spec, opts)
     from . import _cache
 
@@ -1196,7 +1223,7 @@ def build(
         if hit is not None:
             check_tf32(spec, cap, frontend.ops, hit.ptx, triton_version)  # an entry has its PTX only, which the build that stored it was judged by too
             check_contraction(spec, cap, hit.ptx, hit.cubin, opts, hit.sha256)  # (an entry a tilefish without the check stored, too)
-            check_launch_attributes(spec, hit.launch)  # the scratch and the cluster the declaration states, as for a compile
+            check_launch_attributes(spec, hit.launch, cap=cap)  # the scratch, cluster and PDL the declaration states, as for a compile
             checked = check_sass(spec, cap, hit.cubin, hit.ptx, hit.symbol, opts)  # the declaration's SASS assertions, on the binary the cache holds
             return _kept(dataclasses.replace(hit, cuda_math=cuda_math, sass_checked=checked))  # (read from the source and the libdevice here, not from the cache)
 
@@ -1253,7 +1280,7 @@ def build(
     check_threads(spec, ptx, symbol, int(md.num_warps))
     check_tensordesc_meta(spec, getattr(md, "tensordesc_meta", None))
     launch = _launch_attributes(md)
-    check_launch_attributes(spec, launch)
+    check_launch_attributes(spec, launch, cap=cap)
     asm = getattr(compiled, "asm", {})
     check_tf32(spec, cap, frontend.ops, ptx, triton_version, ttir=_text_or_none(asm.get("ttir")), ttgir=_text_or_none(asm.get("ttgir")))
     from hashlib import sha256

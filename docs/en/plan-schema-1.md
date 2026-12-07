@@ -469,9 +469,10 @@ whoever holds it, with no lock of the host: item 7 says what its event nodes ord
    - **Multi-plan shared arena**: when multiple plans share one arena via `share_arena([g1, g2, ...], ordering="stream")`, all of them must execute sequentially on that single stream and thread; nothing in the plans' own arena regions outlives a single plan execution (only returned caller outputs and declared `carried` buffers persist across plans).
    - **PDL across adjacent plans on a shared arena**: when an upstream kernel uses programmatic dependent launch (`launch_dependents`) and an adjacent downstream plan runs on the same `ordering="stream"` arena, the upstream kernel must not read or write any arena region that the downstream plan writes after `launch_dependents` (because PDL overlaps the upstream kernel's tail with the downstream plan's prologue, including `memset` or intermediate writes at shared offsets).
    - **Cleanup (`clear_caches`)**: before freeing any bound `ordering="stream"` arena, `clear_caches()` synchronizes its entire CUDA device (`torch.cuda.synchronize(device)`), so all in-flight GPU work on that device (including a per-thread default stream bound on another thread and replays on any stream) completes before the memory returns to torch's allocator.
-8. Not a plan's doing, but a reason a capture can fail: a binary that is not capturable by itself (both hosts refuse cooperative launches, PDL and profile scratch, so none
-   of those is in a plan; a kernel of clusters is captured with its cluster, and a global scratch is the arena's workspace, at the address the graph holds), and the
-   capture mode of the framework (torch's `global` mode refuses an unsafe call from another thread while it captures).
+8. Not a plan's doing, but a reason a capture can fail: a binary that is not capturable by itself (both hosts refuse cooperative launches and profile
+   scratch, so neither is in a plan; a kernel of clusters is captured with its cluster, a `launch_pdl=True` kernel on `sm_90+` is captured with a
+   programmatic dependency edge from an immediately preceding kernel node, and a global scratch is the arena's workspace, at the address the graph holds),
+   and the capture mode of the framework (torch's `global` mode refuses an unsafe call from another thread while it captures).
 
 ## 11. The Python API
 

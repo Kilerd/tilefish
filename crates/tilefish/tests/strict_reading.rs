@@ -398,12 +398,12 @@ fn a_manifest_that_drops_a_pointers_alignment_check_is_refused() {
 fn a_binary_that_needs_launch_attributes_a_plain_launch_does_not_set_up_is_refused_when_it_is_planned() {
     let copy = Copy::of("sm_103");
     let mut doc: serde_json::Value = serde_json::from_str(&copy.manifest_text()).unwrap();
-    doc["kernels"][0]["launch"]["launch_pdl"] = serde_json::Value::Bool(true);
+    doc["kernels"][0]["launch"]["cooperative"] = serde_json::Value::Bool(true);
     let stem = doc["kernels"][0]["stem"].as_str().unwrap().to_owned();
     copy.write_manifest(&serde_json::to_string_pretty(&doc).unwrap());
     let manifest = trust(&copy).expect("it reads: it is the launch that cannot be made");
     match manifest.plan(&stem, &[], Arch::sm(103)) {
-        Err(Error::Unsupported(message)) => assert!(message.contains("launch_pdl=True"), "{message}"),
+        Err(Error::Unsupported(message)) => assert!(message.contains("launch_cooperative_grid=True"), "{message}"),
         other => panic!("{other:?}"),
     }
 }
@@ -816,7 +816,6 @@ fn the_launch_attributes_are_read_strictly_and_each_one_a_plain_launch_cannot_se
         ),
         ("\"global_scratch_size\": 0".to_owned(), scratch("512"), "global_scratch_size=128 aligned to 512 bytes"),
         ("\"profile_scratch_size\": 0".to_owned(), "\"profile_scratch_size\": 8".to_owned(), "profile_scratch_size=8"),
-        ("\"launch_pdl\": false".to_owned(), "\"launch_pdl\": true".to_owned(), "launch_pdl=True"),
         (
             "\"cluster_dims\": [1, 1, 1]".to_owned(),
             "\"cluster_dims\": [2, 1, 1]".to_owned(),
@@ -839,10 +838,11 @@ fn the_launch_attributes_are_read_strictly_and_each_one_a_plain_launch_cannot_se
         let attrs = read(&text).unwrap();
         assert_eq!(attrs.blockers(), [want], "{to}");
     }
-    // what this host launches: a cluster of num_ctas CTAs (cuLaunchKernelEx), a global scratch aligned to a divisor of 256 bytes
+    // what this host launches: a cluster of num_ctas CTAs (cuLaunchKernelEx), programmatic dependent launch (sm_90+), and a global scratch aligned to a divisor of 256 bytes
     for (from, to) in [
         ("\"cluster_dims\": [1, 1, 1], \"num_ctas\": 1", "\"cluster_dims\": [2, 1, 1], \"num_ctas\": 2"),
         ("\"cluster_dims\": [1, 1, 1], \"num_ctas\": 1", "\"cluster_dims\": [2, 2, 2], \"num_ctas\": 8"),
+        ("\"launch_pdl\": false", "\"launch_pdl\": true"),
         ("\"global_scratch_size\": 0", r#""global_scratch_size": 256, "global_scratch_align": 128"#),
     ] {
         let attrs = read(&plain.replace("\n                    ", " ").replace(from, to)).unwrap();
@@ -850,14 +850,14 @@ fn the_launch_attributes_are_read_strictly_and_each_one_a_plain_launch_cannot_se
     }
     // several at once are all listed, in the order of the fields
     let many = plain
-        .replace("\"launch_pdl\": false", "\"launch_pdl\": true")
+        .replace("\"profile_scratch_size\": 0", "\"profile_scratch_size\": 8")
         .replace("\"cooperative\": false", "\"cooperative\": true")
         .replace("\"global_scratch_size\": 0", "\"global_scratch_size\": 1");
     assert_eq!(
         read(&many).unwrap().blockers(),
         [
             "global_scratch_size=1 of an alignment the manifest does not record (export it again)",
-            "launch_pdl=True",
+            "profile_scratch_size=8",
             "launch_cooperative_grid=True"
         ]
     );

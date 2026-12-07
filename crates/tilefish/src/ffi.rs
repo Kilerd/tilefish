@@ -272,26 +272,45 @@ enum Holder<'t> {
     Guard(#[allow(dead_code)] SyncOnDrop<'t>),
 }
 
-/// The `cuLaunchKernelEx` attributes of a launch of a kernel of clusters: the cluster's dimensions, and the spread scheduling policy Triton's own
-/// launcher asks for (`CU_CLUSTER_SCHEDULING_POLICY_SPREAD`).
-fn cluster_attributes(cluster: [u32; 3]) -> [sys::CUlaunchAttribute; 2] {
-    let mut dimension = sys::CUlaunchAttributeValue { pad: [0; 64] };
-    dimension.clusterDim =
-        sys::CUlaunchAttributeValue_union__bindgen_ty_1 { x: cluster[0], y: cluster[1], z: cluster[2] };
-    let mut policy = sys::CUlaunchAttributeValue { pad: [0; 64] };
-    policy.clusterSchedulingPolicyPreference = sys::CUclusterSchedulingPolicy::CU_CLUSTER_SCHEDULING_POLICY_SPREAD;
-    [
-        sys::CUlaunchAttribute {
+/// Build the `cuLaunchKernelEx` attribute array for an optional thread-block cluster and/or programmatic dependent launch.
+/// Returns `(attributes, num_attrs)` with `num_attrs <= 3`.
+fn launch_attributes(cluster: Option<[u32; 3]>, launch_pdl: bool) -> ([sys::CUlaunchAttribute; 3], u32) {
+    let empty = || sys::CUlaunchAttribute {
+        id: sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_IGNORE,
+        pad: [0; 4],
+        value: sys::CUlaunchAttributeValue { pad: [0; 64] },
+    };
+    let mut attrs = [empty(), empty(), empty()];
+    let mut count = 0usize;
+    if let Some(cluster) = cluster {
+        let mut dimension = sys::CUlaunchAttributeValue { pad: [0; 64] };
+        dimension.clusterDim =
+            sys::CUlaunchAttributeValue_union__bindgen_ty_1 { x: cluster[0], y: cluster[1], z: cluster[2] };
+        let mut policy = sys::CUlaunchAttributeValue { pad: [0; 64] };
+        policy.clusterSchedulingPolicyPreference = sys::CUclusterSchedulingPolicy::CU_CLUSTER_SCHEDULING_POLICY_SPREAD;
+        attrs[count] = sys::CUlaunchAttribute {
             id: sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
             pad: [0; 4],
             value: dimension,
-        },
-        sys::CUlaunchAttribute {
+        };
+        attrs[count + 1] = sys::CUlaunchAttribute {
             id: sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE,
             pad: [0; 4],
             value: policy,
-        },
-    ]
+        };
+        count += 2;
+    }
+    if launch_pdl {
+        let mut pdl = sys::CUlaunchAttributeValue { pad: [0; 64] };
+        pdl.programmaticStreamSerializationAllowed = 1;
+        attrs[count] = sys::CUlaunchAttribute {
+            id: sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+            pad: [0; 4],
+            value: pdl,
+        };
+        count += 1;
+    }
+    (attrs, count as u32)
 }
 
 /// Launch `function` on the raw `stream` with the `kernelParams` of `prepared` (each slot pointing at its value, the slot of a TMA descriptor at
@@ -333,11 +352,11 @@ pub(crate) unsafe fn launch_prepared(
         params[p.slot] = p.bytes.as_slice().as_ptr().cast_mut().cast::<c_void>();
     }
     let grid = prepared.grid;
-    match prepared.cluster {
+    if prepared.cluster.is_none() && !prepared.launch_pdl {
         // SAFETY: `params[..count]` point at the live slots copied from `prepared` (and the maps' bytes, and the bytes `prepared` passes by value,
         // borrowed for the call), which the driver reads before it returns, in the order of the manifest's ABI; the rest is the contract of
         // this function.
-        None => unsafe {
+        unsafe {
             result::launch_kernel(
                 function,
                 (grid[0], grid[1], grid[2]),
@@ -347,28 +366,27 @@ pub(crate) unsafe fn launch_prepared(
                 &mut params[..count],
             )
         }
-        .map_err(Error::driver("cuLaunchKernel")),
-        Some(cluster) => {
-            let mut attributes = cluster_attributes(cluster);
-            let config = sys::CUlaunchConfig {
-                gridDimX: grid[0],
-                gridDimY: grid[1],
-                gridDimZ: grid[2],
-                blockDimX: block[0],
-                blockDimY: block[1],
-                blockDimZ: block[2],
-                sharedMemBytes: shared,
-                hStream: stream,
-                attrs: attributes.as_mut_ptr(),
-                numAttrs: attributes.len() as u32,
-            };
-            // SAFETY: as above, and `config` and its two attributes are live locals the driver reads before it returns (the grid is a whole number
-            // of clusters: `Plan::prepare` made it the programs times the cluster); `cuLaunchKernelEx` is in every driver this crate runs on (12.0
-            // and newer).
-            unsafe { sys::cuLaunchKernelEx(&config, function, params.as_mut_ptr(), std::ptr::null_mut()) }
-                .result()
-                .map_err(Error::driver("cuLaunchKernelEx"))
-        }
+        .map_err(Error::driver("cuLaunchKernel"))
+    } else {
+        let (mut attributes, num_attrs) = launch_attributes(prepared.cluster, prepared.launch_pdl);
+        let config = sys::CUlaunchConfig {
+            gridDimX: grid[0],
+            gridDimY: grid[1],
+            gridDimZ: grid[2],
+            blockDimX: block[0],
+            blockDimY: block[1],
+            blockDimZ: block[2],
+            sharedMemBytes: shared,
+            hStream: stream,
+            attrs: attributes.as_mut_ptr(),
+            numAttrs: num_attrs,
+        };
+        // SAFETY: as above, and `config` and its `num_attrs` (1..=3) attributes are live locals the driver reads before it returns (when
+        // `cluster.is_some()`, `Plan::prepare` made the grid the programs times the cluster; when `launch_pdl`, the manifest and device were
+        // checked for sm_90+); `cuLaunchKernelEx` is in every driver this crate runs on (12.0 and newer).
+        unsafe { sys::cuLaunchKernelEx(&config, function, params.as_mut_ptr(), std::ptr::null_mut()) }
+            .result()
+            .map_err(Error::driver("cuLaunchKernelEx"))
     }
 }
 
@@ -401,7 +419,7 @@ pub(crate) fn enqueue(
     if prepared.maps.iter().any(|m| m.bytes.is_none()) {
         return Err(Error::Launch("a tensor map of the launch was not encoded".to_owned()));
     }
-    if cuda_function.is_none() || prepared.cluster.is_some() || !prepared.passed.is_empty() {
+    if cuda_function.is_none() || prepared.cluster.is_some() || prepared.launch_pdl || !prepared.passed.is_empty() {
         return ordered(stream, tensors, |tensors, want_end| {
             // cudarc's tracking of every slice through its guards (the wait for its earlier uses now, the record of this use when the guard is
             // dropped, after the launch), as `enqueue_gemm` does: used for `CUlibrary`-backed kernels (whose `CUfunction` is resolved via

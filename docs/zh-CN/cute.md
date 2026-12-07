@@ -46,9 +46,9 @@ c = tilefish.run(gemm, a, b)  # a @ b.T, compiled by the DSL and launched by til
 `export`、`jit` 和 plan 的导出都**在对应架构的设备上**构建 CuTe DSL kernel（它的启动要在那里被 capture（捕获），所以交叉构建会被拒绝；cuBLASLt 的 pin 也是按设备的）：
 
 1. **编译。** `cute.compile(host, *cute_args(tensors), stream, options="--keep-cubin --keep-ptx --dump-dir=<a temporary directory> <cute_options>")`（它不读取 DSL 的任何缓存，保留下来的 PTX 和 cubin 放进一个私有目录，而不是工作目录）：Python 到 MLIR，用 DSL 自带的 NVVM 把 MLIR 编译成 PTX，再用它自带的 `ptxas` 把 PTX 编译成 cubin，目标是设备的架构（`sm_103a`）。host 函数必须恰好编译出一个 kernel。cubin 和 PTX 都会保留；cubin 的 ELF 头必须属于该架构，并且包含该 kernel 的代码节。
-2. **capture 启动，三次。** 在一个正被 capture 进 CUDA graph 的 stream 上调用编译后的 host 函数，因此 kernel 并不会运行；每次调用时每个张量都位于不同的地址。graph（计算图）必须恰好包含一个操作，即编译后 kernel 的一个 kernel 节点；tilefish 从中读取 grid、block、动态共享内存、cluster 及其调度策略、启动属性，以及每个 kernel 参数的字节（按 `cuFuncGetParamInfo` 给出的大小，必须与 PTX 入口函数的一致）。
+2. **capture 启动，三次。** 在一个正被 capture 进 CUDA graph 的 stream 上调用编译后的 host 函数（前置一个极简哨兵 kernel，以便通过 `cuGraphGetEdges_v2` 检测 `use_pdl=True` 产生的 `CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC` 边），因此 kernel 并不会运行；每次调用时每个张量都位于不同的地址。host 函数必须恰好入队一个操作，即编译后 kernel 的一个 kernel 节点；tilefish 从中读取 grid、block、动态共享内存、cluster 及其调度策略、是否启用 programmatic dependent launch，以及每个 kernel 参数的字节（按 `cuFuncGetParamInfo` 给出的大小，必须与 PTX 入口函数的一致）。
 3. **构造 ABI**（`classify_params`）。kernel 读取的参数字节，就是它的 PTX 加载的那些字节（常量偏移处的 `ld.param`：`ld.param.v2.b8 {%rs2, %rs3}, [k_param_4+8]` 读取第 8 和第 9 字节）；如果代码以其他方式取参数的地址，则是整个参数（TMA 描述符，`cp.async.bulk.tensor` 通过其地址读取它）。kernel 读取的每个字节要么在三次 capture 中都相同，要么是算子某个张量的地址（一个对齐的 8 字节字，被整体读取，并在每次 capture 中都等于该张量的地址）。于是一个参数是 `pointer`（8 字节，一个张量的地址）、`tensormap`（128 字节、按 64 对齐，第一个字是一个张量的地址：DSL 的 host 代码为静态形状编码出的 TMA 描述符；其第 64 到 127 字节那段代码不写，因此不记录，并以零传入），或 `bytes`（常量：静态布局、空结构体、为该 bucket 编译的值、持久化 tile 调度器的快速除数）。kernel 不读取的字节（结构体的填充，host 函数让它保持在其栈上原来的样子）不参与比较，并以零传入，因此重新构建会写出同样的 manifest。其他任何情况都会被拒绝，并说明是什么情况：会变化但不是地址的字节（host 函数分配的指针、动态形状）、结构体内部的地址、出现在两个参数中或没有出现在任何参数中的张量、顺序与桩函数不同的张量。
-4. **检查启动。** 当 PTX 入口函数有 `.reqntid` 和 `.reqnctapercluster` 时，block 必须等于前者，cluster 必须等于后者；cluster 最多 8 个 CTA（线程块），调度策略为 spread（或默认），没有 programmatic dependent launch 或 cooperative launch，block 构成的 grid 必须是整数个 cluster（条目的 grid 以 cluster 计数，见 schema（模式）第 4.5 节），除动态共享内存大小外没有任何函数属性。
+4. **检查启动。** 当 PTX 入口函数有 `.reqntid` 和 `.reqnctapercluster` 时，block 必须等于前者，cluster 必须等于后者；cluster 最多 8 个 CTA（线程块），调度策略为 spread（或默认），支持 programmatic dependent launch（`use_pdl=True`，仅限 `sm_90+`，记录在 `launch.launch_pdl`），没有 cooperative launch，block 构成的 grid 必须是整数个 cluster（条目的 grid 以 cluster 计数，见 schema（模式）第 4.5 节），除动态共享内存大小外没有任何函数属性。
 5. **SASS 断言**（`sass=tilefish.sass(...)`）与预构建二进制文件一样，在 cubin 及其 PTX 上判定（`docs/zh-CN/explain.md`）；带 trace（追踪记录）的导出（`trace=True`）会保留 DSL 生成的 PTX 和 SASS（`trace/<stem>.<arch>/ptx.ptx`、`sass.txt`）。probe（探针）不可用（编译 kernel 的是 DSL，而不是 Triton）。
 
 在 sm_103 上用 nvidia-cutlass-dsl 4.8.1 实测（cu12 库：CUDA 13.4 的 NVVM，`ptxas` 12.9.83）：示例中的 tcgen05 GEMM 每个 bucket 编译约 0.25 秒，逐元素 kernel 更快。非持久化 GEMM 的 ABI 是一个 64 字节的常量和三个 TMA 描述符（A、B 和 C 的 TMA 存储），cluster 为 2 个 CTA，动态共享内存为 213 248 字节；持久化 GEMM 另外加上其 tile 调度器的四个快速除数（12 字节的结构体，最后 2 字节是 kernel 不读取的填充），它的 grid 是设备能同时运行的 cluster 数。
@@ -65,7 +65,7 @@ c = tilefish.run(gemm, a, b)  # a @ b.T, compiled by the DSL and launched by til
 
 ## 3. host 启动什么
 
-该条目是一个 `binary` 条目（`binary.source` 为 `"cute"`），所以每个 host 都把它当作预构建 cubin 启动：参数恰好是它自己的参数，没有 scratch 槽；有 cluster 时用 `cuLaunchKernelEx` 带上 cluster 启动；超过 48 KiB 时设置动态共享内存属性：
+该条目是一个 `binary` 条目（`binary.source` 为 `"cute"`），所以每个 host 都把它当作预构建 cubin 启动：参数恰好是它自己的参数，没有 scratch 槽；有 cluster 和/或 programmatic dependent launch（`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`）时用 `cuLaunchKernelEx` 带上对应属性启动；超过 48 KiB 时设置动态共享内存属性：
 
 * `pointer` 是张量的地址；
 * `tensormap` 是它的模板，在第 0 到 7 字节填入张量的地址（小端 `u64`），按值传递（地址必须 16 字节对齐，由该张量的 `pointer_alignment` 前置条件检查，并且小于 2^57）；

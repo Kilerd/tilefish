@@ -219,7 +219,7 @@ def test_write_cubin(tmp_path):
         (LaunchAttributes(64, 0, False, (1, 1, 1), 1, False), "global_scratch_size=64 of an alignment the manifest does not record"),
         (LaunchAttributes(64, 0, False, (1, 1, 1), 1, False, 512), "global_scratch_size=64 aligned to 512 bytes"),
         (LaunchAttributes(0, 8, False, (1, 1, 1), 1, False), "profile_scratch_size=8"),
-        (LaunchAttributes(0, 0, True, (1, 1, 1), 1, False), "launch_pdl=True"),
+        (LaunchAttributes(256, 0, True, (1, 1, 1), 1, False, 128), "launch_pdl=True with global_scratch_size=256"),
         (LaunchAttributes(0, 0, False, (4, 1, 1), 2, False), "cluster_dims=(4, 1, 1)"),
         (LaunchAttributes(0, 0, False, (1, 1, 1), 2, False), "num_ctas=2"),
         (LaunchAttributes(0, 0, False, (16, 1, 1), 16, False), "num_ctas=16"),
@@ -239,7 +239,7 @@ def test_replay_names_every_blocker_at_once():
     assert len(launch.replay_blockers()) == 5
     with pytest.raises(TilefishRuntimeError) as e:
         _cuda.refuse_unsupported(fake_build(spec, launch=launch))
-    for text in ("global_scratch_size=16", "profile_scratch_size=8", "launch_pdl", "cluster", "cooperative"):
+    for text in ("global_scratch_size=16", "profile_scratch_size=8", "launch_pdl=True", "cluster", "cooperative"):
         assert text in str(e.value)
 
 
@@ -250,10 +250,12 @@ def test_a_plain_binary_is_accepted():
 
 
 def test_a_cluster_of_num_ctas_and_an_aligned_global_scratch_are_launched():
-    # a cluster of num_ctas CTAs (cuLaunchKernelEx) and a global scratch whose alignment divides the 256 bytes every scratch a host gives starts on
+    # a cluster of num_ctas CTAs (cuLaunchKernelEx), programmatic dependent launch (sm_90+), and a global scratch whose alignment divides 256 bytes
     for launch in (
         LaunchAttributes(0, 0, False, (2, 1, 1), 2, False),
         LaunchAttributes(0, 0, False, (2, 2, 2), 8, False),
+        LaunchAttributes(0, 0, True, (1, 1, 1), 1, False),
+        LaunchAttributes(0, 0, True, (2, 1, 1), 2, False),
         LaunchAttributes(256, 0, False, (1, 1, 1), 1, False, 128),
         LaunchAttributes(128, 0, False, (4, 1, 1), 4, False, 256),
     ):
