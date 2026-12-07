@@ -88,6 +88,7 @@ from ._build import check_launch_config
 from ._launch import (
     TORCH_DTYPE_NAMES,
     _logical_shape_for_param,
+    bind_bound_arguments,
     bind_call,
     bind_infos,
     check_dim_constraints,
@@ -100,19 +101,57 @@ from ._launch import (
 from .decorators import ExternOp, GraphOp, KernelOp, LibraryOp
 from .dims import DimExpr
 from .signature import MISSING
-from .errors import TilefishManifestError, TilefishOrderWarning, TilefishPreconditionError, TilefishRuntimeError
+from .errors import TilefishManifestError, TilefishOrderWarning, TilefishPreconditionError, TilefishRuntimeError, TilefishTypeError
 from ._plan import PLAN_NAME, Bound, Plan, plan as make_plan
 from .trace import Value
 
 _lock = threading.Lock()
 _arena_lock = threading.Lock()
 _loaded: "dict[tuple, tuple[tuple, Plan, PlanRunner]]" = {}  # (directory, graph) -> (stamp of its files, loaded plan, its runner), until a file in it changes
+_pinned_loaded: "dict[tuple[str, int, str, bool], tuple[Plan, PlanRunner]]" = {}  # (path, id(graph), pin, instrumented) -> verified (plan, runner), skips directory stat on hit
 _runners: "weakref.WeakSet[PlanRunner]" = weakref.WeakSet()  # every runner alive, so that clear_caches can reset them (a runner is kept by its plan or by _loaded, never by a global)
 _torch_backend: "list[TorchBackend]" = []
 _epoch = [0]  # how many times clear_caches has run: a CapturedPlan is replayed only in the epoch it was captured in (its binaries are unloaded after)
 _host_clock = time.perf_counter  # tilefish.profile_plan(method="events"): the host's time to enqueue the steps (a test gives its own clock)
 _HOLD_TRIES = 12  # ... and how often a run is made again with a longer spin before it gives up
 _HOLD_MAX_US = 2e6  # (a spin of more than 2 s: the host cannot keep up with the device, or the driver's queue is full)
+
+
+class _SharedGuard:
+    """Lightweight context manager for :meth:`_Gate.shared` (avoids per-call generator overhead)."""
+
+    __slots__ = ("_gate", "_reentrant", "_prev_depth")
+
+    def __init__(self, gate: "_Gate") -> None:
+        self._gate = gate
+        self._reentrant = False
+        self._prev_depth = 0
+
+    def __enter__(self) -> None:
+        gate = self._gate
+        local = gate._local
+        depth = getattr(local, "depth", 0)
+        if depth or (gate._owner is not None and gate._owner == threading.get_ident()):
+            self._reentrant = True
+            self._prev_depth = depth
+            local.depth = depth + 1
+            return
+        with gate._cond:
+            while gate._owner is not None or gate._waiting:
+                gate._cond.wait()
+            gate._shared += 1
+        local.depth = 1
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        gate = self._gate
+        if self._reentrant:
+            gate._local.depth = self._prev_depth
+            return
+        gate._local.depth = 0
+        with gate._cond:
+            gate._shared -= 1
+            if not gate._shared:
+                gate._cond.notify_all()
 
 
 class _Gate:
@@ -131,30 +170,8 @@ class _Gate:
         self._owner: "int | None" = None  # the thread that holds it exclusive
         self._local = threading.local()
 
-    @contextlib.contextmanager
-    def shared(self) -> Any:
-        me = threading.get_ident()
-        depth = getattr(self._local, "depth", 0)
-        if depth or self._owner == me:  # this thread holds it already (shared, or exclusive)
-            self._local.depth = depth + 1
-            try:
-                yield
-            finally:
-                self._local.depth = depth
-            return
-        with self._cond:
-            while self._owner is not None or self._waiting:
-                self._cond.wait()
-            self._shared += 1
-        self._local.depth = 1
-        try:
-            yield
-        finally:
-            self._local.depth = 0
-            with self._cond:
-                self._shared -= 1
-                if not self._shared:
-                    self._cond.notify_all()
+    def shared(self) -> _SharedGuard:
+        return _SharedGuard(self)
 
     @contextlib.contextmanager
     def exclusive(self) -> Any:
@@ -215,6 +232,7 @@ def clear_caches() -> None:
     with _gate.exclusive():
         with _lock:
             _loaded.clear()
+            _pinned_loaded.clear()
             runners = list(_runners)
             backends = list(_torch_backend)
             _epoch[0] += 1
@@ -386,6 +404,36 @@ class Backend:
 class TorchBackend(Backend):
     def __init__(self) -> None:
         self.torch = runtime._torch()
+        c_mod = getattr(self.torch, "_C", None)
+        self._get_raw_stream = getattr(c_mod, "_cuda_getCurrentRawStream", None)
+        self._get_device = getattr(c_mod, "_cuda_getDevice", None)
+        self._cuda_mod: Any = None
+        self._stream_is_capturing_fn: Any = None
+        self._dtype_cache: "dict[str, Any]" = {}
+        self._dev_str_cache: "dict[int, str]" = {}
+        self._thread_local = threading.local()
+
+    def _ensure_thread_context(self, index: int) -> None:
+        """Ensure the calling thread has CUDA's primary context bound for ``index`` (runs once per thread/device)."""
+        local = self._thread_local
+        if getattr(local, "device", None) != index:
+            with self.torch.cuda.device(index):
+                self.torch.cuda.is_current_stream_capturing()
+            local.device = index
+
+    def _cuda_module(self) -> Any:
+        mod = self._cuda_mod
+        if mod is None:
+            from . import _cuda
+
+            mod = self._cuda_mod = _cuda
+        return mod
+
+    def _dev_str(self, index: int) -> str:
+        s = self._dev_str_cache.get(index)
+        if s is None:
+            s = self._dev_str_cache[index] = f"cuda:{index}"
+        return s
 
     def device_index(self, device: Any) -> int:
         if isinstance(device, int) and not isinstance(device, bool):
@@ -393,12 +441,31 @@ class TorchBackend(Backend):
         return runtime._device_index(self.torch, str(device))
 
     def current_device(self) -> int:
+        fn = self._get_device
+        if fn is not None:
+            return int(fn())
         return int(self.torch.cuda.current_device())
 
     def capability(self, index: int) -> int:
         return runtime._capability(self.torch, index)
 
+    def capturing_stream(self, stream: int, index: int) -> bool:
+        if stream == 0:
+            return False
+        fn = self._stream_is_capturing_fn
+        if fn is None:
+            from . import _native
+
+            fn = self._stream_is_capturing_fn = getattr(_native, "stream_is_capturing", False)
+        if fn:
+            return bool(fn(stream))
+        with self.torch.cuda.device(index):
+            return bool(self.torch.cuda.is_current_stream_capturing())
+
     def capturing(self, index: int) -> bool:
+        self._ensure_thread_context(index)
+        if self._get_raw_stream is not None:
+            return self.capturing_stream(int(self._get_raw_stream(index)), index)
         with self.torch.cuda.device(index):  # the current stream of that device
             return bool(self.torch.cuda.is_current_stream_capturing())
 
@@ -406,27 +473,25 @@ class TorchBackend(Backend):
         return self.torch.cuda.device(index)
 
     def stream(self, index: int) -> int:
+        fn = self._get_raw_stream
+        if fn is not None:
+            return int(fn(index))
         return int(self.torch.cuda.current_stream(index).cuda_stream)
 
     def alloc_arena(self, nbytes: int, index: int) -> "tuple[Any, int]":
-        t = self.torch.empty(nbytes, dtype=self.torch.uint8, device=f"cuda:{index}")
+        t = self.torch.empty(nbytes, dtype=self.torch.uint8, device=self._dev_str(index))
         return t, int(t.data_ptr())
 
     def new_event(self, index: int) -> Any:
-        from . import _cuda
-
+        _cuda = self._cuda_module()
         with self.torch.cuda.device(index):
             return _cuda.new_event()
 
     def wait_event(self, event: Any, stream: int, capturing: bool) -> None:
-        from . import _cuda
-
-        _cuda.wait_event(stream, event, external=capturing)
+        self._cuda_module().wait_event(stream, event, external=capturing)
 
     def record_event(self, event: Any, stream: int, capturing: bool) -> None:
-        from . import _cuda
-
-        _cuda.record_event(stream, event, external=capturing)
+        self._cuda_module().record_event(stream, event, external=capturing)
 
     def synchronize_event(self, event: Any, index: int) -> None:
         from . import _cuda
@@ -501,10 +566,13 @@ class TorchBackend(Backend):
         graph.replay()  # on torch's current stream, which is `stream` (the caller made it current)
 
     def empty(self, shape: "Sequence[int]", dtype: str, index: int) -> Any:
-        return self.torch.empty(tuple(shape), dtype=getattr(self.torch, TORCH_DTYPE_NAMES[dtype].split(".")[1]), device=f"cuda:{index}")
+        return self.torch.empty(tuple(shape), dtype=self._dtype(dtype), device=self._dev_str(index))
 
     def _dtype(self, dtype: str) -> Any:
-        return getattr(self.torch, TORCH_DTYPE_NAMES[dtype].split(".")[1])
+        cached = self._dtype_cache.get(dtype)
+        if cached is None:
+            cached = self._dtype_cache[dtype] = getattr(self.torch, TORCH_DTYPE_NAMES[dtype].split(".")[1])
+        return cached
 
     def devscalar_tensor(self, value: "int | float", dtype: str) -> Any:
         return self.torch.tensor(value, dtype=self._dtype(dtype))
@@ -992,6 +1060,9 @@ class PlanRunner:
         self._rts: "dict[tuple, _BucketRT]" = {}
         self._entry_cache: "dict[tuple[Any, ...], Any]" = {}
         self._capture_streams: "dict[int, Any]" = {}
+        self._executors: "dict[tuple[int, Any], Any]" = {}
+        self._native_out_cache: "dict[tuple[int, tuple[tuple[int, ...], ...]], tuple[tuple[tuple[int, ...], Any], ...]]" = {}
+        self._bucket_out_shapes: "dict[int, tuple[tuple[int, ...], ...]]" = {}
         self._lock = threading.RLock()
         self.has_library = any(s["kind"] == "library" for s in self._doc["buckets"][0]["steps"])
         self.shared = arena is not None  # the arena is a SharedArena's (other plans run on it too)
@@ -1012,7 +1083,51 @@ class PlanRunner:
         # what a call takes: the parameters but the carried ones, which the arena holds
         self._call_signature = sig.call_signature.replace(parameters=[q for q in sig.call_signature.parameters.values() if q.name not in carried])
         self._carried_uses = carried_uses(plan)
+        # precomputed metadata for the single-FFI-call NativePlanExecutor fast path
+        self._bucket_index_by_key: "dict[tuple[tuple[str, int], ...], int]" = {
+            tuple(sorted(b["values"].items())): i for i, b in enumerate(self._doc["buckets"])
+        }
+        self._native_param_names: "tuple[str, ...]" = tuple(b["name"] for b in self._doc["buffers"] if b["role"] in ("input", "weight", "inout"))
+        self._native_output_names: "tuple[str, ...]" = tuple(self._doc["outputs"])
+        self._native_output_dtypes: "tuple[str, ...]" = tuple(self._buffers[n]["dtype"] for n in self._native_output_names)
+        self._native_devscalar_names: "tuple[str, ...]" = tuple(b["name"] for b in self._doc["buffers"] if b["role"] == "devscalar")
+        self._native_devscalar_dtypes: "tuple[str, ...]" = tuple(b["dtype"] for b in self._doc["buffers"] if b["role"] == "devscalar")
+        self._native_ds_needs_host_tensor: "tuple[bool, ...]" = tuple(dt not in ("i32", "i64", "u8", "f32") for dt in self._native_devscalar_dtypes)
+        self._any_ds_needs_host_tensor = any(self._native_ds_needs_host_tensor)
+        self._n_outputs = len(self._native_output_names)
+        call_names = tuple(self._call_signature.parameters)
+        self._call_param_name_set: "frozenset[str]" = frozenset(call_names)
+        self._n_call_params = len(call_names)
+        pos_of = {n: i for i, n in enumerate(call_names)}
+        has_consts = any(p.kind == "const" for p in sig.params)
+        self._native_eligible_static = (
+            not has_consts
+            and not self.plan.carried
+            and not self._pruned
+            and not self.instrumented
+            and len(self._native_param_names) > 0
+            and all(n in pos_of for n in self._native_param_names)
+            and all(n in pos_of for n in self._native_devscalar_names)
+        )
+        self._param_pos: "tuple[int, ...]" = tuple(pos_of[n] for n in self._native_param_names) if self._native_eligible_static else ()
+        self._ds_pos: "tuple[int, ...]" = tuple(pos_of[n] for n in self._native_devscalar_names) if self._native_eligible_static else ()
+        self._direct_pos_params = (
+            self._native_eligible_static
+            and not self._ds_pos
+            and self._param_pos == tuple(range(self._n_call_params))
+        )
         _runners.add(self)
+
+    def __call__(
+        self,
+        *args: Any,
+        outputs: Any = None,
+        taps: Any = None,
+        probes: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Run this prepared plan on ``args`` and ``kwargs`` (reusable callable handle returned by :func:`prepare`)."""
+        return self.run(args, kwargs, outputs, taps, probes)
 
     @property
     def backend(self) -> Backend:
@@ -1033,12 +1148,19 @@ class PlanRunner:
         if be.capturing(index):
             raise TilefishRuntimeError("a plan cannot be prepared while a CUDA graph is being captured: its arena, binaries and handles are made outside the capture")
         selected = [dict(values) for values in (buckets if buckets is not None else self.plan.buckets())]
+        partition = _cuda.current_partition()
         with _gate.shared(), self._lock, _ir.frontend_scope():  # (the frontend runs once per distinct kernel input, not once per bucket)
             self._arena(index)
-            _preloaded = self._preload_library_entries(selected, index, _cuda.current_partition())
+            _preloaded = self._preload_library_entries(selected, index, partition)
             for values in selected:
                 self._bucket(values, index)
             be.warm(index, self.has_library)
+            if self._can_run_native():
+                ex = self._get_executor(index, partition)
+                for values in selected:
+                    bi = self._bucket_index_by_key.get(tuple(sorted(values.items())))
+                    if bi is not None:
+                        ex.prepare_bucket(bi)
             del _preloaded
 
     def _reset(self) -> None:
@@ -1047,6 +1169,44 @@ class PlanRunner:
             self._rts.clear()
             self._entry_cache.clear()
             self._capture_streams.clear()
+            self._executors.clear()
+            self._native_out_cache.clear()
+
+    def _can_run_native(self) -> bool:
+        return (
+            self._native_eligible_static
+            and isinstance(self.provider, ReplayProvider)
+            and isinstance(self.backend, TorchBackend)
+            and self.plan.native_plan() is not None
+        )
+
+    def _get_executor(self, index: int, partition: Any) -> Any:
+        key = (index, partition)
+        ex = self._executors.get(key)
+        if ex is not None:
+            return ex
+        with self._lock:
+            ex = self._executors.get(key)
+            if ex is None:
+                from . import _native, _native_runtime
+
+                lp = self.plan.native_plan()
+                assert lp is not None
+                if partition is not None:
+                    lp = lp.with_sm_partition(int(partition))
+                ctx = _native_runtime.context_for(index)
+                ex = _native.NativePlanExecutor(lp, ctx, None, self.shared)
+                self._executors[key] = ex
+        return ex
+
+    def _out_shapes_for(self, bucket_idx: int) -> "tuple[tuple[int, ...], ...]":
+        cached = self._bucket_out_shapes.get(bucket_idx)
+        if cached is not None:
+            return cached
+        shapes = _plan.buffer_shapes(self._doc, self._doc["buckets"][bucket_idx]["values"])
+        out_shapes = tuple(shapes[n][1] for n in self._native_output_names)
+        self._bucket_out_shapes[bucket_idx] = out_shapes
+        return out_shapes
 
     def _capture_stream(self, index: int, stream: Any) -> Any:
         """Return ``stream`` when supplied, else a reusable per-device non-default capture stream (called under the arena's lock)."""
@@ -1314,6 +1474,214 @@ class PlanRunner:
         *,
         _prebound_weights: "_PreboundWeights | None" = None,
     ) -> Any:
+        if taps is None and probes is None and self._can_run_native():
+            return self._run_native(args, kwargs, outputs, _prebound_weights)
+        return self._run_python(args, kwargs, outputs, taps, probes, _prebound_weights=_prebound_weights)
+
+    def _extract_native_args(
+        self,
+        args: "tuple[Any, ...]",
+        kwargs: "dict[str, Any]",
+        prebound: "_PreboundWeights | None",
+    ) -> "tuple[tuple[Any, ...], tuple[Any, ...] | None] | None":
+        if prebound is None and not kwargs and len(args) == self._n_call_params:
+            if self._direct_pos_params:
+                return args, None
+            param_tensors = tuple(args[i] for i in self._param_pos)
+            ds_vals = tuple(args[i] for i in self._ds_pos) if self._ds_pos else None
+        elif prebound is not None:
+            if args or not set(kwargs).issubset(self._call_param_name_set):
+                return None
+            merged = {**prebound.tensors, **kwargs}
+            if len(merged) != self._n_call_params:
+                return None
+            param_tensors = tuple(merged[n] for n in self._native_param_names)
+            ds_vals = tuple(merged[n] for n in self._native_devscalar_names) if self._native_devscalar_names else None
+        else:
+            try:
+                bound = self._call_signature.bind(*args, **kwargs)
+            except TypeError as e:
+                graph = self.plan.graph
+                raise TilefishPreconditionError(f"{graph.name}: {e}; signature {graph.signature}", kind="shape") from None
+            bound.apply_defaults()
+            arguments = bound.arguments
+            param_tensors = tuple(arguments[n] for n in self._native_param_names)
+            ds_vals = tuple(arguments[n] for n in self._native_devscalar_names) if self._native_devscalar_names else None
+
+        if ds_vals is not None and self._any_ds_needs_host_tensor:
+            be = self.backend
+            converted = list(ds_vals)
+            for i, (needs_t, dt) in enumerate(zip(self._native_ds_needs_host_tensor, self._native_devscalar_dtypes)):
+                if needs_t and isinstance(converted[i], (int, float)) and not isinstance(converted[i], bool):
+                    converted[i] = be.devscalar_tensor(converted[i], dt)
+            ds_vals = tuple(converted)
+        return param_tensors, ds_vals
+
+    def _run_native(
+        self,
+        args: "tuple[Any, ...]",
+        kwargs: "dict[str, Any]",
+        outputs: Any,
+        prebound: "_PreboundWeights | None",
+    ) -> Any:
+        extracted = self._extract_native_args(args, kwargs, prebound)
+        if extracted is None:
+            return self._run_python(args, kwargs, outputs, None, None, _prebound_weights=prebound)
+        param_tensors, ds_vals = extracted
+        t0 = param_tensors[0]
+        try:
+            if not t0.is_cuda:
+                return self._run_python(args, kwargs, outputs, None, None, _prebound_weights=prebound)
+            index = int(t0.get_device())
+        except AttributeError:
+            return self._run_python(args, kwargs, outputs, None, None, _prebound_weights=prebound)
+
+        be = self.backend
+        assert isinstance(be, TorchBackend)
+        torch = be.torch
+        cuda_mod = be._cuda_module()
+
+        with _gate.shared():
+            be._ensure_thread_context(index)
+            stream = be.stream(index)
+            capturing = be.capturing_stream(stream, index)
+            partition = cuda_mod.current_partition()
+            arena = self.arena_of(index)
+            ex = self._executors.get((index, partition))
+            if capturing and (arena is None or ex is None):
+                need_fallback = True
+            else:
+                need_fallback = False
+                if arena is None:
+                    arena = self._arena(index)
+                if ex is None:
+                    ex = self._get_executor(index, partition)
+
+                if outputs is None:
+                    try:
+                        shape_key = (index, tuple(tuple(t.shape) for t in param_tensors))
+                    except AttributeError:
+                        need_fallback = True
+                        out_tensors: "tuple[Any, ...]" = ()
+                    else:
+                        specs = self._native_out_cache.get(shape_key)
+                        if specs is None:
+                            bi = ex.match_bucket(param_tensors)
+                            specs = tuple((sh, be._dtype(dt)) for sh, dt in zip(self._out_shapes_for(bi), self._native_output_dtypes))
+                            if len(self._native_out_cache) < 1024:
+                                self._native_out_cache[shape_key] = specs
+                        dev_str = be._dev_str(index)
+                        out_tensors = tuple(torch.empty(sh, dtype=dt, device=dev_str) for sh, dt in specs)
+                elif self._n_outputs == 1 and not isinstance(outputs, (tuple, list, Mapping)):
+                    out_tensors = (outputs,)
+                elif isinstance(outputs, (tuple, list)):
+                    if len(outputs) != self._n_outputs:
+                        raise TilefishPreconditionError(
+                            f"outputs= must give the {self._n_outputs} returned value(s) of graph '{self.plan.name}' "
+                            f"({', '.join(self._native_output_names)}), got {len(outputs)}",
+                            kind="shape",
+                        )
+                    out_tensors = tuple(outputs)
+                else:
+                    given = self._given_outputs(outputs, self._native_output_names)
+                    out_tensors = () if given is None else tuple(given)
+
+                if not need_fallback:
+                    externals = (*param_tensors, *out_tensors)
+                    need_scope = be.current_device() != index
+                    for _ in range(2):
+                        with arena.lock:
+                            if need_scope:
+                                with be.scope(index):
+                                    res = self._native_locked_launch(be, arena, ex, stream, externals, ds_vals, capturing)
+                            else:
+                                res = self._native_locked_launch(be, arena, ex, stream, externals, ds_vals, capturing)
+
+                        if res >= 0:
+                            if self._n_outputs == 1:
+                                return out_tensors[0]
+                            if self._n_outputs == 0:
+                                return None
+                            return out_tensors
+                        bi = -(res + 1)
+                        values = self._doc["buckets"][bi]["values"]
+                        if capturing:
+                            raise TilefishRuntimeError(
+                                f"the plan of graph '{self.plan.name}' has not been prepared for {dict(values)} on device {index}, and its "
+                                "binaries are not built or loaded while a CUDA graph is being captured: run it once outside the capture (or call "
+                                "tilefish.runtime.prepare)"
+                            )
+                        self._bucket(values, index)
+                        ex.prepare_bucket(bi)
+                    raise TilefishRuntimeError(f"failed to prepare bucket of graph '{self.plan.name}'")  # pragma: no cover
+
+        return self._run_python(args, kwargs, outputs, None, None, _prebound_weights=prebound)
+
+    def _native_locked_launch(
+        self,
+        be: TorchBackend,
+        arena: _Arena,
+        ex: Any,
+        stream: int,
+        externals: "tuple[Any, ...]",
+        ds_vals: "tuple[Any, ...] | None",
+        capturing: bool,
+    ) -> int:
+        event = arena.event
+        if event is None:
+            _note_thread(arena, self.plan.name, caller_graph=capturing)
+            return int(ex.launch_on_arena(stream, arena.ptr, arena.nbytes, externals, ds_vals, capturing, None))
+        if not capturing and not arena.caller_graphs and arena.last == stream and stream != _PER_THREAD_STREAM:
+            tid = threading.get_ident()
+            if tid not in arena.threads:
+                arena.threads.add(tid)
+            try:
+                res = int(ex.launch_on_arena(stream, arena.ptr, arena.nbytes, externals, ds_vals, False, None))
+            except BaseException as exc:
+                if not isinstance(exc, (TilefishPreconditionError, TilefishTypeError)):
+                    with contextlib.suppress(BaseException):
+                        _record(be, arena, stream, False)
+                raise
+            if res >= 0:
+                _record(be, arena, stream, False)
+            return res
+
+        waited = False
+        failed = False
+
+        def _before_enqueue() -> None:
+            nonlocal waited
+            if capturing:
+                self._check_one_stream_per_capture(arena, stream)
+            _note_thread(arena, self.plan.name, caller_graph=capturing)
+            if capturing:
+                arena.caller_graphs = True
+            be.wait_event(event, stream, capturing)
+            waited = True
+
+        try:
+            failed = True
+            res = int(ex.launch_on_arena(stream, arena.ptr, arena.nbytes, externals, ds_vals, capturing, _before_enqueue))
+            failed = False
+        finally:
+            if waited:
+                if failed:
+                    with contextlib.suppress(BaseException):
+                        _record(be, arena, stream, capturing)
+                else:
+                    _record(be, arena, stream, capturing)
+        return res
+
+    def _run_python(
+        self,
+        args: "tuple[Any, ...]",
+        kwargs: "dict[str, Any]",
+        outputs: Any = None,
+        taps: Any = None,
+        probes: Any = None,
+        *,
+        _prebound_weights: "_PreboundWeights | None" = None,
+    ) -> Any:
         be = self.backend
         bound = self._bind(args, kwargs, _prebound_weights=_prebound_weights)
         index = bound.index
@@ -1565,6 +1933,7 @@ class PlanRunner:
             except TypeError as e:
                 held = f" (the carried parameters {', '.join(carried)} are held by the plan's arena: a call does not give them)" if carried else ""
                 raise TilefishPreconditionError(f"{graph.name}: {e}; signature {sig}{held}", kind="shape") from None
+            explicit = set(bound.arguments)
             bound.apply_defaults()
             scalar_params = [p for p in sig.params if p.kind == "tensor" and p.is_devscalar]
             sources = {}
@@ -1575,7 +1944,7 @@ class PlanRunner:
                 sources[p.name] = v
             has_pruned = any(v is _PRUNED for v in bound.arguments.values())
             if not carried and not has_pruned:
-                call = bind_call(graph.name, sig, bound.args, bound.kwargs)
+                call = bind_bound_arguments(graph.name, sig, bound.arguments, explicit)
             else:  # the tensors of the other parameters, then the dimensions from them and from the carried buffers the plan reads (their shapes)
                 call, equations = self._bind_given(bound.arguments)
                 if carried:
@@ -1647,7 +2016,7 @@ class PlanRunner:
             dyn_infos[p.name] = info
             assert p.type is not None
             logical_shape = _logical_shape_for_param(p, info.shape)
-            equations.extend((p.name, axis, pattern, actual, str(p.type), "dimension") for axis, (pattern, actual) in enumerate(zip(p.type.shape, logical_shape)))
+            equations.extend((p.name, axis, pattern, actual, p.type, "dimension") for axis, (pattern, actual) in enumerate(zip(p.type.shape, logical_shape)))
         tensors = {**prebound.tensors, **dyn_tensors}
         infos = {**prebound.infos, **dyn_infos}
         call = Call(tensors, infos, {}, {})
@@ -1697,7 +2066,7 @@ class PlanRunner:
             tensors[p.name] = t
             infos[p.name] = info
             assert p.type is not None
-            equations.extend((p.name, axis, pattern, actual, str(p.type), "dimension") for axis, (pattern, actual) in enumerate(zip(p.type.shape, info.shape)))
+            equations.extend((p.name, axis, pattern, actual, p.type, "dimension") for axis, (pattern, actual) in enumerate(zip(p.type.shape, info.shape)))
         return Call(tensors, infos, {}, {}), equations
 
     def _call(self, bound: "_BoundCall", outputs: Any, slots_in_graph: bool, taps: Any = None, probes: Any = None) -> "_Call":
@@ -2509,7 +2878,12 @@ def _jit_runner(p: Plan, instrument: Any = None) -> PlanRunner:
 def _directory_stamp(path: pathlib.Path) -> "tuple[str, tuple]":
     directory = path if path.is_dir() else path.parent
     try:
-        stamp = tuple(sorted((e.name, e.stat().st_mtime_ns, e.stat().st_size) for e in os.scandir(directory) if e.is_file()))
+        entries = []
+        for e in os.scandir(directory):
+            if e.is_file():
+                st = e.stat()
+                entries.append((e.name, st.st_mtime_ns, st.st_size))
+        stamp = tuple(sorted(entries))
     except OSError as e:
         raise TilefishManifestError(f"cannot read the plan directory {str(directory)!r}: {e}") from e
     return str(path.resolve()), stamp
@@ -2523,10 +2897,32 @@ def directory_has_set(path: pathlib.Path) -> bool:
 
 def _replay_runner(graph: GraphOp, path: Any, pin: "str | None", trust_directory: bool, instrumented: bool = False) -> PlanRunner:
     _plan.check_anchor(pin, trust_directory)
+    fast_key: "tuple[str, int, str, bool] | None" = None
+    if pin is not None:
+        try:
+            raw_path = os.fspath(path)
+        except TypeError:
+            raise TilefishRuntimeError(f"plan= takes a directory (or its plan.json) for replay, got {path!r}") from None
+        if isinstance(raw_path, bytes):
+            raw_path = os.fsdecode(raw_path)
+        abs_path = raw_path if os.path.isabs(raw_path) else os.path.abspath(raw_path)
+        fast_key = (abs_path, id(graph), pin, instrumented)
+        with _lock:
+            hit = _pinned_loaded.get(fast_key)
+        if hit is not None and hit[0].graph is graph:
+            return hit[1]
     try:
         p = pathlib.Path(path)
     except TypeError:
         raise TilefishRuntimeError(f"plan= takes a directory (or its plan.json) for replay, got {path!r}") from None
+    if pin is not None:
+        resolved_key = (str(p.resolve()), id(graph), pin, instrumented)
+        with _lock:
+            hit = _pinned_loaded.get(resolved_key)
+            if hit is not None and hit[0].graph is graph:
+                assert fast_key is not None
+                _pinned_loaded[fast_key] = hit
+                return hit[1]
     where, stamp = _directory_stamp(p)
     key = (where, id(graph), instrumented)  # one runner per directory and graph: a directory that changed replaces it (its arena stays: a CUDA graph may hold it)
     with _lock:
@@ -2540,6 +2936,11 @@ def _replay_runner(graph: GraphOp, path: Any, pin: "str | None", trust_directory
                     "(it was changed, or it is another export)"
                 )
         elif (pin is not None) == runner.provider.pinned:  # a load with the other trust anchor is made again: the manifest's `pinned` differs
+            if pin is not None:
+                assert fast_key is not None
+                with _lock:
+                    _pinned_loaded[fast_key] = (loaded, runner)
+                    _pinned_loaded[(where, id(graph), pin, instrumented)] = (loaded, runner)
             return runner
     loaded = _plan.load_plan(p, graph, pin=pin, trust_directory=trust_directory, instrumented=instrumented)
     if instrumented and not loaded.manifest.instrumented:
@@ -2550,6 +2951,10 @@ def _replay_runner(graph: GraphOp, path: Any, pin: "str | None", trust_directory
     runner = PlanRunner(loaded, ReplayProvider(loaded.manifest, pinned=pin is not None), instrumented=instrumented)
     with _lock:
         _loaded[key] = (stamp, loaded, runner)
+        if pin is not None:
+            assert fast_key is not None
+            _pinned_loaded[fast_key] = (loaded, runner)
+            _pinned_loaded[(where, id(graph), pin, instrumented)] = (loaded, runner)
     return runner
 
 
@@ -2811,7 +3216,7 @@ def weighted(runner: PlanRunner, weights: "Mapping[str, Any]") -> WeightedRun:
         assert param.type is not None
         logical_shape = _logical_shape_for_param(param, info.shape)
         weight_equations.extend(
-            (name, axis, pattern, actual, str(param.type), "dimension") for axis, (pattern, actual) in enumerate(zip(param.type.shape, logical_shape))
+            (name, axis, pattern, actual, param.type, "dimension") for axis, (pattern, actual) in enumerate(zip(param.type.shape, logical_shape))
         )
     ordered_weights = {n: weights[n] for n in want}
     ordered_infos = {n: weight_infos[n] for n in want}
@@ -2877,6 +3282,7 @@ class SharedArena:
         self.layout = _plan.carried_layout([r.plan._doc for r in runners])
         self.arena_bytes = self.layout.total
         self._runners = {r.plan.name: PlanRunner(r.plan, r.provider, r._backend, arena=(self.key, self.layout)) for r in runners}
+        self._by_graph: "dict[int, tuple[Any, PlanRunner]]" = {id(r.plan.graph): (r.plan.graph, r) for r in self._runners.values()}
 
     def __repr__(self) -> str:
         named = "" if self.name is None else f", name={self.name!r}"
@@ -2905,6 +3311,9 @@ class SharedArena:
 
     def runner(self, graph: Any) -> PlanRunner:
         """The runner of ``graph`` (the graph, or its name) on the shared arena; a graph whose plan is not one of the arena's is refused."""
+        hit = self._by_graph.get(id(graph))
+        if hit is not None and hit[0] is graph:
+            return hit[1]
         name = graph if isinstance(graph, str) else getattr(graph, "name", None)
         r = self._runners.get(name) if isinstance(name, str) else None
         if r is None or (not isinstance(graph, str) and r.plan.graph is not graph):
@@ -3032,10 +3441,11 @@ def prepare(
     trust_directory: bool = False,
     device: Any = None,
     buckets: "Sequence[Mapping[str, int]] | None" = None,
-) -> None:
+) -> PlanRunner:
     """Do ahead of time everything that a run of the plan does for itself the first time and that cannot happen while a CUDA graph is being captured:
     allocate the arena on ``device`` (default: torch's current device), build (``jit``) or load and verify (``replay``) the binary of every step of
-    ``buckets`` (default: all), load them into the device and create the cuBLASLt handle. Call it before ``torch.cuda.graph`` instead of running the plan once."""
+    ``buckets`` (default: all), load them into the device and create the cuBLASLt handle. Returns the reusable callable :class:`PlanRunner`
+    (call it directly as ``runner(*args, outputs=...)``). Call it before ``torch.cuda.graph`` instead of running the plan once."""
     if mode not in ("jit", "replay"):
         raise TilefishRuntimeError(f"prepare: mode is 'jit' or 'replay', got {mode!r}")
     if mode == "jit":
@@ -3045,6 +3455,7 @@ def prepare(
     torch = runtime._torch()
     index = torch.cuda.current_device() if device is None else runner.backend.device_index(device)
     runner.prepare(index, buckets)
+    return runner
 
 
 def run_step(

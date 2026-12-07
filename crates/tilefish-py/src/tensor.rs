@@ -14,7 +14,7 @@ use crate::error::{runtime_err, to_py_err, type_err};
 type TorchDtypeCache = Box<[(usize, DType, Py<PyAny>)]>;
 static TORCH_DTYPES: OnceLock<TorchDtypeCache> = OnceLock::new();
 
-fn lookup_torch_dtype(py: Python<'_>, dtype_obj: &Bound<'_, PyAny>) -> Option<DType> {
+pub(crate) fn lookup_torch_dtype(py: Python<'_>, dtype_obj: &Bound<'_, PyAny>) -> Option<DType> {
     let ptr = dtype_obj.as_ptr() as usize;
     if let Some(cache) = TORCH_DTYPES.get() {
         return cache.iter().find_map(|&(p, dt, _)| (p == ptr).then_some(dt));
@@ -67,7 +67,7 @@ impl ShapeBuf {
         }
     }
 
-    fn from_py(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+    pub(crate) fn from_py(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(tup) = obj.downcast::<PyTuple>() {
             let n = tup.len();
             if n <= 8 {
@@ -152,7 +152,7 @@ fn extract_device(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<i32> {
     Ok(device)
 }
 
-fn check_not_neg_or_conj(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
+pub(crate) fn check_not_neg_or_conj(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
     match obj.call_method0(intern!(py, "is_neg")) {
         Ok(val) => {
             if val.extract::<bool>()? {

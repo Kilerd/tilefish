@@ -49,6 +49,35 @@ impl Drop for KeepCurrent {
     }
 }
 
+/// Ensures `target` is the calling thread's current `CUcontext`, restoring the prior context on drop
+/// only when a switch actually happened (0 `cuCtxSetCurrent` calls on the common hot path).
+pub(crate) struct ScopedCurrent {
+    changed: bool,
+    previous: CUcontext,
+}
+
+impl ScopedCurrent {
+    pub(crate) fn make(py: Python<'_>, target: &CudaContext) -> PyResult<Self> {
+        let mut previous: CUcontext = std::ptr::null_mut();
+        // SAFETY: `previous` is a valid out-pointer; driver is initialized before this call.
+        unsafe { sys::cuCtxGetCurrent(&mut previous) }.result().map_err(|e| driver_err(py, "cuCtxGetCurrent", e))?;
+        if previous == target.cu_ctx() {
+            return Ok(Self { changed: false, previous });
+        }
+        target.bind_to_thread().map_err(|e| driver_err(py, "cuCtxSetCurrent", e))?;
+        Ok(Self { changed: true, previous })
+    }
+}
+
+impl Drop for ScopedCurrent {
+    fn drop(&mut self) {
+        if self.changed {
+            // SAFETY: restores the exact context handle observed on entry.
+            let _ = unsafe { result::ctx::set_current(self.previous) };
+        }
+    }
+}
+
 /// Shared context wrapper keeping a tracking stream (and optional owning `GreenContext`) alive so cudarc tracks its internal arena memory.
 pub(crate) struct Ctx {
     _tracking: Arc<CudaStream>,
@@ -87,6 +116,23 @@ impl Ctx {
 #[pyfunction]
 pub(crate) fn driver_available() -> bool {
     *DRIVER.get_or_init(tilefish::driver_available)
+}
+
+/// Query whether a raw `CUstream` handle is currently capturing a CUDA graph.
+///
+/// The legacy default stream (`0`) cannot capture in CUDA and returns `false` without a driver call.
+#[pyfunction]
+pub(crate) fn stream_is_capturing(py: Python<'_>, stream_ptr: usize) -> PyResult<bool> {
+    if stream_ptr == 0 {
+        return Ok(false);
+    }
+    require_driver(py)?;
+    let mut status = sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+    // SAFETY: caller provides a live CUstream handle; `status` is a valid out-pointer.
+    unsafe { sys::cuStreamIsCapturing(stream_ptr as CUstream, &mut status) }
+        .result()
+        .map_err(|e| driver_err(py, "cuStreamIsCapturing", e))?;
+    Ok(status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
 }
 
 /// Query `(arch, sm_count, name)` for CUDA device `device` via the CUDA driver API, or `None` if

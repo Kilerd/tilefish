@@ -548,7 +548,7 @@ def _check_given(op_name: str, p: Param, info: TensorInfo, dims: "dict[Dim, int]
     would allocate)."""
     check_tensor(p, info)
     assert p.type is not None
-    solve_dims(op_name, [(p.name, axis, pattern, actual, str(p.type), "dimension") for axis, (pattern, actual) in enumerate(zip(p.type.shape, info.shape))], dims)
+    solve_dims(op_name, [(p.name, axis, pattern, actual, p.type, "dimension") for axis, (pattern, actual) in enumerate(zip(p.type.shape, info.shape))], dims)
 
 
 def _finish_launch(
@@ -1423,6 +1423,13 @@ def _export(
     return loaded
 
 
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+def _is_hex64(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and _HEX_DIGITS.issuperset(value)
+
+
 def _run_graph(op: GraphOp, args: "tuple[Any, ...]", kwargs: "dict[str, Any]", mode: str, manifest: Any, pin: "str | None", trust_directory: bool) -> Any:
     """``run`` of a ``@tilefish.graph``: its launch plan (:mod:`tilefish._plan`), run by :mod:`tilefish._planrun`. ``plan=``, ``outputs=`` and ``taps=`` are the
     three keywords that are not arguments of the graph (a graph with a parameter of those names takes it positionally)."""
@@ -1436,7 +1443,7 @@ def _run_graph(op: GraphOp, args: "tuple[Any, ...]", kwargs: "dict[str, Any]", m
         raise TilefishRuntimeError(f"pin= and trust_directory= are for mode='replay' (they vouch for a plan directory); mode {mode!r} runs no plan directory")
     if trust_directory is not True and trust_directory is not False:
         raise TilefishRuntimeError(f"trust_directory= is True or False, got {trust_directory!r}")
-    if pin is not None and not (isinstance(pin, str) and len(pin) == 64 and all(c in "0123456789abcdef" for c in pin)):
+    if pin is not None and not _is_hex64(pin):
         raise TilefishRuntimeError(f"pin= is the 64 lowercase hex digits of a plan digest, got {pin!r}")
     from ._planrun import run_graph
 
@@ -2079,13 +2086,14 @@ def prepare_op(
     )
 
 
-def prepare(op: GraphOp, **options: Any) -> None:
+def prepare(op: GraphOp, **options: Any) -> Any:
     """Do ahead of time what a run of a graph's plan does for itself the first time (allocate its arena, build or load every binary, create the cuBLASLt
-    handle), none of which can happen while a CUDA graph is being captured. ``prepare(graph, mode="jit" | "replay", plan=..., pin=..., device=..., buckets=...)``;
+    handle), none of which can happen while a CUDA graph is being captured, and return the reusable callable :class:`~tilefish._planrun.PlanRunner`.
+    ``runner = prepare(graph, mode="jit" | "replay", plan=..., pin=..., device=..., buckets=...)``, then call ``runner(*args, outputs=...)``;
     see :func:`tilefish._planrun.prepare`."""
     from ._planrun import prepare as _prepare_plan
 
-    _prepare_plan(op, **options)
+    return _prepare_plan(op, **options)
 
 
 def warm_cudnn(device: Any = None) -> None:
