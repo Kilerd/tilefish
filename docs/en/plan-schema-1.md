@@ -463,9 +463,10 @@ whoever holds it, with no lock of the host: item 7 says what its event nodes ord
    captured.
    (A host-owned graph has no event node: Python's `CapturedPlan.replay` and Rust's `CapturedPlan::replay` order a replay exactly as an execution, step 1 of section 9, so replays and
    executions of one plan, or of one Rust instantiation, are ordered the same way, whatever thread issues them.)
-8. Not a plan's doing, but a reason a capture can fail: a binary that is not capturable by itself (both hosts refuse cooperative launches, PDL and profile scratch, so none
-   of those is in a plan; a kernel of clusters is captured with its cluster, and a global scratch is the arena's workspace, at the address the graph holds), and the
-   capture mode of the framework (torch's `global` mode refuses an unsafe call from another thread while it captures).
+8. Not a plan's doing, but a reason a capture can fail: a binary that is not capturable by itself (both hosts refuse cooperative launches and profile
+   scratch, so neither is in a plan; a kernel of clusters is captured with its cluster, a `launch_pdl=True` kernel on `sm_90+` is captured with a
+   programmatic dependency edge from an immediately preceding kernel node, and a global scratch is the arena's workspace, at the address the graph holds),
+   and the capture mode of the framework (torch's `global` mode refuses an unsafe call from another thread while it captures).
 
 ## 11. The Python API
 

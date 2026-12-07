@@ -10,8 +10,10 @@ scratch slots: the global scratch a launch is given (a null pointer for a kernel
 tiles) is cut to ``programs_per_sm * SMs // CTAs per program`` programs, with the SM count of the device (or of the partition :func:`sm_partition`
 says) read when the kernel is loaded; a kernel of **clusters** (``num_ctas`` CTAs per program, a prebuilt binary's declared cluster) is launched
 with ``cuLaunchKernelEx`` and the cluster attribute, its grid of blocks the grid of programs times the cluster; a kernel with a **global scratch**
-is given ``global_scratch_size`` bytes per CTA of the launch, which the caller allocates (a plan from its arena). What neither host sets up
-(profile scratch, programmatic dependent launch, a cooperative launch, a cluster of more than 8) is refused by :func:`load` before it runs.
+is given ``global_scratch_size`` bytes per CTA of the launch, which the caller allocates (a plan from its arena); a kernel with **programmatic
+dependent launch** (``launch_pdl=True``, ``sm_90`` and newer) is launched with ``cuLaunchKernelEx`` and
+``CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION``. What neither host sets up
+(profile scratch, a cooperative launch, a cluster of more than 8) is refused by :func:`load` before it runs.
 
 A launch is checked before it reaches the driver, because a wrong one does not fail cleanly: a missing
 argument reads whatever follows the array, an ``i32`` out of range wraps, a grid beyond the device's limits is an
@@ -147,13 +149,20 @@ def _check(result: Any, what: str) -> "tuple[Any, ...]":
 
 
 def refuse_unsupported(built: "BuiltKernel") -> None:
-    """Raise unless this host can launch the binary: no profile scratch, PDL or cooperative launch, a cluster of ``num_ctas`` CTAs (at most 8), a
-    global scratch of an alignment that divides 256 bytes (:meth:`~tilefish.aot.LaunchAttributes.replay_blockers`)."""
+    """Raise unless this host can launch the binary: no profile scratch or cooperative launch, a cluster of ``num_ctas`` CTAs (at most 8), a
+    global scratch of an alignment that divides 256 bytes, no programmatic dependent launch combined with a global scratch
+    (:meth:`~tilefish.aot.LaunchAttributes.replay_blockers`), and ``sm_90`` or newer for programmatic dependent launch."""
+    from ._build import MIN_PDL_ARCH, parse_arch
+
     blockers = built.launch.replay_blockers()
     if blockers:
         raise TilefishRuntimeError(
             f"replay cannot run '{built.stem}' ({built.arch}): the binary needs launch attributes that the replay "
             f"does not set up: {', '.join(blockers)}"
+        )
+    if built.launch.launch_pdl and parse_arch(built.arch) < MIN_PDL_ARCH:
+        raise TilefishRuntimeError(
+            f"replay cannot run '{built.stem}' ({built.arch}): programmatic dependent launch requires sm_{MIN_PDL_ARCH} or newer"
         )
 
 
@@ -200,6 +209,23 @@ class LoadedKernel:
                 f"'{built.stem}' ({built.arch}) is to be loaded for device {device_index}, but the current CUDA context is on "
                 f"device {int(device)}: make that device current first (with torch.cuda.device({device_index}))"
             )
+        if built.launch.launch_pdl:
+            from ._build import MIN_PDL_ARCH
+
+            (major,) = _check(
+                drv.cuDeviceGetAttribute(drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device),
+                "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MAJOR)",
+            )
+            (minor,) = _check(
+                drv.cuDeviceGetAttribute(drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device),
+                "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MINOR)",
+            )
+            device_cap = int(major) * 10 + int(minor)
+            if device_cap < MIN_PDL_ARCH:
+                raise TilefishRuntimeError(
+                    f"'{built.stem}' ({built.arch}) uses programmatic dependent launch, which requires sm_{MIN_PDL_ARCH} or newer "
+                    f"(device {device_index} is sm_{device_cap})"
+                )
         self.built = built
         self.device_index = device_index
         # a persistent kernel: the SMs its grid is resolved for (the device's, or the partition's), and the count its bytes are declared for
@@ -430,7 +456,7 @@ class LoadedKernel:
         slots = (ctypes.c_void_p * len(addresses))(*addresses)
         b = self.block
         launch = self.built.launch
-        if launch.num_ctas == 1:
+        if launch.num_ctas == 1 and not launch.launch_pdl:
             _check(
                 drv.cuLaunchKernel(
                     self.function, g[0], g[1], g[2], b[0], b[1], b[2], self.built.shared, drv.CUstream(stream), ctypes.addressof(slots), 0
@@ -438,20 +464,28 @@ class LoadedKernel:
                 f"cuLaunchKernel({self.built.symbol})",
             )
             return
-        # a kernel of clusters: cuLaunchKernelEx with the cluster's dimensions and the spread scheduling policy Triton's launcher asks for
+        # clusters and/or programmatic dependent launch: cuLaunchKernelEx
         config = drv.CUlaunchConfig()
         config.gridDimX, config.gridDimY, config.gridDimZ = g
         config.blockDimX, config.blockDimY, config.blockDimZ = b
         config.sharedMemBytes = self.built.shared
         config.hStream = drv.CUstream(stream)
-        cluster = drv.CUlaunchAttribute()
-        cluster.id = drv.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
-        cluster.value.clusterDim.x, cluster.value.clusterDim.y, cluster.value.clusterDim.z = launch.cluster_dims
-        policy = drv.CUlaunchAttribute()
-        policy.id = drv.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE
-        policy.value.clusterSchedulingPolicyPreference = drv.CUclusterSchedulingPolicy.CU_CLUSTER_SCHEDULING_POLICY_SPREAD
-        config.attrs = [cluster, policy]
-        config.numAttrs = 2
+        attrs: list[Any] = []
+        if launch.num_ctas > 1:
+            cluster = drv.CUlaunchAttribute()
+            cluster.id = drv.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+            cluster.value.clusterDim.x, cluster.value.clusterDim.y, cluster.value.clusterDim.z = launch.cluster_dims
+            policy = drv.CUlaunchAttribute()
+            policy.id = drv.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE
+            policy.value.clusterSchedulingPolicyPreference = drv.CUclusterSchedulingPolicy.CU_CLUSTER_SCHEDULING_POLICY_SPREAD
+            attrs.extend((cluster, policy))
+        if launch.launch_pdl:
+            pdl = drv.CUlaunchAttribute()
+            pdl.id = drv.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
+            pdl.value.programmaticStreamSerializationAllowed = 1
+            attrs.append(pdl)
+        config.attrs = attrs
+        config.numAttrs = len(attrs)
         _check(drv.cuLaunchKernelEx(config, self.function, ctypes.addressof(slots), 0), f"cuLaunchKernelEx({self.built.symbol})")
 
 

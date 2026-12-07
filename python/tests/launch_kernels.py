@@ -136,6 +136,28 @@ def _desc_scale(x, y, n_rows, BM: tl.constexpr):
 def desc_scale(x: Tensor[M, 64, f32], y: Out[Tensor[M, 64, f32]], n_rows: M, BM: const = 64): ...
 
 
+@triton.jit
+def _pdl_scale(x, y, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    tl.extra.cuda.gdc_wait()
+    v = tl.load(x + offs, mask=m)
+    tl.store(y + offs, v * 2.0 + 1.0, mask=m)
+    tl.extra.cuda.gdc_launch_dependents()
+
+
+@tilefish.extern(
+    triton=_pdl_scale, num_warps=4, launch_pdl=True, grid=lambda N, BLOCK: (tilefish.cdiv(N, BLOCK),), reference=lambda x: x * 2 + 1,
+)  # fmt: skip
+def pdl_scale(x: Tensor[N, f32], y: Out[Tensor[N, f32]], n: N, BLOCK: const = 1024): ...
+
+
+@tilefish.extern(
+    triton=_pdl_scale, num_warps=4, num_ctas=2, launch_pdl=True, grid=lambda N, BLOCK: (tilefish.cdiv(N, BLOCK),), reference=lambda x: x * 2 + 1,
+)  # fmt: skip
+def cluster_pdl_scale(x: Tensor[N, f32], y: Out[Tensor[N, f32]], n: N, BLOCK: const = 1024): ...
+
+
 @tilefish.graph
 def grid_plan(x: Tensor[Rb, Cb, f32]):
     return product_scale(product_scale(x))
@@ -161,14 +183,19 @@ def scratch_plan(x: Tensor[Mb, 64, f32]):
     return desc_scale(desc_scale(x))
 
 
+@tilefish.graph
+def pdl_plan(x: Tensor[Nb, f32]):
+    return pdl_scale(pdl_scale(x))
+
+
 def ops():
     """The operators, by name (what the gpu tests export and the Rust gate launches)."""
     return {
         op.name: op
-        for op in (product_scale, persistent_scale, persistent_pinned, rows_by_bucket, cluster_scale, cluster_swap, desc_scale)
+        for op in (product_scale, persistent_scale, persistent_pinned, rows_by_bucket, cluster_scale, cluster_swap, desc_scale, pdl_scale, cluster_pdl_scale)
     }
 
 
 def graphs():
     """The graphs and their bucket sizes, by name."""
-    return {g.name: g for g in (grid_plan, persistent_plan, bucket_plan, cluster_plan, scratch_plan)}
+    return {g.name: g for g in (grid_plan, persistent_plan, bucket_plan, cluster_plan, scratch_plan, pdl_plan)}

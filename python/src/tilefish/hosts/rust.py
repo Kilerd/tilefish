@@ -1192,6 +1192,11 @@ def _launch_shape_text(e: "dict[str, Any]") -> "list[str]":
     if launch["num_ctas"] != 1:
         cluster = ", ".join(str(c) for c in launch["cluster_dims"])
         lines += _wrap(f"Thread-block clusters of ({cluster}): the grid counts clusters, and a launch (`cuLaunchKernelEx`) has the grid times the cluster in blocks.")
+    if launch["launch_pdl"]:
+        lines += _wrap(
+            "Programmatic dependent launch (`sm_90` and newer): launched with `cuLaunchKernelEx` and "
+            "`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`."
+        )
     if launch["global_scratch_size"]:
         lines += _wrap(
             f"A global scratch of {launch['global_scratch_size']} bytes per CTA: the last tensor of `launch` is a writable u8 tensor of at least that many "

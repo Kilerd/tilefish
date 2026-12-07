@@ -67,10 +67,11 @@ refused; a cuBLASLt pin is per device too):
    (it reads no cache of the DSL's, and the PTX and cubin it keeps go to a private directory, not the working one): Python to MLIR, MLIR to PTX with the NVVM the DSL carries, PTX to a cubin with the `ptxas` it carries, for the
    device's architecture (`sm_103a`). The host function must compile to exactly one kernel. The cubin and the PTX are kept; the cubin's ELF header
    must be of the architecture and have the kernel's code section.
-2. **Capture the launch, three times.** The compiled host function is called on a stream that is being captured into a CUDA graph, so the kernel does
-   not run, each time with every tensor at another address. The graph must hold exactly one operation, a kernel node of the compiled kernel; from it
-   tilefish reads the grid, the block, the dynamic shared memory, the cluster and its scheduling policy, the launch attributes, and the bytes of every
-   kernel parameter (`cuFuncGetParamInfo` sizes, which must be the PTX entry's).
+2. **Capture the launch, three times.** The compiled host function is called on a stream that is being captured into a CUDA graph (after a minimal
+   sentinel kernel so `cuGraphGetEdges_v2` can detect a `CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC` edge when the host function launches with
+   `use_pdl=True`), so the kernel does not run, each time with every tensor at another address. The host function must enqueue exactly one operation, a
+   kernel node of the compiled kernel; from it tilefish reads the grid, the block, the dynamic shared memory, the cluster and its scheduling policy,
+   whether programmatic dependent launch is enabled, and the bytes of every kernel parameter (`cuFuncGetParamInfo` sizes, which must be the PTX entry's).
 3. **Make the ABI** (`classify_params`). The bytes of a parameter the kernel reads are those its PTX loads (`ld.param` at a constant offset:
    `ld.param.v2.b8 {%rs2, %rs3}, [k_param_4+8]` reads the bytes 8 and 9), or all of it when the code takes its address otherwise (a TMA descriptor,
    which `cp.async.bulk.tensor` reads by its address). Every byte the kernel reads is the same in the three captures, or is the address of one of the
@@ -82,8 +83,9 @@ refused; a cuBLASLt pin is per device too):
    Anything else is refused, with what it is: a byte that varies and is no address (a pointer the host function allocates, a dynamic shape), an
    address inside a structure, a tensor in two parameters or in none, the tensors in another order than the stub's.
 4. **Check the launch.** The block must be the PTX entry's `.reqntid` and the cluster its `.reqnctapercluster` when it has them; a cluster of at most 8
-   CTAs with the spread (or default) scheduling policy, no programmatic dependent or cooperative launch, a grid of blocks that is a whole number of
-   clusters (the entry's grid counts clusters, section 4.5 of the schema), and no function attribute but the dynamic shared memory size.
+   CTAs with the spread (or default) scheduling policy, programmatic dependent launch (`use_pdl=True`, `sm_90+` only) recorded in `launch.launch_pdl`,
+   no cooperative launch, a grid of blocks that is a whole number of clusters (the entry's grid counts clusters, section 4.5 of the schema), and no
+   function attribute but the dynamic shared memory size.
 5. **SASS assertions** (`sass=tilefish.sass(...)`) are judged on the cubin and its PTX as for a prebuilt binary (`docs/en/explain.md`), and a traced export
    (`trace=True`) keeps the PTX the DSL generated and the SASS (`trace/<stem>.<arch>/ptx.ptx`, `sass.txt`). Probes are not available (the DSL compiles
    the kernel, not Triton).
@@ -108,7 +110,8 @@ tcgen05 accumulation order), so it can replace it without changing a bit of a mo
 ## 3. What a host launches
 
 The entry is a `binary` entry (`binary.source` `"cute"`), so every host launches it as a prebuilt cubin, with exactly its parameters and no scratch
-slot, `cuLaunchKernelEx` with its cluster when it has one, and the dynamic shared memory attribute set above 48 KiB:
+slot, `cuLaunchKernelEx` with its cluster and/or programmatic dependent launch (`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`) when it has
+them, and the dynamic shared memory attribute set above 48 KiB:
 
 * a `pointer` is the tensor's address;
 * a `tensormap` is its template with the tensor's address, a little-endian `u64`, in its bytes 0 to 7, passed by value (the address must be 16-byte
