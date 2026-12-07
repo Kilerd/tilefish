@@ -1856,10 +1856,11 @@ class OpRunner:
         """Launch the prepared kernel on ``stream`` (default: the current CUDA stream of the bound device).
 
         When ``outputs=None``, output tensors are allocated on ``stream`` so PyTorch's caching allocator tracks
-        their lifetime on the launching stream; shared kernel scratch buffers are cached per device and tracked
-        across streams with ``record_stream``. Cross-stream synchronization for caller-supplied inputs and
-        ``outputs=`` (waiting for producers, keeping buffers alive or calling ``record_stream``, and waiting
-        before consuming results on another stream) is the caller's responsibility.
+        their lifetime on the launching stream; shared kernel scratch buffers are cached per device and per stream
+        (and per thread for the per-thread default stream ``0x2``), so each stream allocates and reuses its own
+        scratch buffer. Cross-stream synchronization for caller-supplied inputs and ``outputs=`` (waiting for
+        producers, keeping buffers alive or calling ``record_stream``, and waiting before consuming results on
+        another stream) is the caller's responsibility.
         """
         cur_partition = self._cuda_mod.current_partition()
         if cur_partition != self._sm_partition:

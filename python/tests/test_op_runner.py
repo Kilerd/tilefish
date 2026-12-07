@@ -463,8 +463,9 @@ def test_op_runner_enforces_sm_partition_and_allocates_on_stream_cpu():
     assert len(launches) == n_before
 
 
-def test_workspace_tensor_tracks_stream_and_records_cross_stream_uses():
+def test_workspace_tensor_caches_per_stream_and_per_thread_for_ptds():
     import contextlib
+    import threading
 
     from tilefish import _native_runtime
 
@@ -522,34 +523,43 @@ def test_workspace_tensor_tracks_stream_and_records_cross_stream_uses():
         s2 = _FakeStream(0x2222)
         ptds = _FakeStream(2)
 
-        # Initial allocation on default stream (0): same-stream reuse does not call record_stream.
+        # Default stream (0): same-stream reuse returns the exact buffer without record_stream.
         b0 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 1024)
         assert b0.alloc_stream == 0 and b0.recorded == []
-        assert _native_runtime._workspace_streams[(0, "kernel_scratch")] == 0
+        assert _native_runtime._workspaces[(0, "kernel_scratch", 0)] is b0
         assert _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 512) is b0
-        assert b0.recorded == []
 
-        # Cross-stream reuse on s1 calls record_stream(s1).
-        assert _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 1024, launch_stream=s1) is b0
-        assert b0.recorded == [0x1111]
-
-        # Growing on s1 allocates the new buffer on s1 and updates its tracked allocation stream.
-        b1 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 4096, launch_stream=s1)
+        # Different stream s1 gets its own workspace allocated on s1; default stream entry stays intact.
+        b1 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 1024, launch_stream=s1)
         assert b1 is not b0 and b1.alloc_stream == 0x1111 and b1.recorded == []
-        assert _native_runtime._workspace_streams[(0, "kernel_scratch")] == 0x1111
+        assert _native_runtime._workspaces[(0, "kernel_scratch", 0x1111)] is b1
+        assert _native_runtime._workspaces[(0, "kernel_scratch", 0)] is b0
 
-        # Subsequent reuse on default stream (0) or s2 records both streams on b1.
-        assert _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 2048) is b1
-        assert _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 2048, launch_stream=s2) is b1
-        assert b1.recorded == [0, 0x2222]
+        # Growing on s1 replaces only s1's buffer and never touches stream 0 or s2.
+        b1_big = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 4096, launch_stream=s1)
+        assert b1_big is not b1 and b1_big.alloc_stream == 0x1111 and b1_big.recorded == []
+        assert _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 1024) is b0
 
-        # Per-thread default stream (0x2) always calls record_stream even when allocated on 0x2.
-        b2 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 8192, launch_stream=ptds)
-        assert b2.alloc_stream == 2 and b2.recorded == [2]
-        assert _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 4096, launch_stream=ptds) is b2
-        assert b2.recorded == [2, 2]
+        b2 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 2048, launch_stream=s2)
+        assert b2 is not b0 and b2 is not b1_big and b2.alloc_stream == 0x2222 and b2.recorded == []
 
-        assert alloc_records == [(1024, 0), (4096, 0x1111), (8192, 2)]
+        # Per-thread default stream (0x2) isolates workspaces by thread identity.
+        main_tid = threading.get_ident()
+        b_ptds_main = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 512, launch_stream=ptds)
+        assert _native_runtime._workspaces[(0, "kernel_scratch", (2, main_tid))] is b_ptds_main
+        other_res: dict[str, object] = {}
+
+        def _worker():
+            other_res["tid"] = threading.get_ident()
+            other_res["buf"] = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 512, launch_stream=ptds)
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        t.join()
+        assert other_res["tid"] != main_tid
+        assert other_res["buf"] is not b_ptds_main
+        assert _native_runtime._workspaces[(0, "kernel_scratch", (2, other_res["tid"]))] is other_res["buf"]
+        assert alloc_records == [(1024, 0), (1024, 0x1111), (4096, 0x1111), (2048, 0x2222), (512, 2), (512, 2)]
     finally:
         _native_runtime.clear_caches()
-        assert (0, "kernel_scratch") not in _native_runtime._workspace_streams
+        assert _native_runtime._workspaces == {}
