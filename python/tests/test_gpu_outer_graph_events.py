@@ -16,14 +16,42 @@ from collections import Counter
 import pytest
 
 torch = pytest.importorskip("torch")
-pytest.importorskip("triton")
+triton = pytest.importorskip("triton")
 cuda_drv = pytest.importorskip("cuda.bindings.driver")
 
+import triton.language as tl  # noqa: E402
+
+import launch_kernels as lk  # noqa: E402
 import plan_model as pm  # noqa: E402
 import tilefish  # noqa: E402
-from tilefish import TilefishRuntimeError, _cuda, _planrun, runtime  # noqa: E402
+from tilefish import Dim, Out, Tensor, TilefishRuntimeError, _cuda, _planrun, const, f32, runtime  # noqa: E402
 
 pytestmark = [pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")]
+
+_N_PDL = Dim("N")
+
+
+@triton.jit
+def _plain_scale_edge_k(x, y, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    v = tl.load(x + offs, mask=m)
+    tl.store(y + offs, v * 2.0 + 1.0, mask=m)
+
+
+@tilefish.extern(
+    triton=_plain_scale_edge_k,
+    num_warps=4,
+    launch_pdl=False,
+    grid=lambda N, BLOCK: (tilefish.cdiv(N, BLOCK),),
+    reference=lambda x: x * 2 + 1,
+)
+def _plain_scale_edge(x: Tensor[_N_PDL, f32], y: Out[Tensor[_N_PDL, f32]], n: _N_PDL, BLOCK: const = 1024): ...
+
+
+@tilefish.graph
+def _plain_two_step(x: Tensor[lk.Nb, f32]):
+    return _plain_scale_edge(_plain_scale_edge(x))
 
 
 def same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -42,6 +70,56 @@ def graph_node_counts(graph: torch.cuda.CUDAGraph) -> Counter:
         assert err_t == cuda_drv.CUresult.CUDA_SUCCESS
         counts[ntype.name.replace("CU_GRAPH_NODE_TYPE_", "")] += 1
     return counts
+
+
+def graph_chain_with_edges(graph: torch.cuda.CUDAGraph):
+    """Return linear-chain ``(node_types, edges)`` via ``cuGraphGetEdges_v2`` (or ``cuGraphGetEdges`` on cuda-python 13).
+
+    Each edge tuple is ``(src_type, dst_type, from_port, to_port, dep_type)``.
+    """
+    cu_graph = cuda_drv.CUgraph(graph.raw_cuda_graph())
+    err, _, num_nodes = cuda_drv.cuGraphGetNodes(cu_graph, 0)
+    assert err == cuda_drv.CUresult.CUDA_SUCCESS
+    err, nodes, _ = cuda_drv.cuGraphGetNodes(cu_graph, num_nodes)
+    assert err == cuda_drv.CUresult.CUDA_SUCCESS
+    node_types = {}
+    for node in nodes:
+        err_t, ntype = cuda_drv.cuGraphNodeGetType(node)
+        assert err_t == cuda_drv.CUresult.CUDA_SUCCESS
+        node_types[int(node)] = ntype.name.replace("CU_GRAPH_NODE_TYPE_", "")
+
+    get_edges = getattr(cuda_drv, "cuGraphGetEdges_v2", None) or cuda_drv.cuGraphGetEdges
+    res0 = get_edges(cu_graph, 0)
+    assert res0[0] == cuda_drv.CUresult.CUDA_SUCCESS
+    assert len(res0) == 5, f"expected edge-data binding (5-tuple), got {len(res0)}"
+    num_edges = int(res0[4])
+    res = get_edges(cu_graph, num_edges)
+    assert res[0] == cuda_drv.CUresult.CUDA_SUCCESS
+    froms, tos, edge_data = list(res[1])[:num_edges], list(res[2])[:num_edges], list(res[3])[:num_edges]
+
+    succ: dict[int, list[tuple[int, int, int, int]]] = {nid: [] for nid in node_types}
+    indeg: dict[int, int] = {nid: 0 for nid in node_types}
+    for f, t, d in zip(froms, tos, edge_data):
+        fi, ti = int(f), int(t)
+        succ[fi].append((ti, int(d.from_port), int(d.to_port), int(d.type)))
+        indeg[ti] += 1
+
+    roots = [nid for nid, deg in indeg.items() if deg == 0]
+    assert len(roots) == 1, f"expected single linear chain root, got {len(roots)}"
+    order: list[int] = []
+    edges_ordered: list[tuple[str, str, int, int, int]] = []
+    cur = roots[0]
+    while True:
+        order.append(cur)
+        outs = succ[cur]
+        if not outs:
+            break
+        assert len(outs) == 1, f"expected linear chain, got fan-out {len(outs)} at {node_types[cur]}"
+        nxt, fp, tp, et = outs[0]
+        edges_ordered.append((node_types[cur], node_types[nxt], fp, tp, et))
+        cur = nxt
+    assert len(order) == num_nodes
+    return [node_types[nid] for nid in order], edges_ordered
 
 
 @pytest.fixture(scope="module")
@@ -269,3 +347,169 @@ def test_stream_ordering_clear_caches_waits_for_per_thread_default_stream(export
     assert bool((blk == 0xAB).all()), f"freed arena address {aptr:#x} was overwritten by thread A after clear_caches()"
     for i, (out, ref) in enumerate(zip(outs, refs)):
         assert same_bytes(out, ref), f"thread A output {i} mismatched reference"
+
+
+def test_stream_ordering_cross_plan_and_torch_pdl_edges(tmp_path):
+    """On sm_90+, verify via ``cuGraphGetEdges_v2`` that ``ordering='stream'`` enables a
+    ``CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC`` edge across adjacent plan boundaries and from an
+    adjacent non-tilefish kernel (``torch.mul``) into a PDL plan, whereas default ``ordering='event'``
+    inserts event nodes with ``DEFAULT`` boundary edges."""
+    if torch.cuda.get_device_capability()[0] < 9:  # pragma: no cover - PDL needs sm_90+
+        pytest.skip("programmatic dependent launch requires sm_90 or newer")
+
+    # Export a 2-plan set: both plans have an arena intermediate (arena_bytes > 0) and 0 memset steps;
+    # `lk.pdl_plan` launches `lk.pdl_scale` (launch_pdl=True, gdc_wait() before any global memory access, no global_scratch).
+    ps_dir = tmp_path / "pdl_cross_plan"
+    ps = runtime.export([_plain_two_step, lk.pdl_plan], ps_dir)
+    assert tilefish.plan(_plain_two_step).arena_bytes > 0
+    assert tilefish.plan(lk.pdl_plan).arena_bytes > 0
+
+    g_rng = torch.Generator(device="cuda").manual_seed(31)
+    x = torch.randn((1000,), dtype=torch.float32, device="cuda", generator=g_rng)
+    mid_ref = (x * 2.0 + 1.0) * 2.0 + 1.0
+    out_ref = (mid_ref * 2.0 + 1.0) * 2.0 + 1.0
+    torch_mul_ref = ((x * 3.0) * 2.0 + 1.0) * 2.0 + 1.0
+    plan_then_torch_ref = mid_ref + 5.0
+
+    prog_type = int(cuda_drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC)
+    def_type = int(cuda_drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_DEFAULT)
+    prog_port = int(cuda_drv.CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC)
+    def_port = int(cuda_drv.CU_GRAPH_KERNEL_NODE_PORT_DEFAULT)
+
+    def _capture_and_replay(stream, body, out_tensor, expected):
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g, stream=stream):
+            body()
+        out_tensor.zero_()
+        with torch.cuda.stream(stream):
+            for _ in range(10):
+                g.replay()
+        stream.synchronize()
+        assert same_bytes(out_tensor, expected)
+        return graph_chain_with_edges(g)
+
+    # 1. Cross-plan boundary: _plain_two_step -> pdl_plan on shared ordering="stream" arena
+    sa_stream = runtime.share_arena(
+        [_plain_two_step, lk.pdl_plan], mode="replay", plan=ps_dir, pin=ps.digest, name="pdl_st", ordering="stream"
+    )
+    sa_stream.prepare()
+    mid = torch.empty_like(x)
+    out = torch.empty_like(x)
+    s_st = torch.cuda.Stream()
+    s_st.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s_st):
+        torch.mul(x, 3.0, out=mid)
+        torch.add(mid, 5.0, out=out)
+        sa_stream.run(_plain_two_step, x, outputs=mid)
+        sa_stream.run(lk.pdl_plan, mid, outputs=out)
+    s_st.synchronize()
+
+    nodes_st, edges_st = _capture_and_replay(
+        s_st,
+        lambda: (sa_stream.run(_plain_two_step, x, outputs=mid), sa_stream.run(lk.pdl_plan, mid, outputs=out)),
+        out,
+        out_ref,
+    )
+    assert nodes_st == ["KERNEL", "KERNEL", "KERNEL", "KERNEL"]
+    assert edges_st == [
+        ("KERNEL", "KERNEL", def_port, def_port, def_type),
+        ("KERNEL", "KERNEL", prog_port, def_port, prog_type),  # cross-plan boundary: _plain_two_step -> pdl_plan
+        ("KERNEL", "KERNEL", prog_port, def_port, prog_type),  # intra-pdl_plan
+    ]
+
+    # 2. Same cross-plan sequence under default ordering="event": event nodes break the boundary to DEFAULT
+    sa_event = runtime.share_arena(
+        [_plain_two_step, lk.pdl_plan], mode="replay", plan=ps_dir, pin=ps.digest, name="pdl_ev", ordering="event"
+    )
+    sa_event.prepare()
+    s_ev = torch.cuda.Stream()
+    s_ev.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s_ev):
+        sa_event.run(_plain_two_step, x, outputs=mid)
+        sa_event.run(lk.pdl_plan, mid, outputs=out)
+    s_ev.synchronize()
+
+    nodes_ev, edges_ev = _capture_and_replay(
+        s_ev,
+        lambda: (sa_event.run(_plain_two_step, x, outputs=mid), sa_event.run(lk.pdl_plan, mid, outputs=out)),
+        out,
+        out_ref,
+    )
+    assert nodes_ev == ["WAIT_EVENT", "KERNEL", "KERNEL", "EVENT_RECORD", "WAIT_EVENT", "KERNEL", "KERNEL", "EVENT_RECORD"]
+    assert edges_ev == [
+        ("WAIT_EVENT", "KERNEL", def_port, def_port, def_type),
+        ("KERNEL", "KERNEL", def_port, def_port, def_type),
+        ("KERNEL", "EVENT_RECORD", def_port, def_port, def_type),
+        ("EVENT_RECORD", "WAIT_EVENT", def_port, def_port, def_type),
+        ("WAIT_EVENT", "KERNEL", def_port, def_port, def_type),  # event node blocks PROGRAMMATIC across plan boundary
+        ("KERNEL", "KERNEL", prog_port, def_port, prog_type),  # intra-pdl_plan only
+        ("KERNEL", "EVENT_RECORD", def_port, def_port, def_type),
+    ]
+
+    # 3. Consecutive PDL plans (pdl_plan -> pdl_plan) sharing one ordering="stream" arena
+    nodes_pp, edges_pp = _capture_and_replay(
+        s_st,
+        lambda: (sa_stream.run(lk.pdl_plan, x, outputs=mid), sa_stream.run(lk.pdl_plan, mid, outputs=out)),
+        out,
+        out_ref,
+    )
+    assert nodes_pp == ["KERNEL", "KERNEL", "KERNEL", "KERNEL"]
+    assert edges_pp == [
+        ("KERNEL", "KERNEL", prog_port, def_port, prog_type),
+        ("KERNEL", "KERNEL", prog_port, def_port, prog_type),  # cross-plan boundary: pdl_plan -> pdl_plan
+        ("KERNEL", "KERNEL", prog_port, def_port, prog_type),
+    ]
+
+    # 4. Non-tilefish kernel (torch.mul) -> PDL plan: PROGRAMMATIC under ordering="stream", DEFAULT + event under ordering="event"
+    nodes_t2p_st, edges_t2p_st = _capture_and_replay(
+        s_st,
+        lambda: (torch.mul(x, 3.0, out=mid), sa_stream.run(lk.pdl_plan, mid, outputs=out)),
+        out,
+        torch_mul_ref,
+    )
+    assert nodes_t2p_st == ["KERNEL", "KERNEL", "KERNEL"]
+    assert edges_t2p_st == [
+        ("KERNEL", "KERNEL", prog_port, def_port, prog_type),  # torch.mul -> pdl_plan
+        ("KERNEL", "KERNEL", prog_port, def_port, prog_type),
+    ]
+
+    nodes_t2p_ev, edges_t2p_ev = _capture_and_replay(
+        s_ev,
+        lambda: (torch.mul(x, 3.0, out=mid), sa_event.run(lk.pdl_plan, mid, outputs=out)),
+        out,
+        torch_mul_ref,
+    )
+    assert nodes_t2p_ev == ["KERNEL", "WAIT_EVENT", "KERNEL", "KERNEL", "EVENT_RECORD"]
+    assert edges_t2p_ev == [
+        ("KERNEL", "WAIT_EVENT", def_port, def_port, def_type),
+        ("WAIT_EVENT", "KERNEL", def_port, def_port, def_type),  # event node blocks PROGRAMMATIC from torch.mul
+        ("KERNEL", "KERNEL", prog_port, def_port, prog_type),
+        ("KERNEL", "EVENT_RECORD", def_port, def_port, def_type),
+    ]
+
+    # 5. PDL plan -> non-tilefish kernel (torch.add): direct DEFAULT kernel edge (0 events) under stream vs EVENT_RECORD under event
+    nodes_p2t_st, edges_p2t_st = _capture_and_replay(
+        s_st,
+        lambda: (sa_stream.run(lk.pdl_plan, x, outputs=mid), torch.add(mid, 5.0, out=out)),
+        out,
+        plan_then_torch_ref,
+    )
+    assert nodes_p2t_st == ["KERNEL", "KERNEL", "KERNEL"]
+    assert edges_p2t_st == [
+        ("KERNEL", "KERNEL", prog_port, def_port, prog_type),
+        ("KERNEL", "KERNEL", def_port, def_port, def_type),  # direct pdl_plan -> torch.add, 0 event nodes
+    ]
+
+    nodes_p2t_ev, edges_p2t_ev = _capture_and_replay(
+        s_ev,
+        lambda: (sa_event.run(lk.pdl_plan, x, outputs=mid), torch.add(mid, 5.0, out=out)),
+        out,
+        plan_then_torch_ref,
+    )
+    assert nodes_p2t_ev == ["WAIT_EVENT", "KERNEL", "KERNEL", "EVENT_RECORD", "KERNEL"]
+    assert edges_p2t_ev == [
+        ("WAIT_EVENT", "KERNEL", def_port, def_port, def_type),
+        ("KERNEL", "KERNEL", prog_port, def_port, prog_type),
+        ("KERNEL", "EVENT_RECORD", def_port, def_port, def_type),
+        ("EVENT_RECORD", "KERNEL", def_port, def_port, def_type),
+    ]
