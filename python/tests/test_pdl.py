@@ -576,14 +576,16 @@ def test_launch_pdl_and_global_scratch_are_mutually_exclusive(tmp_path, monkeypa
         _cuda.refuse_unsupported(dataclasses.replace(built, launch=bad_launch))
 
 
-def test_cute_edge_is_pdl_refuses_missing_or_legacy_edge_api():
+def test_cute_edge_is_pdl_refuses_missing_or_legacy_edge_api(monkeypatch):
     class CUresult:
         CUDA_SUCCESS = 0
 
     drv_missing = types.SimpleNamespace(CUresult=CUresult)
+    monkeypatch.setattr(_cuda, "_driver", lambda: drv_missing)
     with pytest.raises(TilefishBuildError, match="neither cuGraphGetEdges_v2 nor cuGraphGetEdges"):
         _cute._edge_is_pdl(drv_missing, 1, 2, 3, "cute_op")
 
     drv_legacy = types.SimpleNamespace(CUresult=CUresult, cuGraphGetEdges=lambda g, c: (0, [], [], 0))
+    monkeypatch.setattr(_cuda, "_driver", lambda: drv_legacy)
     with pytest.raises(TilefishBuildError, match="did not return edge dependency data"):
         _cute._edge_is_pdl(drv_legacy, 1, 2, 3, "cute_op")
