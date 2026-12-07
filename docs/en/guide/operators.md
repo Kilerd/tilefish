@@ -260,8 +260,15 @@ function's captured launch.
 kernel retires; tilefish does not rewrite or statically analyze kernel memory accesses. The kernel author is responsible for:
 
 * Calling `tl.extra.cuda.gdc_wait()` (Triton), `cute.arch.griddepcontrol_wait()` (CuTe DSL), `griddepcontrol.wait;` (PTX), or
-  `cudaGridDependencySynchronize()` (CUDA C++) **before reading any memory written by the preceding kernel**. Only independent setup (index
-  calculations, loading static weights or scales) may happen before the wait.
+  `cudaGridDependencySynchronize()` (CUDA C++) **before reading any memory written by the preceding kernel (RAW), and before writing any memory that
+  the preceding kernel may still be reading or writing (WAR / WAW)**. Only independent setup (index calculations, loading static weights or scales)
+  may happen before the wait.
+* **Respecting the converse rule in the producer and across shared plan arenas.** Once an upstream producer calls
+  `tl.extra.cuda.gdc_launch_dependents()` / `griddepcontrol.launch_dependents;` / `cudaTriggerProgrammaticLaunchCompletion()`, it must not touch any
+  memory region that the downstream PDL kernel may write ahead of its wait. In particular, when adjacent steps in a plan — or consecutive plans sharing
+  an arena — reuse arena buffer slots, the downstream step must place every arena write after `griddepcontrol.wait` / `gdc_wait`, and the upstream
+  step must finish accessing any shared arena slot before triggering `launch_dependents` (unless the pre-wait phase touches only disjoint slots or
+  separate external buffers).
 * **Avoiding `const __restrict__` / `ld.global.nc` on pointers that read upstream kernel outputs.** In CUDA C++ and PTX, marking an activation input
   pointer `const __restrict__` (or loading through the read-only non-coherent cache `ld.global.nc`) permits `nvcc`/`ptxas` to hoist global loads
   **ahead** of `cudaGridDependencySynchronize()` (`ACQBULK`), causing the secondary kernel to silently read stale or uninitialized memory. Reserve

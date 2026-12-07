@@ -158,7 +158,8 @@ Python 和 Rust 两个 host 在启动 `launch_pdl=True` 的 kernel 时，都会�
 
 **PDL 的 kernel 作者责任。** 声明 `launch_pdl=True` 仅允许硬件在上游 kernel 退出前提前启动当前（次级）kernel；tilefish 不会改写或静态分析 kernel 内部的访存顺序。kernel 作者必须保证：
 
-* 在读取上游 kernel 的任何输出之前，显式调用 `tl.extra.cuda.gdc_wait()`（Triton）、`cute.arch.griddepcontrol_wait()`（CuTe DSL）、`griddepcontrol.wait;`（PTX）或 `cudaGridDependencySynchronize()`（CUDA C++）。只有在 wait 之前不依赖上游输出的准备工作（例如索引计算、加载静态权重或 scale）可以提前执行。
+* 在**读取上游 kernel 的任何输出（RAW）之前，以及写入上游 kernel 可能仍在读取或写入的任何内存（WAR / WAW）之前**，显式调用 `tl.extra.cuda.gdc_wait()`（Triton）、`cute.arch.griddepcontrol_wait()`（CuTe DSL）、`griddepcontrol.wait;`（PTX）或 `cudaGridDependencySynchronize()`（CUDA C++）。只有在 wait 之前完全不依赖上游、也不与上游冲突的准备工作（例如索引计算、加载静态权重或 scale）可以提前执行。
+* **双向约束与 plan 共用 arena 的情形。** 反过来，上游（主）kernel 在调用 `tl.extra.cuda.gdc_launch_dependents()` / `griddepcontrol.launch_dependents;` / `cudaTriggerProgrammaticLaunchCompletion()` 之后，也不得再读写下游 kernel 在 wait 之前可能提前写入的区域。尤其当一个 plan 中相邻步骤之间、或共用同一 arena 的相邻 plan 之间复用了 arena 槽位时，下游步骤对共享 arena 的写操作必须放在 `griddepcontrol.wait` / `gdc_wait` 之后，上游步骤也必须先完成对这些共享 arena 槽位的读写再触发 `launch_dependents`（或保证提前写入只落在互不重叠的槽位 / 外部输出张量上）。
 * **不要给读取上游输出的指针加 `const __restrict__` 或通过 `ld.global.nc` 加载。** 在 CUDA C++ / PTX 中，给激活输入指针标 `const __restrict__`（或走非相干只读缓存 `ld.global.nc`）会允许 `nvcc`/`ptxas` 把全局内存读**提前重排到 `cudaGridDependencySynchronize()`（`ACQBULK`）之前**，导致次级 kernel 静默读到上游尚未写完或未初始化的内存。请只对静态只读权重使用 `const __restrict__`，并用 `compute-sanitizer --tool racecheck` 验证 PDL kernel。
 * 当上游（主）kernel 希望提前触发下游 PDL kernel 时，在主 kernel 内部调用 `tl.extra.cuda.gdc_launch_dependents()` / `griddepcontrol.launch_dependents;` / `cudaTriggerProgrammaticLaunchCompletion()`（这与主 kernel 自身是否声明 `launch_pdl=True` 正交）。
 
