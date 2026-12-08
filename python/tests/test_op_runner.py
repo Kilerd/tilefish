@@ -361,6 +361,139 @@ def test_prepare_op_validates_op_and_trust_anchor(tmp_path):
         runtime.prepare_op(scale, manifest=d, trust_directory=True)
 
 
+def test_prepare_op_and_run_accept_plan_set_pin_cpu(tmp_path, monkeypatch):
+    """`pin=` accepts `PlanSet.digest` for a plan set directory after verifying `plans.json` and `manifest.json`."""
+    import json
+
+    import gpu_kernels_p6 as kp6
+    import plan_fakes
+    from tilefish import _native_runtime, _plan
+
+    ps_dir = tmp_path / "set"
+    plans = [tilefish.plan(g) for g in (kp6.TILES[1], kp6.TILES[2])]
+    ps = plan_fakes.export_set(plans, ps_dir)
+    inner_digest = ps.manifest_digest
+    set_digest = ps.digest
+    assert inner_digest != set_digest
+
+    # Stub CUDA/native loading so prepare_op exercises its full pin-verification flow on CPU.
+    class _StubCuda:
+        @staticmethod
+        def init():
+            pass
+
+        @staticmethod
+        def current_device():
+            return 0
+
+        @staticmethod
+        def get_device_capability(idx):
+            return (10, 3)
+
+    class _StubTorch:
+        float32 = "torch.float32"
+        cuda = _StubCuda
+
+        @staticmethod
+        def device(kind, idx):
+            return SimpleNamespace(type=kind, index=idx)
+
+    class _StubNK:
+        tensor_names = ["x", "y"]
+
+    monkeypatch.setattr(runtime, "_torch", lambda: _StubTorch)
+    monkeypatch.setattr(_native_runtime, "load_kernel", lambda *a, **kw: _StubNK())
+
+    # 1. Both PlanSet.digest and inner Manifest.digest are accepted; runner.manifest_digest is the inner digest.
+    r_set = runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=set_digest)
+    assert r_set.manifest_digest == inner_digest
+    r_inner = runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=inner_digest)
+    assert r_inner.manifest_digest == inner_digest
+    # Also when manifest= points directly to manifest.json inside the plan set directory.
+    r_file = runtime.prepare_op(kp6.scale_add, manifest=ps_dir / "manifest.json", pin=set_digest)
+    assert r_file.manifest_digest == inner_digest
+
+    # 2. Unknown digest and individual plan digest are rejected with TilefishManifestError.
+    with pytest.raises(TilefishManifestError, match="not the manifest that was pinned"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin="0" * 64)
+    with pytest.raises(TilefishManifestError, match="not the manifest that was pinned"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=ps["tiles1"].digest)
+
+    # 3. tilefish.run(..., mode="replay", manifest=ps_dir, pin=...) shares the same pin check.
+    captured_pinned: list[bool] = []
+    monkeypatch.setattr(runtime, "_prepare", lambda *a, **kw: SimpleNamespace(results=["ok"]))
+    monkeypatch.setattr(runtime, "_run_replay", lambda prep, loaded, pinned, probes=None: captured_pinned.append(pinned))
+    assert tilefish.run(kp6.scale_add, object(), mode="replay", manifest=ps_dir, pin=set_digest) == "ok"
+    assert tilefish.run(kp6.scale_add, object(), mode="replay", manifest=ps_dir, pin=inner_digest) == "ok"
+    assert captured_pinned == [True, True]
+    with pytest.raises(TilefishManifestError, match="not the manifest that was pinned"):
+        tilefish.run(kp6.scale_add, object(), mode="replay", manifest=ps_dir, pin="0" * 64)
+
+    # 4. In-memory mutated Manifest is refused even when directory has valid plans.json.
+    m_obj = Manifest.load(ps_dir)
+    m_obj.doc["kernels"][0]["shared"] = int(m_obj.doc["kernels"][0].get("shared", 0)) + 16
+    with pytest.raises(TilefishManifestError, match="pins manifest digest"):
+        runtime.prepare_op(kp6.scale_add, manifest=m_obj, pin=set_digest)
+
+    # 5. Swapping manifest.json + cubins with another valid export is refused under PlanSet.digest.
+    other_dir = tmp_path / "other"
+    other_built = [fake_build(s, arch="sm_103") for s in compile_specs(scale)]
+    write_manifest(other_built, other_dir / "manifest.json", cubins=True)
+    saved_manifest = (ps_dir / "manifest.json").read_bytes()
+    saved_cubins = {p.name: p.read_bytes() for p in ps_dir.glob("*.cubin")}
+    for p in other_dir.glob("*.cubin"):
+        (ps_dir / p.name).write_bytes(p.read_bytes())
+    (ps_dir / "manifest.json").write_bytes((other_dir / "manifest.json").read_bytes())
+    runtime.clear_caches()
+    with pytest.raises(TilefishManifestError, match="pins manifest digest"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=set_digest)
+    with pytest.raises(TilefishManifestError, match="pins manifest digest"):
+        tilefish.run(kp6.scale_add, object(), mode="replay", manifest=ps_dir, pin=set_digest)
+    # Restore valid manifest.json and cubins (removing extra cubins copied from other_dir).
+    for p in ps_dir.glob("*.cubin"):
+        if p.name not in saved_cubins:
+            p.unlink()
+    (ps_dir / "manifest.json").write_bytes(saved_manifest)
+    for name, raw in saved_cubins.items():
+        (ps_dir / name).write_bytes(raw)
+    runtime.clear_caches()
+
+    # 6. Tampered plans.json (edited without re-digesting) is refused under PlanSet.digest,
+    #    while pinning the inner manifest directly still works.
+    saved_plans_json = (ps_dir / "plans.json").read_bytes()
+    edited_index = json.loads(saved_plans_json)
+    edited_index["arch"] = "sm_90"
+    (ps_dir / "plans.json").write_text(json.dumps(edited_index))
+    with pytest.raises(TilefishManifestError, match="was edited"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=set_digest)
+    assert runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=inner_digest).manifest_digest == inner_digest
+
+    # 7. Tampered plans.json with a forged valid set_digest != pin is refused.
+    forged_index = json.loads(saved_plans_json)
+    forged_index["manifest_digest"] = "f" * 64
+    forged_index["set_digest"] = _plan.set_digest(forged_index)
+    (ps_dir / "plans.json").write_text(json.dumps(forged_index))
+    with pytest.raises(TilefishManifestError, match="does not match the plan set digest"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=set_digest)
+
+    # 8. Symlink plans.json is refused.
+    alt_plans = tmp_path / "alt_plans.json"
+    alt_plans.write_bytes(saved_plans_json)
+    (ps_dir / "plans.json").unlink()
+    (ps_dir / "plans.json").symlink_to(alt_plans)
+    with pytest.raises(TilefishManifestError, match="symbolic link"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=set_digest)
+    (ps_dir / "plans.json").unlink()
+    (ps_dir / "plans.json").write_bytes(saved_plans_json)
+
+    # 9. Tampered cubin on disk is refused under PlanSet.digest (inner manifest verification intact).
+    cubin = ps_dir / next(iter(saved_cubins))
+    cubin.write_bytes(cubin.read_bytes() + b"\x00")
+    runtime.clear_caches()
+    with pytest.raises(TilefishManifestError):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=set_digest)
+
+
 def test_op_runner_enforces_sm_partition_and_allocates_on_stream_cpu():
     import contextlib
 

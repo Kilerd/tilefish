@@ -1614,3 +1614,71 @@ def test_cuda_graph_scratch_no_private_pool_leak_on_destroy(tmp_path, api):
         assert torch.cuda.memory_reserved() == rg0
         assert torch.cuda.memory_allocated() == ag0
         assert len(_native_runtime._workspaces) == wg0
+
+
+def test_prepare_op_and_run_accept_plan_set_digest_gpu(tmp_path):
+    """`prepare_op` and `tilefish.run` accept `PlanSet.digest` for an exported plan set directory,
+    keep accepting the inner `Manifest.digest`, and reject bad pins or tampered files."""
+    import json
+
+    ps_dir = tmp_path / "plan_set"
+    ps = runtime.export([kp6.TILES[1], kp6.TILES[2]], ps_dir)
+    assert ps.digest != ps.manifest_digest
+
+    x = torch.randn((128,), dtype=torch.float32, device="cuda")
+    ref_scale_add = x * 3.0 + 7.0
+    ref_halve = x * 0.5
+
+    # 1. PlanSet.digest works for both extern and kernel ops via prepare_op and tilefish.run.
+    r_ext = runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=ps.digest)
+    assert r_ext.manifest_digest == ps.manifest_digest
+    assert torch.equal(r_ext(x, k=3, c=7), ref_scale_add)
+
+    r_ker = runtime.prepare_op(kp6.halve, manifest=ps_dir, pin=ps.digest)
+    assert r_ker.manifest_digest == ps.manifest_digest
+    assert torch.equal(r_ker(x), ref_halve)
+
+    y_run = tilefish.run(kp6.halve, x, mode="replay", manifest=ps_dir, pin=ps.digest)
+    assert torch.equal(y_run, ref_halve)
+
+    # 2. Inner manifest digest still works.
+    r_inner = runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=ps.manifest_digest)
+    assert r_inner.manifest_digest == ps.manifest_digest
+    assert torch.equal(r_inner(x, k=3, c=7), ref_scale_add)
+
+    # 3. Unknown digest and single-plan digest are rejected.
+    with pytest.raises(TilefishManifestError, match="not the manifest that was pinned"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin="0" * 64)
+    with pytest.raises(TilefishManifestError, match="not the manifest that was pinned"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=ps["tiles1"].digest)
+    with pytest.raises(TilefishManifestError, match="not the manifest that was pinned"):
+        tilefish.run(kp6.halve, x, mode="replay", manifest=ps_dir, pin="0" * 64)
+
+    # 4. Tampered manifest.json (replaced with another valid export) is rejected under PlanSet.digest.
+    other_dir = tmp_path / "other_manifest"
+    runtime.export(kp6.halve, other_dir)
+    saved_manifest = (ps_dir / "manifest.json").read_bytes()
+    (ps_dir / "manifest.json").write_bytes((other_dir / "manifest.json").read_bytes())
+    runtime.clear_caches()
+    with pytest.raises(TilefishManifestError, match="pins manifest digest"):
+        runtime.prepare_op(kp6.halve, manifest=ps_dir, pin=ps.digest)
+    with pytest.raises(TilefishManifestError, match="pins manifest digest"):
+        tilefish.run(kp6.halve, x, mode="replay", manifest=ps_dir, pin=ps.digest)
+    (ps_dir / "manifest.json").write_bytes(saved_manifest)
+    runtime.clear_caches()
+
+    # 5. Tampered plans.json is rejected under PlanSet.digest.
+    saved_plans = (ps_dir / "plans.json").read_bytes()
+    edited = json.loads(saved_plans)
+    edited["arch"] = "sm_90"
+    (ps_dir / "plans.json").write_text(json.dumps(edited))
+    with pytest.raises(TilefishManifestError, match="was edited"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=ps.digest)
+    (ps_dir / "plans.json").write_bytes(saved_plans)
+
+    # 6. Tampered cubin is rejected under PlanSet.digest.
+    cubin = next(ps_dir.glob("*.cubin"))
+    cubin.write_bytes(cubin.read_bytes() + b"\x00")
+    runtime.clear_caches()
+    with pytest.raises(TilefishManifestError):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=ps.digest)

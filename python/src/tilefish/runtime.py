@@ -910,6 +910,47 @@ def _load_manifest(manifest: Any, instrumented: bool = False) -> Manifest:
     return loaded
 
 
+def _verify_manifest_pin(loaded: Manifest, manifest: Any, pin: "str | None") -> str:
+    """Return the verified manifest digest of ``loaded``, checking ``pin`` when given.
+
+    ``pin`` may be the manifest's own digest (``Manifest.digest``) or, when ``loaded`` is the ``manifest.json``
+    of an exported plan set directory (with ``plans.json`` alongside it), the plan set's digest
+    (``PlanSet.digest``): ``plans.json`` is verified first (strict JSON, schema, and ``set_digest`` matching
+    ``pin``), and then its recorded ``manifest_digest`` is verified against ``loaded``'s actual digest.
+    """
+    actual_digest = (
+        loaded._verified_digest
+        if (not isinstance(manifest, Manifest) and loaded._verified_digest is not None)
+        else loaded.digest
+    )
+    if pin is None or actual_digest == pin:
+        return actual_digest
+    from . import _plan
+
+    directory = pathlib.Path(loaded.directory)
+    plan_set_file = directory / _plan.PLAN_SET_NAME
+    if loaded.path.name == MANIFEST_NAME and (plan_set_file.is_symlink() or plan_set_file.is_file()):
+        index = _plan.read_plan_set(directory)
+        if index["set_digest"] == pin:
+            if actual_digest != index["manifest_digest"]:
+                raise TilefishManifestError(
+                    f"the plan set in {str(directory)!r} pins manifest digest {index['manifest_digest']}, "
+                    f"but the manifest in {str(directory)!r} has digest {actual_digest}: "
+                    "it is not the manifest that was pinned (it was changed, or it is another export)"
+                )
+            return actual_digest
+        raise TilefishManifestError(
+            f"the manifest in {str(directory)!r} has digest {actual_digest} "
+            f"(and its plan set has digest {index['set_digest']}), but pin= says {pin}: "
+            "it is not the manifest that was pinned and does not match the plan set digest "
+            "(it was changed, or it is another export)"
+        )
+    raise TilefishManifestError(
+        f"the manifest in {str(loaded.directory)!r} has digest {actual_digest}, but pin= says {pin}: "
+        "it is not the manifest that was pinned (it was changed, or it is another export)"
+    )
+
+
 def _current_ir(prep: "_Prepared", cap: int, built_with: "str | None") -> "tuple[str | None, str | None]":
     """``(IR digest, Triton version)`` of the kernel this process holds for the spec, or no digest where it cannot be made or compared.
 
@@ -1987,7 +2028,9 @@ def prepare_op(
     """Verify and load a single operator (``@tilefish.extern``, ``@tilefish.kernel``, or :class:`~tilefish.lower.LoweredKernel`)
     from a manifest once, returning a reusable callable :class:`OpRunner` for low-overhead eager and CUDA graph replay.
 
-    All one-time checks happen here: trust anchor validation (``pin=`` or ``trust_directory=True``), manifest and cubin digest
+    All one-time checks happen here: trust anchor validation (``pin=`` — either ``Manifest.digest`` or, for an exported
+    plan set directory containing ``plans.json``, ``PlanSet.digest``, which verifies ``plans.json`` first and then checks
+    ``manifest.json`` against its recorded ``manifest_digest`` — or ``trust_directory=True``), manifest and cubin digest
     verification, Triton/Gluon/CuTe IR staleness checks (under :func:`tilefish._ir.frontend_scope` so the frontend runs once per
     distinct kernel configuration), launch config validation, and CUDA module loading. The returned runner freezes the verified
     manifest/cubins (no hot-reload; call ``prepare_op`` again after re-exporting), the target CUDA ``device``, the selected
@@ -2008,8 +2051,8 @@ def prepare_op(
         )
     if trust_directory is not True and trust_directory is not False:
         raise TilefishRuntimeError(f"trust_directory= is True or False, got {trust_directory!r}")
-    if pin is not None and not (isinstance(pin, str) and len(pin) == 64 and all(c in "0123456789abcdef" for c in pin)):
-        raise TilefishRuntimeError(f"pin= is the 64 lowercase hex digits of a manifest digest, got {pin!r}")
+    if pin is not None and not _is_hex64(pin):
+        raise TilefishRuntimeError(f"pin= is the 64 lowercase hex digits of a manifest or plan set digest, got {pin!r}")
     if pin is not None and trust_directory:
         raise TilefishRuntimeError(
             "pass either pin= (a manifest with another digest is refused) or trust_directory=True (whatever the directory "
@@ -2017,17 +2060,12 @@ def prepare_op(
         )
     if pin is None and not trust_directory:
         raise TilefishRuntimeError(
-            "prepare_op needs a trust anchor: pass pin=<the manifest's digest> (Manifest.digest, which export returns) "
+            "prepare_op needs a trust anchor: pass pin=<the manifest's digest> (Manifest.digest or PlanSet.digest, which export returns) "
             "or trust_directory=True to run whatever the directory holds"
         )
 
     loaded = _load_manifest(manifest, instrumented=False)
-    actual_digest = loaded._verified_digest if (not isinstance(manifest, Manifest) and loaded._verified_digest is not None) else loaded.digest
-    if pin is not None and actual_digest != pin:
-        raise TilefishManifestError(
-            f"the manifest in {str(loaded.directory)!r} has digest {actual_digest}, but pin= says {pin}: "
-            "it is not the manifest that was pinned (it was changed, or it is another export)"
-        )
+    actual_digest = _verify_manifest_pin(loaded, manifest, pin)
 
     torch = _torch()
     if hasattr(torch.cuda, "init"):
@@ -2176,7 +2214,9 @@ def run(
     there and nowhere else.
 
     A replay needs a trust anchor, one of ``pin`` and ``trust_directory``, and refuses to run without. ``pin`` is the
-    digest of the manifest (``Manifest.digest``, what ``export`` returns, kept somewhere you trust): a manifest with any
+    digest of the manifest (``Manifest.digest``, what ``export`` returns, kept somewhere you trust) or, for an exported
+    plan set directory containing ``plans.json``, the plan set's digest (``PlanSet.digest``, which verifies ``plans.json``
+    first and checks ``manifest.json`` against its recorded ``manifest_digest``): a manifest with any
     other digest is refused, so the directory is trusted only as far as the digest you hold. ``trust_directory=True`` says
     that you trust whatever the directory holds, which is what whoever can write it makes it (the digests sit next to the
     files they describe); it is for a directory you wrote yourself a moment ago, and is not combined with ``pin``. For a
@@ -2212,8 +2252,8 @@ def run(
         raise TilefishRuntimeError(f"trust_directory= is True or False, got {trust_directory!r}")
     if mode != "replay" and trust_directory:
         raise TilefishRuntimeError(f"trust_directory= is for mode='replay'; mode {mode!r} runs no manifest to trust")
-    if pin is not None and not (isinstance(pin, str) and len(pin) == 64 and all(c in "0123456789abcdef" for c in pin)):
-        raise TilefishRuntimeError(f"pin= is the 64 lowercase hex digits of a manifest digest, got {pin!r}")
+    if pin is not None and not _is_hex64(pin):
+        raise TilefishRuntimeError(f"pin= is the 64 lowercase hex digits of a manifest or plan set digest, got {pin!r}")
     if mode == "replay":
         if pin is not None and trust_directory:
             raise TilefishRuntimeError(
@@ -2245,12 +2285,7 @@ def run(
                 f"probes= replays an instrumented export (tilefish.runtime.export(..., instrument=True), docs/en/instrument.md), and the manifest in "
                 f"{str(loaded.directory)!r} is a production one, whose binaries record nothing"
             )
-        actual_digest = loaded._verified_digest if (not isinstance(manifest, Manifest) and loaded._verified_digest is not None) else loaded.digest
-        if pin is not None and actual_digest != pin:
-            raise TilefishManifestError(
-                f"the manifest in {str(loaded.directory)!r} has digest {actual_digest}, but pin= says {pin}: "
-                "it is not the manifest that was pinned (it was changed, or it is another export)"
-            )
+        _verify_manifest_pin(loaded, manifest, pin)
     if is_library:
         return _run_library(op, args, kwargs, mode, loaded)
     assert target is not None
