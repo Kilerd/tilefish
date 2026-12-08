@@ -358,6 +358,10 @@ impl NativeContext {
 
     /// Eagerly load (or reuse) and retain the embedded zeroing kernels for this context.
     ///
+    /// Intended for primary contexts only (such as `_native_runtime.load_zero_kernels`): retaining
+    /// the returned `NativeZeroKernels` on a green context keeps that green context pinned and
+    /// prevents `GreenContext::try_destroy` until the handle is dropped.
+    ///
     /// Returns `None` when PTX JIT is unavailable so callers fall back to `cuMemsetD8Async`.
     fn try_load_zero_kernels(&self, py: Python<'_>) -> PyResult<Option<NativeZeroKernels>> {
         let _keep = KeepCurrent::new(py)?;
@@ -390,9 +394,10 @@ pub(crate) struct NativeZeroKernels {
 
 #[pymethods]
 impl NativeZeroKernels {
-    /// Number of live `Arc<ZeroKernels>` owners sharing this loaded zeroing-kernel handle.
+    /// Testing-only diagnostic: number of live `Arc<ZeroKernels>` owners sharing this loaded
+    /// zeroing-kernel handle.
     #[getter]
-    fn strong_count(&self) -> usize {
+    fn _strong_count(&self) -> usize {
         Arc::strong_count(&self.kernels)
     }
 }

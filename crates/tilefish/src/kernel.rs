@@ -15,8 +15,10 @@
 //!
 //! A launch goes on the stream the caller gives (cudarc's `CudaStream`, checked to be of the kernel's context; or, for a handle that
 //! nothing owns, `unsafe` [`Kernel::launch_raw`]). A CUDA graph is captured by launching tensors made of regions
-//! ([`DevicePtr::from_raw`](crate::DevicePtr::from_raw)) on the capturing stream: the driver copies `kernelParams` at the call. A
-//! launch of tensors made of cudarc slices on a capturing stream is refused.
+//! ([`DevicePtr::from_raw`](crate::DevicePtr::from_raw)) on the capturing stream: the driver copies `kernelParams` at the call. The
+//! captured [`Kernel`] handle must also stay alive for as long as the graph may be replayed (the module cache holds only weak
+//! references, so dropping the last [`Kernel`] sharing the module unloads it). A launch of tensors made of cudarc slices on a capturing
+//! stream is refused.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -362,7 +364,9 @@ impl Kernel {
     /// context, whether cudarc tracks it or not: a graph holds the slices' addresses with nothing to keep the slices alive, and
     /// replaying it (which is safe) after they are freed would write into memory that something else uses. The regions are made with
     /// `unsafe` [`DevicePtr::from_raw`](crate::DevicePtr::from_raw), whose contract includes that the graph is not replayed after the
-    /// memory it captured is gone; the launch itself may be this method or [`Kernel::launch_raw`] (regions are not looked at). The
+    /// memory it captured is gone; the caller must likewise keep the [`Kernel`] handle alive for as long as the captured graph may be
+    /// replayed (the module cache holds only weak references, so dropping the last [`Kernel`] sharing the module unloads it). The launch
+    /// itself may be this method or [`Kernel::launch_raw`] (regions are not looked at). The
     /// check is made when the call is made: a capture begun on `stream` by another thread while the call runs is not excluded by this
     /// crate. For a raw handle that cudarc does not own, see [`Kernel::launch_raw`].
     pub fn launch(&self, stream: &CudaStream, tensors: &mut [TensorArg<'_>]) -> Result<()> {

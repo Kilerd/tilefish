@@ -883,196 +883,9 @@ print("NATIVE_CAP_OK")
             assert "NATIVE_CAP_OK" in proc.stdout
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    [
-        "stream_runner_dropped",
-        "stream_runner_dropped_with_library_churn",
-        "shared_arena_dropped_with_library_churn",
-        "trust_directory_runner_replaced_with_library_churn",
-    ],
-)
-def test_captured_graph_survives_runner_drop_without_clear_caches(tmp_path, scenario):
-    """Dropping or replacing a PlanRunner / SharedArena without calling clear_caches() must not unload
-    the native zeroing kernel library referenced by an already-captured torch.cuda.CUDAGraph.
-
-    Each scenario runs in an isolated subprocess because premature cuLibraryUnload causes a SIGSEGV
-    inside g.replay() that would terminate the parent pytest process."""
-    drv_mod = _cuda._driver()
-    torch.zeros(1, device="cuda")
-    _ctx, _ctx_key, dev = _zero._current_context_and_key(drv_mod)
-    (mode,) = _cuda._check(
-        drv_mod.cuDeviceGetAttribute(drv_mod.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_MODE, dev),
-        "cuDeviceGetAttribute(COMPUTE_MODE)",
-    )
-    if int(mode) == int(drv_mod.CUcomputemode.CU_COMPUTEMODE_EXCLUSIVE_PROCESS):
-        pytest.skip("GPU is in Exclusive_Process compute mode; subprocess cannot share device")
-
-    @tilefish.graph
-    def zero_small_graph(x: Tensor[8, 64, f32]):
-        return tilefish.zeros_like(x)
-
-    if scenario == "shared_arena_dropped_with_library_churn":
-        export_dir = tmp_path / "plan_set"
-        exported_obj = runtime.export([zero_small_graph], export_dir, overwrite=True)
-    else:
-        export_dir = tmp_path / "plan_single"
-        exported_obj = runtime.export(zero_small_graph, export_dir, overwrite=True)
-
-    common = f"""
-import gc, os, pathlib, torch, tilefish
-from cuda.bindings import driver as drv
-from tilefish import Tensor, _cuda, _zero, f32, runtime
-
-torch.zeros(1, device="cuda")
-
-@tilefish.graph
-def zero_small_graph(x: Tensor[8, 64, f32]):
-    return tilefish.zeros_like(x)
-
-def churn_libraries(count: int = 16) -> None:
-    drv_mod = _cuda._driver()
-    ptx_bytes = _zero.ZERO_PTX.encode("ascii") + b"\\x00"
-    libs = [
-        _cuda._check(drv_mod.cuLibraryLoadData(ptx_bytes, [], [], 0, [], [], 0), "cuLibraryLoadData")[0]
-        for _ in range(count)
-    ]
-    for lib in libs:
-        drv_mod.cuLibraryUnload(lib)
-
-EXPORT_DIR = pathlib.Path({str(export_dir)!r})
-DIGEST = {exported_obj.digest!r}
-runtime.clear_caches()
-s = torch.cuda.Stream()
-x = torch.randn((8, 64), dtype=torch.float32, device="cuda")
-y = torch.full((8, 64), 9.0, dtype=torch.float32, device="cuda")
-"""
-
-    if scenario == "stream_runner_dropped":
-        body = """
-r = runtime.prepare(zero_small_graph, mode="replay", plan=EXPORT_DIR, pin=DIGEST, ordering="stream")
-assert r._can_run_native(), "expected NativePlanExecutor fast path"
-g1 = torch.cuda.CUDAGraph(keep_graph=True)
-with torch.cuda.graph(g1, stream=s):
-    r(x, outputs=y)
-s.synchronize()
-
-cu_g1 = drv.CUgraph(g1.raw_cuda_graph())
-_, n1 = _cuda._check(drv.cuGraphGetNodes(cu_g1, 0), "cuGraphGetNodes(count)")
-nodes1, _ = _cuda._check(drv.cuGraphGetNodes(cu_g1, n1), "cuGraphGetNodes")
-types1 = [_cuda._check(drv.cuGraphNodeGetType(nd), "cuGraphNodeGetType")[0].name for nd in nodes1]
-assert types1 == ["CU_GRAPH_NODE_TYPE_KERNEL"], f"expected single KERNEL node, got {types1}"
-fn1 = int(_cuda._check(drv.cuGraphKernelNodeGetParams(nodes1[0]), "cuGraphKernelNodeGetParams")[0].func)
-
-del r
-gc.collect()
-
-r2 = runtime.prepare(zero_small_graph, mode="replay", plan=EXPORT_DIR, pin=DIGEST, ordering="stream")
-g2 = torch.cuda.CUDAGraph(keep_graph=True)
-with torch.cuda.graph(g2, stream=s):
-    r2(x, outputs=y)
-s.synchronize()
-cu_g2 = drv.CUgraph(g2.raw_cuda_graph())
-nodes2, _ = _cuda._check(drv.cuGraphGetNodes(cu_g2, 1), "cuGraphGetNodes")
-fn2 = int(_cuda._check(drv.cuGraphKernelNodeGetParams(nodes2[0]), "cuGraphKernelNodeGetParams")[0].func)
-del r2, g2
-gc.collect()
-
-y.fill_(9.0)
-torch.cuda.synchronize()
-with torch.cuda.stream(s):
-    g1.replay()
-s.synchronize()
-assert bool((y == 0.0).all()), "expected g1.replay() to zero output tensor"
-assert fn1 == fn2, f"zeroing kernel library was unloaded and reloaded across runner drop: {hex(fn1)} != {hex(fn2)}"
-print("SCENARIO_OK")
-"""
-    elif scenario == "stream_runner_dropped_with_library_churn":
-        body = """
-r = runtime.prepare(zero_small_graph, mode="replay", plan=EXPORT_DIR, pin=DIGEST, ordering="stream")
-assert r._can_run_native(), "expected NativePlanExecutor fast path"
-g1 = torch.cuda.CUDAGraph()
-with torch.cuda.graph(g1, stream=s):
-    r(x, outputs=y)
-s.synchronize()
-
-del r
-gc.collect()
-churn_libraries(16)
-
-y.fill_(9.0)
-torch.cuda.synchronize()
-with torch.cuda.stream(s):
-    g1.replay()
-s.synchronize()
-assert bool((y == 0.0).all()), "expected g1.replay() to zero output tensor"
-print("SCENARIO_OK")
-"""
-    elif scenario == "shared_arena_dropped_with_library_churn":
-        body = """
-sa = runtime.share_arena([zero_small_graph], mode="replay", plan=EXPORT_DIR, pin=DIGEST)
-sa.prepare()
-assert sa.runner(zero_small_graph)._can_run_native(), "expected NativePlanExecutor fast path"
-g1 = torch.cuda.CUDAGraph()
-with torch.cuda.graph(g1, stream=s):
-    sa.run(zero_small_graph, x, outputs=y)
-s.synchronize()
-
-del sa
-gc.collect()
-churn_libraries(16)
-
-y.fill_(9.0)
-torch.cuda.synchronize()
-with torch.cuda.stream(s):
-    g1.replay()
-s.synchronize()
-assert bool((y == 0.0).all()), "expected g1.replay() to zero output tensor"
-print("SCENARIO_OK")
-"""
-    else:
-        assert scenario == "trust_directory_runner_replaced_with_library_churn"
-        body = """
-r1 = runtime.prepare(zero_small_graph, mode="replay", plan=EXPORT_DIR, trust_directory=True)
-assert r1._can_run_native(), "expected NativePlanExecutor fast path"
-del r1
-g1 = torch.cuda.CUDAGraph()
-with torch.cuda.graph(g1, stream=s):
-    tilefish.run(zero_small_graph, x, outputs=y, mode="replay", plan=EXPORT_DIR, trust_directory=True)
-s.synchronize()
-
-# Bump plan.json mtime so trust_directory=True detects a directory change and replaces the cached PlanRunner.
-plan_json = EXPORT_DIR / "plan.json"
-st = plan_json.stat()
-os.utime(plan_json, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
-r2 = runtime.prepare(zero_small_graph, mode="replay", plan=EXPORT_DIR, trust_directory=True)
-del r2
-gc.collect()
-churn_libraries(16)
-
-y.fill_(9.0)
-torch.cuda.synchronize()
-with torch.cuda.stream(s):
-    g1.replay()
-s.synchronize()
-assert bool((y == 0.0).all()), "expected g1.replay() to zero output tensor"
-print("SCENARIO_OK")
-"""
-
-    proc = subprocess.run(
-        [sys.executable, "-X", "faulthandler", "-u", "-c", common + body],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
-    assert proc.returncode == 0, (
-        f"scenario={scenario} exited with rc={proc.returncode}\n"
-        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    )
-    assert "SCENARIO_OK" in proc.stdout, (
-        f"scenario={scenario} missing SCENARIO_OK\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    )
+# Subprocess regression scenarios covering PlanRunner / SharedArena drop across captured CUDA graphs live in
+# tests/test_gpu_zero_kernel_graph_lifetime.py so the parent process never initializes CUDA (allowing execution
+# on Exclusive_Process GPUs when that module is run in its own pytest invocation).
 
 
 def test_clear_caches_unloads_native_zero_kernels_without_leak(tmp_path):
@@ -1112,12 +925,12 @@ def test_clear_caches_unloads_native_zero_kernels_without_leak(tmp_path):
     assert 0 in _native_runtime._zero_kernels
     zk = _native_runtime._zero_kernels[0]
     zk_weak = weakref.ref(zk)
-    assert zk.strong_count >= 2, f"expected cache + executor to share ZeroKernels, got {zk.strong_count}"
+    assert zk._strong_count >= 2, f"expected cache + executor to share ZeroKernels, got {zk._strong_count}"
 
     # Dropping r1 leaves only _native_runtime._zero_kernels holding Arc<ZeroKernels>; module stays loaded.
     del r1
     gc.collect()
-    assert zk.strong_count == 1, f"expected only _native_runtime to retain ZeroKernels, got {zk.strong_count}"
+    assert zk._strong_count == 1, f"expected only _native_runtime to retain ZeroKernels, got {zk._strong_count}"
 
     r2 = runtime.prepare(zero_small_unload, mode="replay", plan=pdir, pin=p.digest, ordering="stream")
     g2, fn2 = capture_zero_func(r2)
@@ -1127,7 +940,7 @@ def test_clear_caches_unloads_native_zero_kernels_without_leak(tmp_path):
     gc.collect()
     assert zk_weak() is not None, "NativeZeroKernels must remain strongly retained until clear_caches()"
 
-    # clear_caches() releases the sole remaining owner (strong_count 1 -> 0), executing cuLibraryUnload.
+    # clear_caches() releases the sole remaining owner (_strong_count 1 -> 0), executing cuLibraryUnload.
     runtime.clear_caches()
     gc.collect()
     assert not _native_runtime._zero_kernels

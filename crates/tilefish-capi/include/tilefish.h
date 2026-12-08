@@ -8,7 +8,9 @@
  *  - Every function that can fail returns a tilefish_status (TILEFISH_OK is 0) and writes its result through an out-parameter, which is NULL
  *    after a failure; tilefish_last_error has the details of the last failure of the thread.
  *  - A handle is made by a *_load, *_create or *_instantiate function and freed by its *_destroy function (NULL is a no-op there). Handles are
- *    independent: a kernel keeps its context and module alive, a run its plan and arena, so they can be destroyed in any order.
+ *    independent: a kernel keeps its context and module alive, a run its plan and arena, so they can be destroyed in any order. When a
+ *    single kernel launch is captured into a caller-owned CUDA graph, keep the tilefish_kernel handle alive for as long as the graph may be
+ *    replayed (destroying the last handle sharing the module unloads it).
  *  - Strings are NUL-terminated UTF-8. A string the library returns is owned by the handle it came from (or is static) and lives as long as it.
  *  - Arrays are a pointer and a count; the pointer may be NULL when the count is 0. Nothing the caller passes is kept after a call returns,
  *    except the memory regions of a captured plan's externals and taps and of a weighted run's weights (see tilefish_tensor).
@@ -777,7 +779,8 @@ const char *tilefish_status_name(tilefish_status status);
 const char *tilefish_kernel_stem(const struct tilefish_kernel *h);
 
 /**
- * Destroy a kernel handle (NULL is a no-op), after the launches that used it are enqueued (the driver keeps what they need).
+ * Destroy a kernel handle (NULL is a no-op), after the launches that used it are enqueued (the driver keeps what eager launches need;
+ * if the kernel was captured into a caller-owned CUDA graph, keep the handle alive until the graph will no longer be replayed).
  *
  * # Safety
  *
@@ -860,7 +863,9 @@ tilefish_status tilefish_kernel_check(const struct tilefish_kernel *kernel,
  * # Safety
  *
  * `kernel` is a live handle; `stream` is a valid stream of its context (or NULL) for the call; `tensors` points at `n_tensors` tensors (and
- * `given` at `n_given` values), valid for the call, each tensor's region as `tilefish_tensor` says.
+ * `given` at `n_given` values), valid for the call, each tensor's region as `tilefish_tensor` says. If `stream` is capturing a caller-owned
+ * CUDA graph, `kernel` must remain alive for as long as the captured graph may be replayed (destroying the last handle sharing its module
+ * unloads the module).
  */
 tilefish_status tilefish_kernel_launch(const struct tilefish_kernel *kernel,
                                        CUstream stream,

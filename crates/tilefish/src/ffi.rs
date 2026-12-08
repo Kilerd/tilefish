@@ -787,8 +787,10 @@ impl Kernel {
     /// current on this thread for the call, and what was current is put back afterwards (also when the launch fails).
     ///
     /// **This is how a CUDA graph is captured**, with tensors made of regions ([`DevicePtr::from_raw`](crate::DevicePtr::from_raw)):
-    /// a graph holds the addresses it captured and nothing that keeps the memory alive, so it is the host's (see the contract of
-    /// `from_raw`) that the graph is not replayed after the memory is gone.
+    /// a graph holds the addresses it captured and nothing that keeps the memory or the kernel's loaded module alive, so it is the
+    /// host's responsibility (see the contract of `from_raw`) that the graph is not replayed after the captured memory is gone or
+    /// after this [`Kernel`] handle is dropped (the module cache holds only weak references, so dropping the last [`Kernel`] sharing
+    /// the module unloads it).
     ///
     /// A tensor made of a cudarc slice is used by its address here: cudarc's event tracking is for its own streams, so nothing
     /// orders this launch against other streams' use of the memory, or a later free of it against this launch. That is the caller's,
@@ -801,7 +803,9 @@ impl Kernel {
     ///   context, a destroyed stream or a pointer that is not a stream is undefined behavior in the driver, and it must stay valid
     ///   until this returns;
     /// * the tensors' memory must stay allocated until the launch has completed on `stream`, which this call does not wait for, and
-    ///   it must be ordered against the other streams that use it (nothing here is).
+    ///   it must be ordered against the other streams that use it (nothing here is);
+    /// * if `stream` is capturing a CUDA graph, this [`Kernel`] handle must stay alive for as long as the captured graph (or any
+    ///   executable instantiated from it) may be replayed, because dropping the last [`Kernel`] sharing its module unloads the module.
     #[allow(unsafe_code)]
     pub unsafe fn launch_raw(&self, stream: sys::CUstream, tensors: &[TensorArg<'_>]) -> Result<()> {
         // SAFETY: the caller's contract is this function's.

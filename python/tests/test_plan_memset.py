@@ -629,11 +629,15 @@ def test_native_runtime_load_zero_kernels_retains_and_clear_caches_synchronizes_
             if self.fail_sync:
                 raise RuntimeError("capture active")
 
-    fake_ctx = FakeCtx()
+        def __del__(self) -> None:
+            events.append("drop_ctx")
+
+    ctx_box: list[FakeCtx] = [FakeCtx()]
 
     def fake_context_for(dev: int):
-        _native_runtime._contexts[dev] = fake_ctx
-        return fake_ctx
+        ctx = ctx_box[0]
+        _native_runtime._contexts[dev] = ctx
+        return ctx
 
     # Ensure torch CUDA sync branch is not taken so we deterministically exercise ctx.synchronize().
     class FakeTorchCuda:
@@ -650,34 +654,36 @@ def test_native_runtime_load_zero_kernels_retains_and_clear_caches_synchronizes_
 
     try:
         # 1. None (PTX JIT fallback) is not stored in _zero_kernels.
-        fake_ctx.return_none = True
+        ctx_box[0].return_none = True
         assert _native_runtime.load_zero_kernels(0) is None
         assert not _native_runtime._zero_kernels
-        assert fake_ctx.load_calls == 1
+        assert ctx_box[0].load_calls == 1
 
         # 2. Loaded handle is cached per device and reused without reloading.
-        fake_ctx.return_none = False
+        ctx_box[0].return_none = False
         h1 = _native_runtime.load_zero_kernels(0)
         assert isinstance(h1, FakeZeroHandle)
         assert _native_runtime._zero_kernels[0] is h1
         assert _native_runtime.load_zero_kernels(0) is h1
-        assert fake_ctx.load_calls == 2
+        assert ctx_box[0].load_calls == 2
 
         # 3. If synchronize fails (e.g., active capture), clear_caches must not clear or drop the handle.
         del h1
-        fake_ctx.fail_sync = True
+        ctx_box[0].fail_sync = True
         with pytest.raises(RuntimeError, match="capture active"):
             _native_runtime.clear_caches()
         assert 0 in _native_runtime._zero_kernels
         assert events == ["sync_ctx"]
 
-        # 4. Once synchronize succeeds, device is synchronized strictly before the handle is dropped.
+        # 4. Once synchronize succeeds, device is synchronized before handles drop, and handles drop before contexts.
         events.clear()
-        fake_ctx.fail_sync = False
+        ctx_box[0].fail_sync = False
+        ctx_box.clear()
         _native_runtime.clear_caches()
         assert not _native_runtime._zero_kernels
         assert not _native_runtime._contexts
-        assert events == ["sync_ctx", "drop_zero"]
+        assert events == ["sync_ctx", "drop_zero", "drop_ctx"]
     finally:
-        fake_ctx.fail_sync = False
+        if ctx_box:
+            ctx_box[0].fail_sync = False
         _native_runtime.clear_caches()
