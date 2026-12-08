@@ -2146,6 +2146,14 @@ def _sample_operand(torch: Any, t: TensorType, sizes: "tuple[int, ...]", seed: i
     return out if gen_dev == device else out.to(device)
 
 
+def _index_by_identity(items: "Sequence[Value]", target: Value) -> int:
+    """Find ``target`` in ``items`` by object identity (``is``), avoiding ``Value.__eq__``."""
+    for i, item in enumerate(items):
+        if item is target:
+            return i
+    raise ValueError(f"{target!r} is not in sequence")
+
+
 def _verify_hooked(
     f: Fused,
     h: Hooked,
@@ -2171,7 +2179,7 @@ def _verify_hooked(
     k_out = outs.index(h.hook.out)
     region_in = [v for v in r.inputs if v not in held]
     extra = tuple(p.name for p in h.op.signature.tensor_inputs[len(call.inputs) :])  # (keyword-only parameters of the fused op)
-    main_idx = r.outputs.index(h.main) if h.main is not None else None
+    main_idx = _index_by_identity(r.outputs, h.main) if h.main is not None else None
     ir_digest = _region_verify_ir_digest(f, r)
     sources_key = tuple(sorted(h.sources.items()))
     seen: "set[Any]" = set() if _verified is None else _verified
@@ -2309,9 +2317,8 @@ def _verify_hooked(
                     denv[o] = val
             pending = list(steps)
             while pending:
-                step = next((s for s in pending if all(v in denv for v in s[1])), pending[0])
-                pending.remove(step)
-                kern, ins, outs_, how = step
+                idx = next((i for i, s in enumerate(pending) if all(v in denv for v in s[1])), 0)
+                kern, ins, outs_, how = pending.pop(idx)
                 out = runtime.run(kern, *[denv[v].contiguous() if how.get(v) == "materialised" else denv[v] for v in ins])
                 out = list(out) if isinstance(out, tuple) else [out]
                 for o, val in zip(outs_, out):
@@ -2465,9 +2472,8 @@ def verify(
                     denv = dict(env)
                     pending = list(steps)
                     while pending:  # in an order their values allow (a region joined to its consumer comes where its inputs are)
-                        step = next((s for s in pending if all(v in denv for v in s[1])), pending[0])
-                        pending.remove(step)
-                        kern, ins, outs, how = step
+                        idx = next((i for i, s in enumerate(pending) if all(v in denv for v in s[1])), 0)
+                        kern, ins, outs, how = pending.pop(idx)
                         res = runtime.run(kern, *[denv[v].contiguous() if how.get(v) == "materialised" else denv[v] for v in ins])
                         res = list(res) if isinstance(res, tuple) else [res]
                         for o, val in zip(outs, res):

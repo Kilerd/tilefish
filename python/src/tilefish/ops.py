@@ -312,7 +312,7 @@ def iota(x: Any, axis: int = -1, *, dtype: "DType | None" = None) -> Value:
         raise TilefishTypeError(f"iota: axis {axis!r} is invalid for {x.type} (rank {x.rank})")
     if dtype is None:
         dtype = _INDEX_DEFAULT
-    if dtype not in _INDEX_DTYPES:
+    if not isinstance(dtype, DType) or dtype not in _INDEX_DTYPES:
         raise TilefishTypeError(f"iota: dtype must be i32 or i64, got {dtype!r}")
     ax = axis % x.rank
     shape = (x.shape[ax], *(as_dim(1) for _ in x.shape[ax + 1 :]))
@@ -565,7 +565,7 @@ def cast(x: Value, dtype: DType, nan: "str | None" = None, rounding: "str | None
             "(x != 0 is what a cast to bool would mean, and is true for a NaN)"
         )
     if nan is not None:
-        if nan not in NAN_MODES:
+        if not isinstance(nan, str) or nan not in NAN_MODES:
             raise TilefishTypeError(f"to: nan must be 'canonical' or 'preserve', got {nan!r}")
         if not (x.dtype.name == "f32" and dtype.name == "bf16"):
             raise TilefishTypeError(
@@ -579,7 +579,7 @@ def cast(x: Value, dtype: DType, nan: "str | None" = None, rounding: "str | None
                 "integer cast says how it rounds, there is no default; saturate=True (the default) clamps a value out of range, saturate=False "
                 "wraps it (note 18 of the numerics contract)"
             )
-        if rounding not in ROUNDING_MODES:
+        if not isinstance(rounding, str) or rounding not in ROUNDING_MODES:
             raise TilefishTypeError(f"to: rounding must be one of {list(ROUNDING_MODES)}, got {rounding!r}")
         if saturate is None:
             saturate = True
@@ -699,7 +699,7 @@ def _arg_reduce(op: str, x: Any, axis: Any, dtype: Any, keepdims: Any) -> Value:
     (ax,) = _normalize_axes(op, x, axis)
     if dtype is _REQUIRED:
         raise TilefishTypeError(f"{op}: say the index type: dtype=i32 or dtype=i64 (it is part of the result's type)")
-    if dtype not in _INDEX_DTYPES:
+    if not isinstance(dtype, DType) or dtype not in _INDEX_DTYPES:
         raise TilefishTypeError(f"{op}: dtype must be i32 or i64, got {dtype!r}")
     if not isinstance(keepdims, bool):
         raise TilefishTypeError(f"{op}: keepdims must be True or False, got {keepdims!r}")
@@ -1116,7 +1116,7 @@ def getitem(x: Any, key: Any) -> Value:
     """
     x = _viewable("indexing", x)
     items = key if isinstance(key, tuple) else (key,)
-    if items.count(Ellipsis) > 1:
+    if sum(1 for k in items if k is Ellipsis) > 1:
         raise TilefishTypeError("indexing: at most one ... is allowed")
     consumed = sum(1 for k in items if k is not Ellipsis)
     if consumed > x.rank:
@@ -1131,7 +1131,7 @@ def getitem(x: Any, key: Any) -> Value:
     axis = 0
     for k in expanded:
         if isinstance(k, slice):
-            if k != slice(None):
+            if k.start is not None or k.stop is not None or k.step is not None:
                 raise TilefishTypeError(
                     f"indexing {x.ref}: only integers, ':' and '...' are indices; take a range with .split(size, axis=...)"
                 )
@@ -1167,7 +1167,7 @@ def _oob(op: str, oob: Any, allowed: "tuple[str, ...]") -> str:
             f"{op}: say what an index out of range does: oob={' or '.join(repr(a) for a in allowed)} (an index is device data, which "
             "nothing checks before the kernel reads it)"
         )
-    if oob not in allowed:
+    if not isinstance(oob, str) or oob not in allowed:
         raise TilefishTypeError(f"{op}: oob must be {' or '.join(repr(a) for a in allowed)}, got {oob!r}")
     return str(oob)
 
@@ -1329,7 +1329,7 @@ def store(target: Any, key: Any, value: Any) -> None:
     """
     if not isinstance(target, Value):
         raise TilefishTypeError(f"store: target must be a traced tensor, got {type(target).__name__}")
-    if not (key is Ellipsis or (isinstance(key, slice) and key == slice(None))):
+    if not (key is Ellipsis or (isinstance(key, slice) and key.start is None and key.stop is None and key.step is None)):
         raise TilefishTypeError(f"store into '{target.name}': only whole-tensor assignment `param[...] = value` is supported")
     if target.access not in ("inout", "out"):
         raise TilefishTypeError(
