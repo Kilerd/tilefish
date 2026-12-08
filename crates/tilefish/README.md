@@ -101,7 +101,13 @@ on the device, on every stream: a host that loads convolutions while work runs
 makes `CudnnHandle::new(&ctx)` at start-up, before it queues any, and keeps it,
 so that no load makes a handle (the first run of a cuDNN engine, a load's
 canary, may wait too while CUDA loads its kernels: load them at start-up as
-well). The entry of an operator declared
+well). The GEMMs of one CUDA context share one cuBLASLt handle, destroyed with
+the last of them, and `cublasLtDestroy` waits for the whole device, which fails
+while any stream of the context is being captured into a CUDA graph (on any
+thread, in any capture mode) and invalidates that capture: a host that may drop
+its last GEMM while another thread captures holds the handle,
+`CublasLtHandle::existing(&ctx)` (once a GEMM is loaded: it never makes one),
+for as long as it runs. The entry of an operator declared
 with an implementation per architecture (`@tilefish.extern(by_arch=...)`) says
 which one it is (`Entry::implementation`: its own architecture, `"fallback"`,
 or the name of an implementation that several architectures share; a Triton

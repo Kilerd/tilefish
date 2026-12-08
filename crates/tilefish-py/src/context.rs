@@ -1,5 +1,7 @@
 //! Phase 2 (GPU): CUDA context management, stream borrowing, and PyTorch CUDA library preloading.
 
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use pyo3::prelude::*;
@@ -307,8 +309,7 @@ pub(crate) fn bind_primary_context(py: Python<'_>, device: i32) -> PyResult<bool
 
 /// What [`synchronize_streams`] met.
 enum StreamsWait {
-    /// Every stream was waited for but these, whose stream was destroyed with work still queued.
-    Done(Vec<usize>),
+    Done,
     /// This stream is capturing a CUDA graph.
     Capturing(usize),
     /// A blocking stream of the context is capturing, so the legacy stream cannot be waited for.
@@ -323,7 +324,6 @@ const LEGACY_STREAM: usize = 0x1;
 
 fn wait_streams(streams: &[usize]) -> StreamsWait {
     let mut waited = Vec::new();
-    let mut gone = Vec::new();
     let mut legacy = false;
     for &stream in streams {
         if stream <= 0x2 {
@@ -331,14 +331,10 @@ fn wait_streams(streams: &[usize]) -> StreamsWait {
             continue;
         }
         let mut status = CAPTURE_NONE;
-        // SAFETY: `status` is a valid out-pointer; `stream` is a live handle, or one destroyed with work still queued (the
-        // driver keeps it until that work is done, and answers that it is no longer a stream).
+        // SAFETY: `status` is a valid out-pointer; `stream` is a live stream (the caller's contract).
         match unsafe { sys::cuStreamIsCapturing(stream as CUstream, &mut status) } {
             sys::CUresult::CUDA_SUCCESS if status == CAPTURE_NONE => waited.push(stream),
             sys::CUresult::CUDA_SUCCESS => return StreamsWait::Capturing(stream),
-            sys::CUresult::CUDA_ERROR_INVALID_CONTEXT
-            | sys::CUresult::CUDA_ERROR_INVALID_HANDLE
-            | sys::CUresult::CUDA_ERROR_CONTEXT_IS_DESTROYED => gone.push(stream),
             other => return StreamsWait::Failed("cuStreamIsCapturing", DriverError(other)),
         }
     }
@@ -353,36 +349,37 @@ fn wait_streams(streams: &[usize]) -> StreamsWait {
         waited.push(LEGACY_STREAM);
     }
     for stream in waited {
-        // SAFETY: a stream the driver knows (or the legacy stream of the current context), not capturing.
+        // SAFETY: a live stream (or the legacy stream of the current context), not capturing when it was asked.
         if let Err(e) = unsafe { result::stream::synchronize(stream as CUstream) } {
             return StreamsWait::Failed("cuStreamSynchronize", e);
         }
     }
-    StreamsWait::Done(gone)
+    StreamsWait::Done
 }
 
 /// Wait on the host for the work queued on each of `streams` (raw `CUstream` handles of device `device`, whose primary
-/// context is made current for the calls), without waiting for the whole device: `cuCtxSynchronize` fails while any
-/// stream of the context is capturing a CUDA graph, on any thread and in any capture mode, and invalidates that capture.
+/// context is made current for the calls), without `cuCtxSynchronize`, which fails while any stream of the context is
+/// capturing a CUDA graph, on any thread and in any capture mode, and invalidates that capture.
 ///
 /// Refused (`TilefishRuntimeError`, nothing waited for) when one of `streams` is capturing. The legacy and per-thread
 /// default streams (`0`, `1`, `2`) are waited for through the legacy stream, whose `cuStreamSynchronize` waits for every
 /// thread's per-thread default stream and every blocking stream of the context; that is refused while a blocking
-/// stream of the context is capturing. A handle must name a live stream, or one destroyed while work was still queued
-/// on it (which the driver keeps until that work is done): those are returned, not waited for. A handle whose stream
-/// was destroyed and released must not be given (the driver would read freed memory). Nothing is waited for when the
-/// device's primary context is not active (nothing ran on it). The GIL is released while the host waits.
+/// stream of the context is capturing. Every handle must name a live stream: the driver reads the stream a handle
+/// points to, and a destroyed one may be freed memory (give the streams of others to [`drain_device`] instead). A
+/// capture that begins on a stream between its query and its wait is broken by the wait (a window of microseconds).
+/// Nothing is waited for when the device's primary context is not active (nothing ran on it). The GIL is released
+/// while the host waits.
 #[pyfunction]
-pub(crate) fn synchronize_streams(py: Python<'_>, device: i32, streams: Vec<usize>) -> PyResult<Vec<usize>> {
+pub(crate) fn synchronize_streams(py: Python<'_>, device: i32, streams: Vec<usize>) -> PyResult<()> {
     if streams.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     require_driver(py)?;
     let Some(_guard) = ScopedPrimaryCtx::enter_if_active(py, device)? else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     match py.allow_threads(|| wait_streams(&streams)) {
-        StreamsWait::Done(gone) => Ok(gone),
+        StreamsWait::Done => Ok(()),
         StreamsWait::Capturing(stream) => Err(runtime_err(
             py,
             format!(
@@ -399,6 +396,80 @@ pub(crate) fn synchronize_streams(py: Python<'_>, device: i32, streams: Vec<usiz
         )),
         StreamsWait::Failed(call, e) => Err(driver_err(py, call, e)),
     }
+}
+
+/// Wait on the host for all the work queued in the primary context of `device`, on every stream (destroyed ones too),
+/// without a handle of any stream and without `cuCtxSynchronize`: a `cuMemFree` of a small allocation does not return
+/// before that work has run, and no capture refuses it (or is broken by it) while the calling thread's capture mode is
+/// `THREAD_LOCAL`, whatever the capture mode of another thread's capture (measured on the driver; the streams being
+/// captured have nothing queued). Nothing is waited for when the device's primary context is not active. The GIL is
+/// released while the host waits.
+#[pyfunction]
+pub(crate) fn drain_device(py: Python<'_>, device: i32) -> PyResult<()> {
+    require_driver(py)?;
+    let Some(_guard) = ScopedPrimaryCtx::enter_if_active(py, device)? else {
+        return Ok(());
+    };
+    let freed = py.allow_threads(|| {
+        let mut ptr: sys::CUdeviceptr = 0;
+        // SAFETY: `ptr` is a valid out-pointer; the primary context is current.
+        unsafe { sys::cuMemAlloc_v2(&mut ptr, 256) }.result().map_err(|e| ("cuMemAlloc", e))?;
+        // SAFETY: `ptr` was just allocated in this context and is used by nothing.
+        unsafe { sys::cuMemFree_v2(ptr) }.result().map_err(|e| ("cuMemFree", e))
+    });
+    freed.map_err(|(call, e)| driver_err(py, call, e))
+}
+
+/// Whether a CUDA graph still exists: [`watch_graph`] makes the graph hold a user object (`cuUserObjectCreate`), whose
+/// destructor the driver runs once the graph, and every graph exec instantiated from it, is destroyed and their launches
+/// have run (measured: at once when nothing is queued, when the capture into the graph fails, or after the last queued
+/// replay).
+#[pyclass(name = "NativeGraphWatch", module = "tilefish._native", frozen)]
+pub(crate) struct NativeGraphWatch {
+    alive: Arc<AtomicBool>,
+}
+
+#[pymethods]
+impl NativeGraphWatch {
+    /// `False` once the graph and the execs made from it are destroyed.
+    #[getter]
+    fn alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+}
+
+/// The destructor of the user object of [`watch_graph`] (called by the driver, maybe on a thread of its own, once).
+unsafe extern "C" fn graph_released(ptr: *mut c_void) {
+    // SAFETY: `ptr` is the `Box<Arc<AtomicBool>>` that `watch_graph` gave the user object, which the driver releases once.
+    let alive = unsafe { Box::from_raw(ptr.cast::<Arc<AtomicBool>>()) };
+    alive.store(false, Ordering::Release);
+}
+
+/// Watch the CUDA graph `graph` (a raw `CUgraph`, such as the one a stream is being captured into, which
+/// `cuStreamGetCaptureInfo` gives): see [`NativeGraphWatch`]. The graph takes the only reference to the user object.
+#[pyfunction]
+pub(crate) fn watch_graph(py: Python<'_>, graph: usize) -> PyResult<NativeGraphWatch> {
+    require_driver(py)?;
+    let alive = Arc::new(AtomicBool::new(true));
+    let data = Box::into_raw(Box::new(Arc::clone(&alive)));
+    let mut object: sys::CUuserObject = std::ptr::null_mut();
+    let flags = sys::CUuserObject_flags::CU_USER_OBJECT_NO_DESTRUCTOR_SYNC as u32;
+    // SAFETY: `object` is a valid out-pointer; `data` is handed to `graph_released` when the object is released.
+    let created = unsafe { sys::cuUserObjectCreate(&mut object, data.cast(), Some(graph_released), 1, flags) };
+    if created != sys::CUresult::CUDA_SUCCESS {
+        // SAFETY: no user object took `data`.
+        drop(unsafe { Box::from_raw(data) });
+        return Err(driver_err(py, "cuUserObjectCreate", DriverError(created)));
+    }
+    let moved = sys::CUuserObjectRetain_flags::CU_GRAPH_USER_OBJECT_MOVE as u32;
+    // SAFETY: `graph` is a live graph (the caller's contract); the reference of `object` moves into it.
+    let retained = unsafe { sys::cuGraphRetainUserObject(graph as sys::CUgraph, object, 1, moved) };
+    if retained != sys::CUresult::CUDA_SUCCESS {
+        // SAFETY: the reference was not moved: releasing it runs `graph_released`, which frees `data`.
+        let _ = unsafe { sys::cuUserObjectRelease(object, 1) };
+        return Err(driver_err(py, "cuGraphRetainUserObject", DriverError(retained)));
+    }
+    Ok(NativeGraphWatch { alive })
 }
 
 /// Query `(arch, sm_count, name)` for CUDA device `device` via the CUDA driver API, or `None` if

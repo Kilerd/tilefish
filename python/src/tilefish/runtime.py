@@ -170,20 +170,23 @@ def clear_caches() -> None:
 
     Nothing is freed under work that may still run: no run, capture or replay of a launch plan is in progress on any thread while this frees and unloads (it
     waits for the ones in progress, and the ones that start meanwhile wait for it, then build and load again), the arenas of launch plans are freed after the
-    last run on each is done (its order event, or the stream it is bound to), a cached workspace goes back to torch's pool of the stream it is used on (as
-    when the LRU evicts one; those of the per-thread default stream after the work of every thread's), and a module's unload does not return before its
-    launches already queued have run.
+    last run on each is done (its order event; for an ``ordering="stream"`` arena the stream it is bound to when torch made that stream, else all the work
+    queued on the device), a cached workspace goes back to torch's pool of the stream it is used on (as when the LRU evicts one; those of the per-thread
+    default stream after the work of every thread's), and a module's unload does not return before the work already queued in its context has run (on every
+    stream, measured), so this blocks until the work queued on the device when it is called has run.
 
-    It never waits for a whole device (``cuCtxSynchronize`` / ``torch.cuda.synchronize`` fail while any stream of the context is being captured into a CUDA
-    graph, on any thread and in any capture mode, and invalidate that capture), and it runs with the calling thread's capture mode ``THREAD_LOCAL``, so a
-    capture in progress on another thread stays valid. Every wait comes before the first release: when something cannot be waited for during a capture
-    (the stream an ``ordering="stream"`` arena is bound to is capturing; a per-thread default stream while a blocking stream of its device is capturing),
-    or a ``torch.cuda.graph`` capture in progress ran a plan, it raises :class:`~tilefish.errors.TilefishRuntimeError` having released nothing; call it
-    again after that capture ends. Call it outside a CUDA graph capture on this thread (on a thread capturing in the ``global`` or ``thread_local`` mode
-    it raises, and the driver ends that capture as invalidated), and only when no graph that captured a launch of tilefish will be replayed again (a
-    graph captured from a plan with ``torch.cuda.graph`` holds the address of the arena, and any captured launch the module it runs from); a
-    :class:`~tilefish._planrun.CapturedPlan` refuses to replay after it. The stream an ``ordering="stream"`` arena is bound to, and a stream a plan was
-    captured on, are asked by their handle: do not destroy one before calling it."""
+    It never calls ``cuCtxSynchronize`` / ``torch.cuda.synchronize`` (which fail while any stream of the context is being captured into a CUDA graph, on any
+    thread and in any capture mode, and invalidate that capture), and it runs with the calling thread's capture mode ``THREAD_LOCAL``, so a capture in
+    progress on another thread stays valid. Every wait comes before the first release: when something cannot be waited for during a capture (the stream an
+    ``ordering="stream"`` arena is bound to is capturing; a per-thread default stream while a blocking stream of its device is capturing), or a CUDA graph
+    capture in progress ran a plan or launched a module loaded by Python (``mode="jit"``, and a replay that falls back to it), it raises
+    :class:`~tilefish.errors.TilefishRuntimeError` having released nothing; call it again after that capture ends. Such a capture on a stream torch did not
+    make (an ``ExternalStream``) is not asked by its stream's handle, which may have been destroyed: it counts as in progress until its graph is deleted. A
+    stream is asked whether it captures, then waited for: a capture that begins on it in between is broken by the wait (a window of microseconds). Call it
+    outside a CUDA graph capture on this thread (on a thread capturing in the ``global`` or ``thread_local`` mode it raises, and the driver ends that
+    capture as invalidated), and only when no graph that captured a launch of tilefish will be replayed again (a graph captured from a plan with
+    ``torch.cuda.graph`` holds the address of the arena, and any captured launch the module it runs from); a :class:`~tilefish._planrun.CapturedPlan`
+    refuses to replay after it."""
     from . import _native_runtime, _planrun
 
     with _planrun.exclusive(), _native_runtime.thread_local_capture_mode():
@@ -789,6 +792,44 @@ def cute_launch_args(built: BuiltKernel, tensors: "Mapping[str, Any]") -> "list[
     return out
 
 
+def _launch_stream(torch: Any, index: int) -> int:
+    """Torch's current stream of device ``index`` (current), for a launch of a module loaded here. When a CUDA graph capture takes the launch, the
+    capture is remembered first (``_cuda.note_capture``), before the module is loaded: ``clear_caches`` and ``_cuda.unload_all`` refuse until it has
+    ended (its graph holds the module), and one that runs meanwhile on another thread either sees it or unloads before this load, which loads again.
+    A stream torch did not make may be destroyed, and is not asked by its handle again: the capture's graph is watched instead."""
+    current = torch.cuda.current_stream(index)
+    stream = int(current.cuda_stream)
+    if stream == 1 or not _stream_is_capturing(stream, index):  # (the legacy stream does not capture)
+        return stream
+    ident = _cuda.capture_id(stream)
+    if ident is None:
+        return stream
+    if stream == 2:
+        from . import _native_runtime
+
+        def ask() -> None:
+            # only the capturing thread can ask its per-thread default stream; that stream is a blocking one, which refuses the wait while it captures
+            _native_runtime.synchronize_streams(index, [stream])
+
+        _cuda.note_capture(ident, stream, index, ask)
+    elif current.stream_id & 1:  # one of torch's own streams (its pools'), which torch never destroys; an ExternalStream's id is its (even) handle
+
+        def ask() -> "int | None":
+            with torch.cuda.device(index):
+                return _cuda.capture_id(stream)
+
+        _cuda.note_capture(ident, stream, index, ask)
+    else:
+        _cuda.note_capture(ident, stream, index, None, lambda: _cuda.watch_capture(stream))
+    return stream
+
+
+def _stream_is_capturing(stream: int, index: int) -> bool:
+    from . import _native
+
+    return bool(_native.stream_is_capturing(stream, index))
+
+
 def _launch_built(prep: _Prepared, built: BuiltKernel, index: int, probes: Any = None, manifest_digest: "str | None" = None) -> None:
     """Launch a binary through the CUDA driver on torch's current stream, with the ABI of the manifest. ``probes`` (a :class:`tilefish.Probes`)
     collects the records of an instrumented binary: its probe buffer is given in the profile scratch slot, and read back after the launch."""
@@ -796,8 +837,9 @@ def _launch_built(prep: _Prepared, built: BuiltKernel, index: int, probes: Any =
     check_launch_config(built, prep.spec)  # its warps are the declared ones (a warp-specialised kernel: those of its default partition, and more)
     if built.cute is not None:  # a CuTe DSL kernel: the parameters and the grid of the compiled kernel (its build's)
         with torch.cuda.device(index):
+            stream = _launch_stream(torch, index)
             loaded = _cuda.load(built, index)
-            loaded.launch(built.grid, cute_launch_args(built, prep.tensors), torch.cuda.current_stream(index).cuda_stream)
+            loaded.launch(built.grid, cute_launch_args(built, prep.tensors), stream)
         return
     with torch.cuda.device(index):
         args: "list[tuple[str, Any]]" = []
@@ -808,8 +850,8 @@ def _launch_built(prep: _Prepared, built: BuiltKernel, index: int, probes: Any =
                 args.append(("tensordesc", tensor_map_arg(prep.spec, name, tensor_info(name, v), _cuda.encode_tensor_map)))
             elif kind in ("scalar", "given"):
                 args.append((kind, int(v)))
+        stream = _launch_stream(torch, index)
         loaded = _cuda.load(built, index)
-        stream = torch.cuda.current_stream(index).cuda_stream
         region = None
         if probes is not None and built.instrument is not None:  # the records of the launch: every warp of every CTA its slot
             cuda_grid = loaded.launch_grid(prep.grid)

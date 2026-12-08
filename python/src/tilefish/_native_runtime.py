@@ -98,15 +98,23 @@ def thread_local_capture_mode() -> Iterator[None]:
             _native.exchange_stream_capture_mode(previous)
 
 
-def synchronize_streams(device_index: int, streams: "Sequence[int]") -> "list[int]":
+def synchronize_streams(device_index: int, streams: "Sequence[int]") -> None:
     """Wait on the host for the work queued on each of ``streams`` (raw handles of device ``device_index``; the per-thread default stream ``2`` stands
-    for every thread's), without waiting for the whole device; refused (:class:`~tilefish.errors.TilefishRuntimeError`, nothing waited for) while one
-    of them, or for ``0``/``2`` a blocking stream of the device, is capturing a CUDA graph (``_native.synchronize_streams``). A handle names a live
-    stream, or one destroyed while work was still queued on it: those are returned, not waited for (a stream destroyed and released since must not be
-    given). Nothing to wait for without a CUDA driver."""
-    if not streams or not _native.driver_available():
-        return []
-    return [int(s) for s in _native.synchronize_streams(int(device_index), [int(s) for s in streams])]
+    for every thread's), without ``cuCtxSynchronize``; refused (:class:`~tilefish.errors.TilefishRuntimeError`, nothing waited for) while one of them,
+    or for ``0``/``2`` a blocking stream of the device, is capturing a CUDA graph (``_native.synchronize_streams``). Every handle names a live stream
+    (one that is never destroyed: the driver reads what a handle points to); for the streams of others, :func:`drain_device`. Nothing to wait for
+    without a CUDA driver."""
+    if streams and _native.driver_available():
+        _native.synchronize_streams(int(device_index), [int(s) for s in streams])
+
+
+def drain_device(device_index: int) -> None:
+    """Wait on the host for all the work queued on device ``device_index`` (every stream, destroyed ones too), without the handle of any stream and
+    without ``cuCtxSynchronize``: a small ``cuMemFree`` does not return before that work has run, and breaks no capture of another thread while the
+    calling thread's capture mode is ``THREAD_LOCAL`` (:func:`thread_local_capture_mode`; ``_native.drain_device``). Nothing to wait for without a CUDA
+    driver."""
+    if _native.driver_available():
+        _native.drain_device(int(device_index))
 
 
 def keep_cublaslt_handles() -> None:
@@ -141,13 +149,13 @@ def wait_for_workspaces() -> "list[tuple[tuple[Any, ...], Any]]":
 
 
 def clear_caches() -> None:
-    """Release every cached native handle and workspace, never waiting for a whole device.
+    """Release every cached native handle and workspace, without ``cuCtxSynchronize``.
 
     ``cuCtxSynchronize`` (``torch.cuda.synchronize``) fails while any stream of the context is being captured into a CUDA graph, on any thread and in
     any capture mode, and invalidates that capture. The workspaces need no wait but those of the per-thread default stream (:func:`wait_for_workspaces`:
     refused, nothing released, while a blocking stream of the device is capturing). The modules of the kernels and the zeroing kernels are not waited
-    for: their unload (``cuModuleUnload`` / ``cuLibraryUnload``, when the last handle drops) does not return before the launches of the module already
-    queued have run. The cuBLASLt handle a context's GEMMs share is kept (:func:`keep_cublaslt_handles`). It all runs with the calling thread's capture
+    for beforehand: their unload (``cuModuleUnload`` / ``cuLibraryUnload``, when the last handle drops) does not return before the work already queued
+    in the context has run (on every stream, measured; a capture in progress is not broken), so this may block until then. The cuBLASLt handle a context's GEMMs share is kept (:func:`keep_cublaslt_handles`). It all runs with the calling thread's capture
     mode ``THREAD_LOCAL`` (:func:`thread_local_capture_mode`), so that no call made here breaks another thread's capture."""
     with thread_local_capture_mode():
         release_caches(wait_for_workspaces())

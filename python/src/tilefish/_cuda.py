@@ -534,30 +534,104 @@ def unload_all() -> None:
     """Unload every module this process loaded (for tests, and to give the memory back).
 
     A launch of a kernel may still be running on any stream when this is called (nothing in a launch waits for the device), and a module must not be
-    unloaded under a kernel that runs from it: ``cuModuleUnload`` does not return before the launches of the module already queued have run, so nothing
-    is waited for here. Not the whole device in particular: ``cuCtxSynchronize`` fails while any stream of the context is being captured into a CUDA
-    graph (on any thread, in any capture mode) and invalidates that capture. The unloads run with the calling thread's capture mode ``THREAD_LOCAL``
-    (``_native_runtime.thread_local_capture_mode``): in the default ``GLOBAL`` mode an unload fails while another thread captures in ``global`` mode,
-    and invalidates that capture. A CUDA graph that captured a launch of an unloaded module cannot be replayed after this. The driver bindings are not
-    imported when no module is loaded.
+    unloaded under a kernel that runs from it: ``cuModuleUnload`` does not return before the work already queued in the module's context has run (on
+    every stream, measured: not only the launches of that module), so the host blocks here until then; ``cuCtxSynchronize`` is not called, which fails
+    while any stream of the context is being captured into a CUDA graph (on any thread, in any capture mode) and invalidates that capture. The unloads
+    run with the calling thread's capture mode ``THREAD_LOCAL`` (``_native_runtime.thread_local_capture_mode``): in the default ``GLOBAL`` mode an unload
+    fails while another thread captures in ``global`` mode, and invalidates that capture. A capture in progress that launched what this process loaded
+    (:func:`note_capture`) is refused first (:func:`refuse_open_captures`), with nothing unloaded. A CUDA graph that captured a launch of an unloaded
+    module cannot be replayed after this. The driver bindings are not imported when no module is loaded.
     """
     from . import _native_runtime, _zero
 
     with _native_runtime.thread_local_capture_mode():
-        with _lock:
-            loaded = list(_loaded.items())
-        if loaded:
-            drv = _driver()
-            with _lock:
+        while True:
+            noted = _captures_noted[0]
+            refuse_open_captures()
+            with _lock:  # the entries are taken under the lock and unloaded outside it: an unload blocks until the context's queued work has run
+                if _captures_noted[0] != noted:  # a capture was noted meanwhile (before its launch loads): ask again
+                    continue
+                loaded = list(_loaded.items())
                 for key, k in loaded:
                     if _loaded.get(key) is k:
                         del _loaded[key]
-                    _check(drv.cuCtxPushCurrent(k.context), "cuCtxPushCurrent")  # a module is unloaded from its own context
-                    try:
-                        drv.cuModuleUnload(k.module)  # (waits for its launches still queued)
-                    finally:
-                        drv.cuCtxPopCurrent()
+            break
+        if loaded:
+            drv = _driver()
+            for _, k in loaded:
+                _check(drv.cuCtxPushCurrent(k.context), "cuCtxPushCurrent")  # a module is unloaded from its own context
+                try:
+                    drv.cuModuleUnload(k.module)  # (blocks until the work queued in the context has run)
+                finally:
+                    drv.cuCtxPopCurrent()
         _zero.unload_all()
+
+
+# -- the CUDA graph captures that hold what unload_all unloads (tilefish._planrun, tilefish.runtime) -----------------------------------------------
+
+_captures_lock = threading.Lock()
+# (capture id, stream) -> (device, ask, watch) of each CUDA graph capture that ran a plan or launched a module loaded here, until a release sees it
+# ended: its graph holds those binaries (and the address of a plan's arena), which are not released under a capture in progress
+_open_captures: "dict[tuple[int, int], tuple[int, Any, Any]]" = {}
+_captures_noted = [0]  # how many note_capture added
+
+
+def note_capture(ident: int, stream: int, device: int, ask: Any, watch: Any = None) -> None:
+    """Remember that the capture ``ident`` on ``stream`` (of device ``device``) ran a plan or launched a module this process loaded, for
+    :func:`refuse_open_captures` (on the capturing thread, on the capture path only; once per capture and stream). ``ask()`` gives the id of the
+    capture the stream takes part in now (``None``: none). A stream that may be destroyed (one torch did not make) is never asked by its handle, which
+    may name freed memory then: ``ask`` is ``None``, and ``watch()`` gives a :class:`~tilefish._native.NativeGraphWatch` of the capture's graph
+    (:func:`watch_capture`), called only when the capture is new."""
+    key = (ident, stream)
+    with _captures_lock:
+        if key in _open_captures:
+            return
+        for k in [k for k in _open_captures if k[1] == stream]:  # a stream takes part in one capture at a time: an earlier one on it has ended
+            del _open_captures[k]
+        _open_captures[key] = (device, ask, None if watch is None else watch())
+        _captures_noted[0] += 1
+
+
+def refuse_open_captures() -> None:
+    """Raise :class:`~tilefish.errors.TilefishRuntimeError` while a capture :func:`note_capture` remembered may still be in progress (before anything is
+    released), and forget those that have ended. A capture on a stream torch did not make counts as in progress until its graph, and every graph exec
+    made from it, is destroyed (its stream is not asked)."""
+    with _captures_lock:
+        captures = list(_open_captures.items())
+    ended = []
+    for key, (device, ask, watch) in captures:
+        ident, stream = key
+        if watch is not None and not watch.alive:
+            ended.append(key)
+            continue
+        if ask is None:
+            raise TilefishRuntimeError(
+                f"a CUDA graph captured on stream {stream:#x} of device {device}, a stream torch did not make, ran a plan or launched a module of tilefish "
+                "and still exists: a stream that may have been destroyed is not asked whether its capture has ended, and that graph holds the binaries "
+                "(and the address of a plan's arena), so nothing was released; delete the graph first (or capture on a stream of torch's)"
+            )
+        if ask() == ident:
+            raise TilefishRuntimeError(
+                f"a CUDA graph capture that ran a plan or launched a module of tilefish on device {device} is still in progress (stream {stream:#x}): "
+                "its graph holds the binaries (and the address of a plan's arena), which are not released while it is captured (nothing was "
+                "released); call it again after the capture ends"
+            )
+        ended.append(key)
+    with _captures_lock:
+        for key in ended:
+            _open_captures.pop(key, None)
+
+
+def watch_capture(stream: int) -> Any:
+    """A :class:`~tilefish._native.NativeGraphWatch` of the graph ``stream`` is being captured into (``cuStreamGetCaptureInfo``; on the capturing
+    thread), or ``None`` when the stream is not capturing."""
+    from . import _native
+
+    drv = _driver()
+    info = _check(drv.cuStreamGetCaptureInfo(drv.CUstream(stream)), "cuStreamGetCaptureInfo")
+    if info[0] != drv.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE:
+        return None
+    return _native.watch_graph(int(info[2]))
 
 
 # -- the events that order the runs of a launch plan on one arena (tilefish._planrun) ---------------------------------------------------

@@ -214,70 +214,61 @@ def torch_backend() -> "TorchBackend":
         return _torch_backend[0]
 
 
-_unreleasable: "list[_Arena]" = []  # arenas bound to a stream that no longer exists when clear_caches ran: their last runs cannot be waited for
-# (capture id, stream) -> (backend, device) of each torch.cuda.graph capture that ran a plan, until clear_caches sees it ended: its graph holds the
-# binaries of the plan and the address of its arena
-_plan_captures: "dict[tuple[int, int], tuple[Backend, int]]" = {}
-
-
-def _capture_in_progress(be: "Backend", index: int, ident: int, stream: int) -> bool:
-    """Whether the capture ``ident`` on ``stream`` (of device ``index``) is still in progress."""
+def _ask_capture(be: "Backend", index: int, stream: int) -> "int | None":
+    """The id of the capture ``stream`` (of device ``index``, a stream that is never destroyed) takes part in now, or ``None``."""
     if stream == _PER_THREAD_STREAM:
         # Only the capturing thread can ask its per-thread default stream; that stream is a blocking one, which refuses the wait while it captures.
         be.synchronize_streams(index, [stream])
-        return False
-    try:
-        with be.scope(index):  # (the device's context current, on a thread that had none)
-            return be.capture_id(stream) == ident
-    except TilefishRuntimeError:  # the stream no longer exists, and its capture with it
-        return False
+        return None
+    with be.scope(index):  # (the device's context current, on a thread that had none)
+        return be.capture_id(stream)
 
 
 def _note_capture(be: "Backend", index: int, stream: int) -> "int | None":
     """Remember that a run of a plan is being captured on ``stream`` in a ``torch.cuda.graph`` (called under the gate held shared, on the capture path
-    only), for :func:`wait_for_arenas`; the id of the capture, or ``None``."""
+    only), for :func:`wait_for_arenas` (``_cuda.note_capture``: its graph holds the binaries of the plan and the address of its arena); the id of the
+    capture, or ``None``. A stream torch did not make may be destroyed, and is not asked by its handle again: the capture's graph is watched instead."""
+    from . import _cuda
+
     capture = be.capture_id(stream)
     if capture is None:  # pragma: no cover - the caller saw the stream capturing
         return None
-    with _lock:
-        if (capture, stream) not in _plan_captures:
-            # a stream takes part in one capture at a time: an earlier one on this stream has ended (no other stream is asked here)
-            for key in [k for k in _plan_captures if k[1] == stream]:
-                del _plan_captures[key]
-            _plan_captures[(capture, stream)] = (be, index)
+    if be.stream_owned(index, stream):
+        _cuda.note_capture(capture, stream, index, lambda: _ask_capture(be, index, stream))
+    else:
+        _cuda.note_capture(capture, stream, index, None, lambda: be.watch_capture(stream))
     return capture
 
 
-def wait_for_arenas() -> "list[tuple[Backend, tuple[str, int], _Arena, bool]]":
+def wait_for_arenas() -> "list[tuple[Backend, tuple[str, int], _Arena]]":
     """Wait on the host for the work of every run on every arena, as :func:`clear_caches` does before it frees them (``tilefish.runtime.clear_caches``
-    waits for everything first, so that a refusal releases nothing): ``(backend, key, arena, releasable)`` for each. Called with the gate held
-    exclusive. Raises :class:`~tilefish.errors.TilefishRuntimeError` while a ``torch.cuda.graph`` capture that ran a plan is in progress on another
-    thread (its graph holds the binaries of the plan and the address of its arena), or while what is to be waited for cannot be waited for during a
-    capture (see :meth:`Backend.synchronize_streams`). An ``ordering="stream"`` arena whose stream no longer exists is not releasable."""
+    waits for everything first, so that a refusal releases nothing): ``(backend, key, arena)`` for each. Called with the gate held exclusive and the
+    calling thread's capture mode ``THREAD_LOCAL``. Raises :class:`~tilefish.errors.TilefishRuntimeError` while a ``torch.cuda.graph`` capture that ran
+    a plan may still be in progress on another thread (``_cuda.refuse_open_captures``: its graph holds the binaries of the plan and the address of its
+    arena), or while what is to be waited for cannot be waited for during a capture (see :meth:`Backend.synchronize_streams`). An ``ordering="stream"``
+    arena bound to a stream torch did not make (which may have been destroyed) is waited for without its handle: all the work queued on its device is
+    (:meth:`Backend.drain_device`)."""
+    from . import _cuda
+
     with _lock:
-        captures = list(_plan_captures.items())
         backends = list(_torch_backend)
-    for (ident, stream), (b, index) in captures:
-        if any(b is known for known in backends) and _capture_in_progress(b, index, ident, stream):
-            raise TilefishRuntimeError(
-                f"a CUDA graph capture that ran a plan on device {index} is still in progress (stream {stream:#x}): its graph holds the binaries of the "
-                "plan and the address of its arena, which are not released while it is captured (nothing was released); call clear_caches again after "
-                "the capture ends"
-            )
-    out: "list[tuple[Backend, tuple[str, int], _Arena, bool]]" = []
+    _cuda.refuse_open_captures()
+    out: "list[tuple[Backend, tuple[str, int], _Arena]]" = []
+    drains: "dict[tuple[int, int], tuple[Backend, int]]" = {}
     for b in backends:
         for key, arena in list(b.arena_registry().items()):
             index = key[1]
-            releasable = True
             with arena.lock:
                 if arena.event is not None:
                     b.synchronize_event(arena.event, index)  # raises (and frees nothing) if it cannot wait: memory a kernel may still use is not given back
                 elif arena.ordering == "stream" and arena.bound_stream is not None:
-                    releasable = not b.synchronize_streams(index, [arena.bound_stream])
-            out.append((b, key, arena, releasable))
-    with _lock:
-        for k, _ in captures:  # (ended)
-            _plan_captures.pop(k, None)
+                    if arena.bound_owned:
+                        b.synchronize_streams(index, [arena.bound_stream])
+                    else:
+                        drains[(id(b), index)] = (b, index)
+            out.append((b, key, arena))
+    for b, index in drains.values():
+        b.drain_device(index)
     return out
 
 
@@ -289,15 +280,16 @@ def clear_caches() -> None:
     find no arena and no binary, and make them again, cleanly). Then, under each arena's lock, the arena is freed only once the work of every run on it is done:
     every run waits for the one before it (the arena's order event), so waiting on the host for the last record of that event (``cuEventSynchronize``) waits for
     all of them, whatever streams they ran on, and for the replays of a captured graph issued before this call. For ``ordering="stream"`` arenas (which have no
-    order event), it waits for the stream the arena is bound to (every run and replay on the arena is on it), the per-thread default stream (``0x2``) of whichever
-    thread bound it through the legacy stream (:meth:`Backend.synchronize_streams`). An ``ordering="stream"`` arena whose stream no longer exists is forgotten
-    but never freed: what was queued on it cannot be waited for.
+    order event), it waits for the stream the arena is bound to (every run and replay on the arena is on it) when torch made that stream (torch never destroys
+    one; the per-thread default stream (``0x2``) of whichever thread bound it is waited for through the legacy stream, :meth:`Backend.synchronize_streams`), and
+    otherwise for all the work queued on the device (:meth:`Backend.drain_device`), without the handle of a stream that may have been destroyed.
 
-    **Nothing is waited for on the whole device, and nothing is released when something cannot be waited for.** ``cuCtxSynchronize`` fails while any stream of
-    the context is being captured into a CUDA graph, on any thread and in any capture mode, and invalidates that capture; so every wait is on an event or a
-    stream, made with the calling thread's capture mode ``THREAD_LOCAL`` (``_native_runtime.thread_local_capture_mode``), and every wait comes before the first
-    release: a capture still in progress that ran a plan (:func:`wait_for_arenas`), or a wait that a capture refuses, raises :class:`~tilefish.errors.TilefishRuntimeError`
-    with nothing released. ``tilefish.runtime.clear_caches`` holds the gate across this and the unloading of the modules.
+    **Nothing is waited for with ``cuCtxSynchronize``, and nothing is released when something cannot be waited for.** ``cuCtxSynchronize`` fails while any
+    stream of the context is being captured into a CUDA graph, on any thread and in any capture mode, and invalidates that capture; so every wait is on an event,
+    a stream or a small ``cuMemFree``, made with the calling thread's capture mode ``THREAD_LOCAL`` (``_native_runtime.thread_local_capture_mode``), and every
+    wait comes before the first release: a capture that ran a plan and may still be in progress (:func:`wait_for_arenas`), or a wait that a capture refuses,
+    raises :class:`~tilefish.errors.TilefishRuntimeError` with nothing released. ``tilefish.runtime.clear_caches`` holds the gate across this and the unloading
+    of the modules.
 
     A :class:`CapturedPlan` keeps its arena alive (the memory is not given back while it lives), but it cannot be replayed after this (its binaries are
     unloaded): its ``replay`` refuses, and it has to be captured again. **A CUDA graph captured with ``torch.cuda.graph`` from a plan holds the address of its
@@ -310,7 +302,7 @@ def clear_caches() -> None:
         release_caches(wait_for_arenas())
 
 
-def release_caches(arenas: "list[tuple[Backend, tuple[str, int], _Arena, bool]]") -> None:
+def release_caches(arenas: "list[tuple[Backend, tuple[str, int], _Arena]]") -> None:
     """The second half of :func:`clear_caches`, after :func:`wait_for_arenas` gave ``arenas``: called with the gate held exclusive and the calling
     thread's capture mode ``THREAD_LOCAL``."""
     from . import _native_runtime
@@ -323,13 +315,11 @@ def release_caches(arenas: "list[tuple[Backend, tuple[str, int], _Arena, bool]]"
         _epoch[0] += 1
     for r in runners:
         r._reset()
-    for b, key, arena, releasable in arenas:
+    for b, key, arena in arenas:
         registry = b.arena_registry()
         with arena.lock:
             if registry.get(key) is arena:
                 del registry[key]
-            if not releasable:
-                _unreleasable.append(arena)
             if arena.event is not None:
                 b.destroy_event(arena.event, key[1])
                 arena.event = None
@@ -405,12 +395,29 @@ class Backend:
         """Wait on the host for everything enqueued on ``stream`` (what a run does when it cannot record the order event after its launches)."""
         raise NotImplementedError
 
-    def synchronize_streams(self, index: int, streams: "list[int]") -> "list[int]":
-        """Wait on the host for the work queued on each of ``streams`` (raw handles of device ``index``; used by ``clear_caches`` for
-        ``ordering="stream"`` arenas), never for the whole device, and return those of streams destroyed with work still queued (not waited for). Raises
+    def synchronize_streams(self, index: int, streams: "list[int]") -> None:
+        """Wait on the host for the work queued on each of ``streams`` (raw handles of live streams of device ``index``, which :meth:`stream_owned`
+        says are never destroyed; used by ``clear_caches`` for ``ordering="stream"`` arenas), without ``cuCtxSynchronize``. Raises
         :class:`~tilefish.errors.TilefishRuntimeError`, having waited for nothing, when one of them is capturing a CUDA graph, or when a per-thread
-        default stream (``0x2``, waited for through the legacy stream) is among them while a blocking stream of the device is capturing."""
+        default stream (``0x2``, waited for through the legacy stream) is among them while a blocking stream of the device is capturing. A capture
+        that begins on one of them between its query and its wait is broken by the wait (a window of microseconds)."""
         raise NotImplementedError
+
+    def drain_device(self, index: int) -> None:
+        """Wait on the host for all the work queued on device ``index`` (on every stream, destroyed ones too), without the handle of any stream and
+        without ``cuCtxSynchronize``, breaking no capture (what ``clear_caches`` does for an ``ordering="stream"`` arena bound to a stream that may
+        have been destroyed)."""
+        raise NotImplementedError
+
+    def stream_owned(self, index: int, stream: int) -> bool:
+        """Whether ``stream``, the current stream of device ``index`` on the calling thread, is never destroyed (torch's own streams, and the legacy
+        and per-thread default streams): such a stream is asked and waited for by its handle later, on any thread; any other is not."""
+        return True
+
+    def watch_capture(self, stream: int) -> Any:
+        """Something whose ``alive`` is ``False`` once the graph ``stream`` is being captured into is destroyed (on the capturing thread), or
+        ``None``."""
+        return None
 
     def capture_id(self, stream: int) -> "int | None":
         """The id of the capture ``stream`` takes part in (``cuStreamGetCaptureInfo``), or ``None`` when it is not capturing."""
@@ -634,10 +641,27 @@ class TorchBackend(Backend):
 
         _cuda.synchronize_stream(stream)
 
-    def synchronize_streams(self, index: int, streams: "list[int]") -> "list[int]":
+    def synchronize_streams(self, index: int, streams: "list[int]") -> None:
         from . import _native_runtime
 
-        return _native_runtime.synchronize_streams(index, streams)
+        _native_runtime.synchronize_streams(index, streams)
+
+    def drain_device(self, index: int) -> None:
+        from . import _native_runtime
+
+        _native_runtime.drain_device(index)
+
+    def stream_owned(self, index: int, stream: int) -> bool:
+        if stream <= _PER_THREAD_STREAM:
+            return True
+        # torch's own streams (its pools') have an odd stream id and are never destroyed; an ExternalStream's id is its (even) handle
+        current = self.torch.cuda.current_stream(index)
+        return int(current.cuda_stream) == stream and bool(current.stream_id & 1)
+
+    def watch_capture(self, stream: int) -> Any:
+        from . import _cuda
+
+        return _cuda.watch_capture(stream)
 
     def capture_id(self, stream: int) -> "int | None":
         from . import _cuda
@@ -866,6 +890,7 @@ class _Arena:
     ordering: str = "event"
     bound_stream: "int | None" = None
     bound_thread: "int | None" = None
+    bound_owned: bool = True  # bound_stream is never destroyed (Backend.stream_owned): clear_caches waits for it by its handle
 
 
 _ARENA_ORDERINGS = ("event", "stream")
@@ -883,25 +908,33 @@ def _check_arena_name(name: Any, *, what: str = "an arena") -> "str | None":
     return name
 
 
-def _check_stream_ordering(arena: _Arena, stream: int, graph: str, *, bind: bool = True) -> None:
+def _bind_stream(arena: _Arena, be: Backend, index: int, stream: int) -> None:
+    """Bind an ``ordering='stream'`` arena to the calling thread and ``stream`` (its current stream), under ``arena.lock``."""
+    arena.bound_thread = threading.get_ident()
+    arena.bound_stream = stream
+    arena.bound_owned = be.stream_owned(index, stream)
+
+
+def _check_stream_ordering(arena: _Arena, stream: int, graph: str, be: Backend, index: int, *, bind: bool = True) -> None:
     """Enforce the single-thread, single-stream contract of an ``ordering='stream'`` arena under ``arena.lock``."""
     tid = threading.get_ident()
     if arena.bound_thread is None:
         if bind:
-            arena.bound_thread = tid
-            arena.bound_stream = stream
+            _bind_stream(arena, be, index, stream)
         return
     if arena.bound_thread != tid:
         raise TilefishRuntimeError(
             f"the arena of graph '{graph}' uses ordering='stream' and is bound to thread {arena.bound_thread}, "
             f"but was called from thread {tid}: an ordering='stream' arena may only be used from one thread and one stream "
-            "(use ordering='event', a separate arena with prepare(..., name=...) or share_arena(..., name=...), or clear_caches() to reset)"
+            "(use ordering='event', a separate arena with prepare(..., name=...) or share_arena(..., name=...), or clear_caches() to reset it, also once the "
+            "stream it is bound to is destroyed)"
         )
     if arena.bound_stream != stream:
         raise TilefishRuntimeError(
             f"the arena of graph '{graph}' uses ordering='stream' and is bound to stream {arena.bound_stream:#x}, "
             f"but was called on stream {stream:#x}: an ordering='stream' arena may only be used on one stream "
-            "(use ordering='event', a separate arena with prepare(..., name=...) or share_arena(..., name=...), or clear_caches() to reset)"
+            "(use ordering='event', a separate arena with prepare(..., name=...) or share_arena(..., name=...), or clear_caches() to reset it, also once the "
+            "stream it is bound to is destroyed)"
         )
 
 
@@ -1831,19 +1864,17 @@ class PlanRunner:
         if capturing and arena.event is None:
             _note_capture(be, index, stream)  # (with an order event: in _before_enqueue)
         if arena.ordering == "stream":
-            _check_stream_ordering(arena, stream, self.plan.name, bind=False)
+            _check_stream_ordering(arena, stream, self.plan.name, be, index, bind=False)
             try:
                 res = int(ex.launch_on_arena(stream, arena.ptr, arena.nbytes, externals, ds_vals, capturing, None))
             except (TilefishPreconditionError, TilefishTypeError):
                 raise
             except BaseException:
                 if arena.bound_thread is None:
-                    arena.bound_thread = threading.get_ident()
-                    arena.bound_stream = stream
+                    _bind_stream(arena, be, index, stream)
                 raise
             if res >= 0 and arena.bound_thread is None:
-                arena.bound_thread = threading.get_ident()
-                arena.bound_stream = stream
+                _bind_stream(arena, be, index, stream)
             return res
         event = arena.event
         if event is None:
@@ -1914,12 +1945,12 @@ class PlanRunner:
             with arena.lock, be.scope(index):
                 stream = be.stream(index)
                 if arena.ordering == "stream":
-                    _check_stream_ordering(arena, stream, self.plan.name, bind=False)
+                    _check_stream_ordering(arena, stream, self.plan.name, be, index, bind=False)
                 _check_carried(arena, call.rt, self.plan.name)  # (before the capture is noted: a refused run is no run of the capture)
                 if capturing:
                     self._check_one_stream_per_capture(arena, stream, index)
                 if arena.ordering == "stream":
-                    _check_stream_ordering(arena, stream, self.plan.name, bind=True)
+                    _check_stream_ordering(arena, stream, self.plan.name, be, index, bind=True)
                 else:
                     _note_thread(arena, self.plan.name, caller_graph=capturing)
                 done = False
@@ -1981,7 +2012,7 @@ class PlanRunner:
             with arena.lock, be.scope(index):
                 stream = be.stream(index)
                 if arena.ordering == "stream":
-                    _check_stream_ordering(arena, stream, self.plan.name)
+                    _check_stream_ordering(arena, stream, self.plan.name, be, index)
                 _check_carried(arena, call.rt, self.plan.name)
                 if arena.ordering != "stream":
                     _note_thread(arena, self.plan.name)
@@ -2839,7 +2870,7 @@ class PlanRunner:
             with arena.lock, be.scope(index):
                 stream = be.stream(index)
                 if arena.ordering == "stream":
-                    _check_stream_ordering(arena, stream, self.plan.name)
+                    _check_stream_ordering(arena, stream, self.plan.name, be, index)
                 else:
                     _note_thread(arena, self.plan.name)
                 _ordered(be, arena, stream, False, lambda: self._enqueue_step(st, real, bases, stream, index, descs))
@@ -3009,7 +3040,7 @@ class CapturedPlan:
                 with arena.lock:
                     s = be.stream(index)
                     if arena.ordering == "stream":
-                        _check_stream_ordering(arena, s, runner.plan.name)
+                        _check_stream_ordering(arena, s, runner.plan.name, be, index)
                     rt = self._call.rt
                     _check_carried(arena, rt, runner.plan.name)
                     if arena.ordering != "stream":

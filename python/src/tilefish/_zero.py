@@ -414,38 +414,38 @@ def _unload_all() -> None:
         finally:
             drv.cuDevicePrimaryCtxRelease(dev)
 
+    # The entries are taken under the lock (each by the one call that removes it) and unloaded outside it: an unload blocks until the work queued in
+    # the context has run, and a load on another thread waits for the lock.
+    mods: "list[tuple[Any, Any]]" = []
+    unload_libs: "list[Any]" = []
     with _lock:
-        for key, (ctx, _, _, mod) in entries:
-            if _ctx_funcs.get(key) is not None and _ctx_funcs[key][0] == ctx:
+        for key, entry in entries:
+            if _ctx_funcs.get(key) is entry:
                 del _ctx_funcs[key]
                 _ctx_fast.pop(key, None)
-            if mod is not None and int(ctx) in live_ptrs:
-                cuda_mod._check(drv.cuCtxPushCurrent(ctx), "cuCtxPushCurrent")
-                try:
-                    drv.cuModuleUnload(mod)
-                finally:
-                    drv.cuCtxPopCurrent()
-        for dev, entry in libs:
-            if _libraries.get(dev) is entry:
+                ctx, mod = entry[0], entry[3]
+                if mod is not None and int(ctx) in live_ptrs:
+                    mods.append((ctx, mod))
+        for dev, lib_entry in libs:
+            if _libraries.get(dev) is lib_entry:
                 del _libraries[dev]
-            drv.cuLibraryUnload(entry[0])
-        deferred_libs = list(_deferred_unload_libs)
+                unload_libs.append(lib_entry[0])
+        unload_libs.extend(_deferred_unload_libs)
         _deferred_unload_libs.clear()
-        deferred_mods = list(_deferred_unload_mods)
+        mods.extend((ctx, mod) for ctx, mod in _deferred_unload_mods if int(ctx) in live_ptrs)
         _deferred_unload_mods.clear()
-        for lib in deferred_libs:
-            drv.cuLibraryUnload(lib)
-        for ctx, mod in deferred_mods:
-            if int(ctx) in live_ptrs:
-                cuda_mod._check(drv.cuCtxPushCurrent(ctx), "cuCtxPushCurrent")
-                try:
-                    drv.cuModuleUnload(mod)
-                finally:
-                    drv.cuCtxPopCurrent()
         for key in list(_fallback_ctxs):
             _fallback_ctxs.discard(key)
             if _ctx_fast.get(key) is None:
                 _ctx_fast.pop(key, None)
+    for ctx, mod in mods:
+        cuda_mod._check(drv.cuCtxPushCurrent(ctx), "cuCtxPushCurrent")
+        try:
+            drv.cuModuleUnload(mod)
+        finally:
+            drv.cuCtxPopCurrent()
+    for lib in unload_libs:
+        drv.cuLibraryUnload(lib)
     _unload_rust_deferred()
 
 
