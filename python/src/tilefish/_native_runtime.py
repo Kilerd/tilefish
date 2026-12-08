@@ -259,8 +259,32 @@ def context_for(device_index: int) -> Any:
 
 
 def _workspace_stream_key(stream_id: int) -> "int | tuple[int, int]":
-    """Stream identity for per-stream workspace caching (per-thread default stream ``0x2`` is keyed per thread)."""
+    """Cache key for per-stream workspaces (``0x2`` is keyed with thread id, though concurrent multi-threaded
+    use of ``0x2`` remains unsafe under PyTorch's caching allocator; use explicit ``torch.cuda.Stream()``).
+    """
     return (2, threading.get_ident()) if stream_id == 2 else stream_id
+
+
+def _is_stream_capturing(torch: Any, device_index: int, eff_stream: Any, eff_stream_id: int, cur_stream: Any) -> bool:
+    """Return whether ``eff_stream`` is currently capturing a CUDA graph.
+
+    Legacy default stream ``0`` cannot capture and returns ``False`` without a driver call.
+    Real PyTorch queries ``_native.stream_is_capturing(eff_stream_id, device_index)`` directly
+    (avoiding a slow stream context switch and temporarily pushing ``device_index``'s active primary
+    context without touching any stream if the calling thread has no bound CUDA context); mock
+    ``torch`` objects used in CPU unit tests never pass synthetic stream handles to the CUDA driver.
+    """
+    if eff_stream_id == 0:
+        return False
+    if getattr(torch, "_C", None) is not None:
+        return bool(_native.stream_is_capturing(eff_stream_id, device_index))
+    is_cur_cap = getattr(torch.cuda, "is_current_stream_capturing", None)
+    if is_cur_cap is None:
+        return False
+    if eff_stream_id != int(cur_stream.cuda_stream):
+        with torch.cuda.stream(eff_stream):
+            return bool(is_cur_cap())
+    return bool(is_cur_cap())
 
 
 def _workspace_tensor(
@@ -271,17 +295,31 @@ def _workspace_tensor(
     *,
     launch_stream: Any = None,
 ) -> Any:
-    """Cached per-stream 256-byte-aligned `uint8` CUDA tensor of at least ``max(nbytes, 1)`` bytes.
+    """Per-stream 256-byte-aligned `uint8` CUDA workspace of at least ``max(nbytes, 1)`` bytes.
 
-    Each CUDA stream (and each thread for the per-thread default stream ``0x2``) owns its own workspace
-    buffer, allocated and grown on that stream and never shared with other streams. Same-stream FIFO
-    ordering keeps reuse and growth safe without cross-stream synchronization.
+    In eager execution, each CUDA stream caches and grows its own buffer; same-stream FIFO ordering keeps
+    reuse and growth safe without cross-stream synchronization. Concurrent multi-threaded use of the
+    per-thread default stream ``0x2`` is not safe (PyTorch's caching allocator treats every thread's ``0x2``
+    as the same stream; callers should give each thread an explicit ``torch.cuda.Stream()``).
+
+    While the launching stream is capturing a CUDA graph (``torch.cuda.graph`` / ``torch.cuda.CUDAGraph``),
+    the per-stream cache is neither read nor written: a fresh tensor is allocated on that stream from the
+    graph's private pool, where it stays reserved for the graph while the graph lives (and isolated from eager
+    launches and other graphs). Graphs explicitly sharing one ``graph_pool_handle()`` must not be replayed
+    concurrently; bypassing ``torch.cuda.CUDAGraph`` with raw ``cuStreamBeginCapture`` is not supported
+    (scratch returns to the allocator right after launch enqueue, so replay writes into freed memory and
+    silently produces wrong results).
     """
     want = max(int(nbytes), 1)
     with torch.cuda.device(device_index):
         cur_stream = torch.cuda.current_stream(device_index)
         eff_stream = launch_stream if launch_stream is not None else cur_stream
         eff_stream_id = int(eff_stream.cuda_stream)
+        if _is_stream_capturing(torch, device_index, eff_stream, eff_stream_id, cur_stream):
+            if eff_stream_id != int(cur_stream.cuda_stream):
+                with torch.cuda.stream(eff_stream):
+                    return torch.empty(want, dtype=torch.uint8, device=f"cuda:{device_index}")
+            return torch.empty(want, dtype=torch.uint8, device=f"cuda:{device_index}")
         key = (device_index, kind, _workspace_stream_key(eff_stream_id))
         with _lock:
             buf = _workspaces.get(key)
