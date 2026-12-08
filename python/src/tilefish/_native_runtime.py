@@ -238,25 +238,19 @@ def _workspace_stream_key(stream_id: int) -> "int | tuple[int, int]":
     return (2, threading.get_ident()) if stream_id == 2 else stream_id
 
 
-def _is_stream_capturing(torch: Any, eff_stream: Any, eff_stream_id: int, cur_stream: Any) -> bool:
+def _is_stream_capturing(torch: Any, device_index: int, eff_stream: Any, eff_stream_id: int, cur_stream: Any) -> bool:
     """Return whether ``eff_stream`` is currently capturing a CUDA graph.
 
     Legacy default stream ``0`` cannot capture and returns ``False`` without a driver call.
-    Real PyTorch queries ``_native.stream_is_capturing`` directly (avoiding a slow stream
-    context switch); mock ``torch`` objects used in CPU unit tests never pass synthetic
-    stream handles to the CUDA driver.
+    Real PyTorch queries ``_native.stream_is_capturing(eff_stream_id, device_index)`` directly
+    (avoiding a slow stream context switch and temporarily pushing ``device_index``'s active primary
+    context without touching any stream if the calling thread has no bound CUDA context); mock
+    ``torch`` objects used in CPU unit tests never pass synthetic stream handles to the CUDA driver.
     """
     if eff_stream_id == 0:
         return False
     if getattr(torch, "_C", None) is not None:
-        try:
-            return bool(_native.stream_is_capturing(eff_stream_id))
-        except TilefishRuntimeError as exc:
-            if "CUDA_ERROR_INVALID_CONTEXT" not in str(exc):
-                raise
-            # Fresh thread with no bound CUDA context yet: trigger PyTorch's lazy primary-context bind and retry.
-            torch.cuda.is_current_stream_capturing()
-            return bool(_native.stream_is_capturing(eff_stream_id))
+        return bool(_native.stream_is_capturing(eff_stream_id, device_index))
     is_cur_cap = getattr(torch.cuda, "is_current_stream_capturing", None)
     if is_cur_cap is None:
         return False
@@ -283,16 +277,18 @@ def _workspace_tensor(
 
     While the launching stream is capturing a CUDA graph (``torch.cuda.graph`` / ``torch.cuda.CUDAGraph``),
     the per-stream cache is neither read nor written: a fresh tensor is allocated on that stream from the
-    graph's private pool and released on return so it stays isolated from eager launches and other graphs.
-    Graphs explicitly sharing one ``graph_pool_handle()`` must not be replayed concurrently, and bypassing
-    ``torch.cuda.CUDAGraph`` with raw ``cuStreamBeginCapture`` is not supported.
+    graph's private pool, where it stays reserved for the graph while the graph lives (and isolated from eager
+    launches and other graphs). Graphs explicitly sharing one ``graph_pool_handle()`` must not be replayed
+    concurrently; bypassing ``torch.cuda.CUDAGraph`` with raw ``cuStreamBeginCapture`` is not supported
+    (scratch returns to the allocator right after launch enqueue, so replay writes into freed memory and
+    silently produces wrong results).
     """
     want = max(int(nbytes), 1)
     with torch.cuda.device(device_index):
         cur_stream = torch.cuda.current_stream(device_index)
         eff_stream = launch_stream if launch_stream is not None else cur_stream
         eff_stream_id = int(eff_stream.cuda_stream)
-        if _is_stream_capturing(torch, eff_stream, eff_stream_id, cur_stream):
+        if _is_stream_capturing(torch, device_index, eff_stream, eff_stream_id, cur_stream):
             if eff_stream_id != int(cur_stream.cuda_stream):
                 with torch.cuda.stream(eff_stream):
                     return torch.empty(want, dtype=torch.uint8, device=f"cuda:{device_index}")

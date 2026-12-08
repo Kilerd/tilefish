@@ -1861,8 +1861,10 @@ class OpRunner:
         allocator treats every thread's ``0x2`` as one stream — use an explicit ``torch.cuda.Stream()`` per
         thread). While the launching stream is capturing a CUDA graph (``torch.cuda.graph`` /
         ``torch.cuda.CUDAGraph``), scratch bypasses the cache and is allocated directly from the graph's private
-        pool (graphs explicitly sharing one ``graph_pool_handle()`` must not be replayed concurrently; bypassing
-        ``torch.cuda.CUDAGraph`` with raw ``cuStreamBeginCapture`` is not supported). Cross-stream synchronization
+        pool, where it stays reserved for the graph while the graph lives. Graphs explicitly sharing one
+        ``graph_pool_handle()`` must not be replayed concurrently; bypassing ``torch.cuda.CUDAGraph`` with raw
+        ``cuStreamBeginCapture`` is not supported (scratch returns to the allocator right after launch enqueue,
+        so replay writes into freed memory and silently produces wrong results). Cross-stream synchronization
         for caller-supplied inputs and ``outputs=`` (waiting for producers, keeping buffers alive or calling
         ``record_stream``, and waiting before consuming results on another stream) is the caller's responsibility.
         """

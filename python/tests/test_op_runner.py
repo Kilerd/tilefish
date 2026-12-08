@@ -619,7 +619,7 @@ def test_workspace_tensor_skips_cache_while_stream_capturing(monkeypatch):
             alloc_records.append((int(nbytes), active_streams[-1]))
             return _FakeBuf(int(nbytes), active_streams[-1])
 
-    def _forbid_driver(stream_ptr: int) -> bool:
+    def _forbid_driver(stream_ptr: int, *_args) -> bool:
         raise AssertionError(f"fake torch stream handle {stream_ptr:#x} must not invoke CUDA driver")
 
     monkeypatch.setattr(_native, "stream_is_capturing", _forbid_driver)

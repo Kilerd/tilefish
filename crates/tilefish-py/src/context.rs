@@ -118,21 +118,85 @@ pub(crate) fn driver_available() -> bool {
     *DRIVER.get_or_init(tilefish::driver_available)
 }
 
+/// Temporarily makes `device`'s already-active primary context current, restoring the prior thread
+/// context and releasing the retain count on drop. Returns `Ok(None)` when the device's primary
+/// context is inactive (so nothing on that device can be capturing).
+struct ScopedPrimaryCtx {
+    dev: sys::CUdevice,
+    previous: CUcontext,
+}
+
+impl ScopedPrimaryCtx {
+    fn enter_if_active(py: Python<'_>, device: i32) -> PyResult<Option<Self>> {
+        result::init().map_err(|e| driver_err(py, "cuInit", e))?;
+        let dev = result::device::get(device).map_err(|e| driver_err(py, "cuDeviceGet", e))?;
+        let (mut flags, mut active) = (0u32, 0i32);
+        // SAFETY: valid out-pointers for an existing device.
+        unsafe { sys::cuDevicePrimaryCtxGetState(dev, &mut flags, &mut active) }
+            .result()
+            .map_err(|e| driver_err(py, "cuDevicePrimaryCtxGetState", e))?;
+        if active == 0 {
+            return Ok(None);
+        }
+        let mut previous: CUcontext = std::ptr::null_mut();
+        // SAFETY: `previous` is a valid out-pointer; driver is initialized.
+        unsafe { sys::cuCtxGetCurrent(&mut previous) }
+            .result()
+            .map_err(|e| driver_err(py, "cuCtxGetCurrent", e))?;
+        // SAFETY: primary context is active; balanced by `primary_ctx::release` on drop (or error below).
+        let pctx = unsafe { result::primary_ctx::retain(dev) }
+            .map_err(|e| driver_err(py, "cuDevicePrimaryCtxRetain", e))?;
+        // SAFETY: `pctx` is a live retained context; restored to `previous` on drop.
+        if let Err(e) = unsafe { result::ctx::set_current(pctx) } {
+            // SAFETY: balances `primary_ctx::retain` above.
+            let _ = unsafe { result::primary_ctx::release(dev) };
+            return Err(driver_err(py, "cuCtxSetCurrent", e));
+        }
+        Ok(Some(Self { dev, previous }))
+    }
+}
+
+impl Drop for ScopedPrimaryCtx {
+    fn drop(&mut self) {
+        // SAFETY: restores the context handle observed on entry before releasing our retain count.
+        let _ = unsafe { result::ctx::set_current(self.previous) };
+        // SAFETY: balances `primary_ctx::retain` in `enter_if_active`.
+        let _ = unsafe { result::primary_ctx::release(self.dev) };
+    }
+}
+
 /// Query whether a raw `CUstream` handle is currently capturing a CUDA graph.
 ///
 /// The legacy default stream (`0`) cannot capture in CUDA and returns `false` without a driver call.
+/// When `device` is given and the calling thread has no current `CUcontext` (`CUDA_ERROR_INVALID_CONTEXT`),
+/// temporarily binds that device's active primary context, retries `cuStreamIsCapturing`, and restores the
+/// previous thread context without touching any stream.
 #[pyfunction]
-pub(crate) fn stream_is_capturing(py: Python<'_>, stream_ptr: usize) -> PyResult<bool> {
+#[pyo3(signature = (stream_ptr, device=None))]
+pub(crate) fn stream_is_capturing(py: Python<'_>, stream_ptr: usize, device: Option<i32>) -> PyResult<bool> {
     if stream_ptr == 0 {
         return Ok(false);
     }
     require_driver(py)?;
     let mut status = sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
     // SAFETY: caller provides a live CUstream handle; `status` is a valid out-pointer.
-    unsafe { sys::cuStreamIsCapturing(stream_ptr as CUstream, &mut status) }
-        .result()
-        .map_err(|e| driver_err(py, "cuStreamIsCapturing", e))?;
-    Ok(status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+    match unsafe { sys::cuStreamIsCapturing(stream_ptr as CUstream, &mut status) } {
+        sys::CUresult::CUDA_SUCCESS => Ok(status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE),
+        sys::CUresult::CUDA_ERROR_INVALID_CONTEXT => {
+            let Some(dev_idx) = device else {
+                return Err(driver_err(py, "cuStreamIsCapturing", DriverError(sys::CUresult::CUDA_ERROR_INVALID_CONTEXT)));
+            };
+            let Some(_guard) = ScopedPrimaryCtx::enter_if_active(py, dev_idx)? else {
+                return Ok(false);
+            };
+            // SAFETY: `dev_idx`'s primary context is current on this thread; `status` is a valid out-pointer.
+            unsafe { sys::cuStreamIsCapturing(stream_ptr as CUstream, &mut status) }
+                .result()
+                .map_err(|e| driver_err(py, "cuStreamIsCapturing", e))?;
+            Ok(status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+        }
+        other => Err(driver_err(py, "cuStreamIsCapturing", DriverError(other))),
+    }
 }
 
 /// Query `(arch, sm_count, name)` for CUDA device `device` via the CUDA driver API, or `None` if

@@ -831,27 +831,67 @@ def test_prepare_op_enforces_sm_partition_and_pinned_sm_count(tmp_path):
 # -- CUDA graph capture workspace isolation regressions ------------------------------------------------------
 
 
-def _graph_kernel_scratch_ptrs(graph, scratch_param_idx: int = 3) -> list[int]:
-    """Read the baked uint64 pointer at ``scratch_param_idx`` from every kernel node in a ``keep_graph=True`` CUDAGraph."""
+def _global_scratch_slot(manifest, op_name: str = "desc_scale") -> int:
+    """Locate the ``kernelParams`` slot index of ``global_scratch`` dynamically from the manifest ABI."""
+    entries = [k for k in manifest.doc["kernels"] if k.get("op") == op_name]
+    assert entries, f"no manifest kernel entry found for op {op_name!r}"
+    slots: set[int] = set()
+    for entry in entries:
+        matches = [int(p["slot"]) for p in entry["abi"]["scratch"] if p.get("name") == "global_scratch"]
+        assert len(matches) == 1, f"expected 1 global_scratch ABI slot for {op_name!r}, got {matches!r}"
+        slots.add(matches[0])
+    assert len(slots) == 1, f"inconsistent global_scratch ABI slots for {op_name!r}: {slots!r}"
+    return next(iter(slots))
+
+
+def _segment_pool_of(ptr: int) -> tuple[int, int]:
+    """Return the PyTorch caching-allocator ``segment_pool_id`` containing ``ptr``, failing if not a live CUDA segment."""
+    assert ptr != 0, "expected non-null CUDA pointer"
+    for seg in torch.cuda.memory_snapshot():
+        base = int(seg["address"])
+        size = int(seg["total_size"])
+        if base <= ptr < base + size:
+            pid = seg.get("segment_pool_id", (0, 0))
+            return (int(pid[0]), int(pid[1]))
+    raise AssertionError(f"pointer {ptr:#x} does not fall inside any live PyTorch CUDA allocator segment")
+
+
+def _graph_kernel_scratch_ptrs(
+    graph,
+    manifest,
+    op_name: str = "desc_scale",
+    *,
+    expected_nodes: int | None = None,
+    exclude_ptrs: tuple[int, ...] = (),
+) -> list[int]:
+    """Read and self-check the baked ``global_scratch`` pointer from every kernel node in a ``keep_graph=True`` CUDAGraph."""
     import ctypes
 
     from cuda.bindings import driver as drv
 
     from tilefish import _cuda
 
+    scratch_slot = _global_scratch_slot(manifest, op_name)
     cu_g = drv.CUgraph(graph.raw_cuda_graph())
     _, count = _cuda._check(drv.cuGraphGetNodes(cu_g, 0), "cuGraphGetNodes(count)")
     nodes, _ = _cuda._check(drv.cuGraphGetNodes(cu_g, count), "cuGraphGetNodes")
+    excluded = {int(p) for p in exclude_ptrs}
     ptrs: list[int] = []
     for node in nodes:
         (ntype,) = _cuda._check(drv.cuGraphNodeGetType(node), "cuGraphNodeGetType")
         if ntype == drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
             (params,) = _cuda._check(drv.cuGraphKernelNodeGetParams(node), "cuGraphKernelNodeGetParams")
             kp = params.kernelParams
-            if kp:
-                arr = ctypes.cast(kp, ctypes.POINTER(ctypes.c_void_p))
-                ptr = ctypes.cast(arr[scratch_param_idx], ctypes.POINTER(ctypes.c_uint64)).contents.value
-                ptrs.append(int(ptr))
+            assert kp, "kernel node has null kernelParams"
+            arr = ctypes.cast(kp, ctypes.POINTER(ctypes.c_void_p))
+            ptr = int(ctypes.cast(arr[scratch_slot], ctypes.POINTER(ctypes.c_uint64)).contents.value)
+            assert ptr not in excluded, (
+                f"kernelParams[{scratch_slot}]={ptr:#x} matched an input/output tensor pointer instead of global_scratch"
+            )
+            _segment_pool_of(ptr)
+            ptrs.append(ptr)
+    if expected_nodes is not None:
+        assert len(ptrs) == expected_nodes, f"expected {expected_nodes} kernel node(s), found {len(ptrs)}"
     return ptrs
 
 
@@ -886,8 +926,7 @@ def test_cuda_graph_scratch_warm_growth_no_uaf(tmp_path, api):
         with torch.cuda.graph(g, stream=s):
             _launch_desc_scale(api, runner, m_dir, m.digest, x64, y64, stream=s if api == "runner" else None)
         torch.cuda.synchronize()
-        baked = _graph_kernel_scratch_ptrs(g, 3)
-        assert len(baked) == 1
+        baked = _graph_kernel_scratch_ptrs(g, m, expected_nodes=1, exclude_ptrs=(x64.data_ptr(), y64.data_ptr()))
 
         # Grow stream s's eager scratch buffer so the old warmed buffer is returned to the allocator.
         x4000 = torch.randn((4000, 64), dtype=torch.float32, device="cuda")
@@ -950,8 +989,7 @@ def test_cuda_graph_scratch_pooled_stream_alias_isolated(tmp_path, api):
         with torch.cuda.graph(g):
             _launch_desc_scale(api, runner, m_dir, m.digest, x64, y64)
         torch.cuda.synchronize()
-        baked_a = _graph_kernel_scratch_ptrs(g, 3)
-        assert len(baked_a) == 1
+        baked_a = _graph_kernel_scratch_ptrs(g, m, expected_nodes=1, exclude_ptrs=(x64.data_ptr(), y64.data_ptr()))
 
         x4000 = torch.randn((4000, 64), dtype=torch.float32, device="cuda")
         y4000 = torch.empty_like(x4000)
@@ -977,8 +1015,7 @@ def test_cuda_graph_scratch_pooled_stream_alias_isolated(tmp_path, api):
         with torch.cuda.graph(g2):
             _launch_desc_scale(api, runner, m_dir, m.digest, x64, y64_b)
         torch.cuda.synchronize()
-        baked_b = _graph_kernel_scratch_ptrs(g2, 3)
-        assert len(baked_b) == 1
+        baked_b = _graph_kernel_scratch_ptrs(g2, m, expected_nodes=1, exclude_ptrs=(x64.data_ptr(), y64_b.data_ptr()))
         cached_by_cap = (0, "kernel_scratch", int(cs.cuda_stream)) in _native_runtime._workspaces
 
         _launch_desc_scale(api, runner, m_dir, m.digest, x64, y64_b, stream=aliased)
@@ -1026,9 +1063,8 @@ def test_cuda_graph_scratch_two_graphs_same_capture_stream_isolated(tmp_path, ap
             _launch_desc_scale(api, runner, m_dir, m.digest, xb, yb)
         torch.cuda.synchronize()
 
-        p1 = _graph_kernel_scratch_ptrs(g1, 3)
-        p2 = _graph_kernel_scratch_ptrs(g2, 3)
-        assert len(p1) == 1 and len(p2) == 1
+        p1 = _graph_kernel_scratch_ptrs(g1, m, expected_nodes=1, exclude_ptrs=(xa.data_ptr(), ya.data_ptr()))
+        p2 = _graph_kernel_scratch_ptrs(g2, m, expected_nodes=1, exclude_ptrs=(xb.data_ptr(), yb.data_ptr()))
         cache_empty = len(_native_runtime._workspaces) == 0
 
         n = 15
@@ -1096,7 +1132,9 @@ def test_cuda_graph_scratch_multistream_raw_stream_and_lib_workspaces(tmp_path):
                 ev_join.record(s_side)
                 s_main.wait_event(ev_join)
             torch.cuda.synchronize()
-            baked_fork = _graph_kernel_scratch_ptrs(g_fork, 3)
+            baked_fork = _graph_kernel_scratch_ptrs(
+                g_fork, m, expected_nodes=2, exclude_ptrs=(xa.data_ptr(), ya.data_ptr(), xb.data_ptr(), yb.data_ptr())
+            )
             fork_cache_empty = len(_native_runtime._workspaces) == 0
             bad_a = bad_b = 0
             for _ in range(20):
@@ -1133,9 +1171,8 @@ def test_cuda_graph_scratch_multistream_raw_stream_and_lib_workspaces(tmp_path):
             with torch.cuda.stream(s_side):
                 runner(x64, outputs=y64, stream=int(s_main.cuda_stream))
         torch.cuda.synchronize()
-        p_raw1 = _graph_kernel_scratch_ptrs(g_raw1, 3)
-        p_raw2 = _graph_kernel_scratch_ptrs(g_raw2, 3)
-        assert len(p_raw1) == 1 and len(p_raw2) == 1
+        p_raw1 = _graph_kernel_scratch_ptrs(g_raw1, m, expected_nodes=1, exclude_ptrs=(x64.data_ptr(), y64.data_ptr()))
+        p_raw2 = _graph_kernel_scratch_ptrs(g_raw2, m, expected_nodes=1, exclude_ptrs=(x64.data_ptr(), y64.data_ptr()))
         side_polluted = (0, "kernel_scratch", int(s_side.cuda_stream)) in _native_runtime._workspaces
 
         x4000 = torch.randn((4000, 64), dtype=torch.float32, device="cuda")
@@ -1329,3 +1366,251 @@ def test_cuda_graph_scratch_multistream_raw_stream_and_lib_workspaces(tmp_path):
         failures.append(conv_diag)
 
     assert not failures, "CUDA graph workspace capture regressions:\n  " + "\n  ".join(failures)
+
+
+def test_cuda_graph_scratch_ptds_fresh_thread_and_blocking_capture(tmp_path):
+    """Stream 0x2 capture check binds primary context without touching legacy stream 0, and supports capture on 0x2."""
+    import threading
+
+    from cuda.bindings import driver as drv
+
+    from tilefish import _cuda, _native_runtime
+
+    m_dir = tmp_path / "manifest_graph_ptds"
+    m = runtime.export(lk.desc_scale, m_dir)
+    _native_runtime.clear_caches()
+    runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+
+    x = torch.randn((64 * 40, 64), dtype=torch.float32, device="cuda")
+    ref = x * 2.0
+    torch.cuda.synchronize()
+
+    # 1. Fresh thread with no bound CUDA context: stream_is_capturing(2, 0) succeeds without mutating thread context,
+    #    while stream_is_capturing(2) without device reports INVALID_CONTEXT; runner(..., stream=2) succeeds.
+    fresh_res: dict[str, object] = {}
+    out_fresh = torch.full_like(x, float("nan"))
+
+    def _fresh_worker():
+        try:
+            err0, ctx_before = drv.cuCtxGetCurrent()
+            fresh_res["ctx_before"] = (err0 == drv.CUresult.CUDA_SUCCESS, int(ctx_before))
+            try:
+                _native.stream_is_capturing(2)
+                fresh_res["no_dev_raised"] = False
+            except TilefishRuntimeError as exc:
+                fresh_res["no_dev_raised"] = "CUDA_ERROR_INVALID_CONTEXT" in str(exc)
+            fresh_res["with_dev"] = _native.stream_is_capturing(2, 0)
+            err1, ctx_after = drv.cuCtxGetCurrent()
+            fresh_res["ctx_after"] = (err1 == drv.CUresult.CUDA_SUCCESS, int(ctx_after))
+            runner(x, outputs=out_fresh, stream=2)
+            torch.cuda.synchronize()
+            fresh_res["ok"] = bool(torch.equal(out_fresh, ref))
+        except Exception as exc:  # noqa: BLE001
+            fresh_res["exc"] = f"{type(exc).__name__}: {exc}"
+
+    t_fresh = threading.Thread(target=_fresh_worker)
+    t_fresh.start()
+    t_fresh.join()
+    assert "exc" not in fresh_res, f"fresh thread stream=2 failed: {fresh_res}"
+    assert fresh_res["ctx_before"] == (True, 0)
+    assert fresh_res["no_dev_raised"] is True
+    assert fresh_res["with_dev"] is False
+    assert fresh_res["ctx_after"] == (True, 0), f"stream_is_capturing leaked thread context: {fresh_res['ctx_after']}"
+    assert fresh_res["ok"] is True
+
+    # 2. Fresh thread calling runner(..., stream=2) while another thread captures a blocking stream
+    #    in thread_local or relaxed mode must succeed and must not invalidate the capture.
+    for mode in ("thread_local", "relaxed"):
+        # Pre-seed torch's 0x2 pool with a free block so T2's first 0x2 scratch needs no cudaMalloc.
+        with torch.cuda.stream(torch.cuda.ExternalStream(2)):
+            seed_blk = torch.empty(4 << 20, dtype=torch.uint8, device="cuda")
+        torch.cuda.synchronize()
+        del seed_blk
+
+        err_s, raw_blk = drv.cuStreamCreate(int(drv.CUstream_flags.CU_STREAM_DEFAULT))
+        assert err_s == drv.CUresult.CUDA_SUCCESS
+        sb = torch.cuda.ExternalStream(int(raw_blk))
+        started, finished = threading.Event(), threading.Event()
+        t1_res: dict[str, object] = {}
+        t2_res: dict[str, object] = {}
+        y_cap = torch.full_like(x, float("nan"))
+        pre = [torch.full_like(x, float("nan")) for _ in range(10)]
+        torch.cuda.synchronize()
+
+        def _capturer():
+            g_blk = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(g_blk, stream=sb, capture_error_mode=mode):
+                    started.set()
+                    finished.wait(30.0)
+                    runner(x, outputs=y_cap, stream=sb)
+                torch.cuda.synchronize()
+                y_cap.fill_(float("nan"))
+                g_blk.replay()
+                torch.cuda.synchronize()
+                t1_res["replay_ok"] = bool(torch.equal(y_cap, ref))
+            except Exception as exc:  # noqa: BLE001
+                t1_res["exc"] = f"{type(exc).__name__}: {exc}"
+                started.set()
+            finally:
+                g_blk.reset()
+
+        def _fresh_ptds():
+            started.wait(30.0)
+            try:
+                for out_t in pre:
+                    runner(x, outputs=out_t, stream=2)
+                t2_res["launched"] = True
+            except Exception as exc:  # noqa: BLE001
+                t2_res["exc"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                finished.set()
+
+        try:
+            t1 = threading.Thread(target=_capturer)
+            t2 = threading.Thread(target=_fresh_ptds)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+            torch.cuda.synchronize()
+        finally:
+            _cuda._check(drv.cuStreamDestroy(raw_blk), "cuStreamDestroy")
+
+        assert "exc" not in t2_res and t2_res.get("launched") is True, f"mode={mode}: T2 fresh stream=2 failed: {t2_res}"
+        assert sum(bool(torch.equal(o, ref)) for o in pre) == len(pre), f"mode={mode}: T2 outputs mismatched"
+        assert "exc" not in t1_res and t1_res.get("replay_ok") is True, f"mode={mode}: T1 capture failed: {t1_res}"
+
+    # 3. Direct CUDA graph capture on 0x2 (ExternalStream(2)) bypasses the eager 0x2 cache and allocates from the graph pool.
+    _native_runtime._workspaces.clear()
+    ptds = torch.cuda.ExternalStream(2)
+    y_ptds = torch.full_like(x, float("nan"))
+    runner(x, outputs=y_ptds, stream=ptds)
+    torch.cuda.synchronize()
+    ptds_key = (0, "kernel_scratch", (2, threading.get_ident()))
+    cached_ptds_ptr = _native_runtime._workspaces[ptds_key].data_ptr()
+
+    g_ptds = torch.cuda.CUDAGraph(keep_graph=True)
+    try:
+        with torch.cuda.graph(g_ptds, stream=ptds):
+            runner(x, outputs=y_ptds, stream=ptds)
+        torch.cuda.synchronize()
+        baked_ptds = _graph_kernel_scratch_ptrs(g_ptds, m, expected_nodes=1, exclude_ptrs=(x.data_ptr(), y_ptds.data_ptr()))
+        assert baked_ptds[0] != cached_ptds_ptr
+        assert _segment_pool_of(baked_ptds[0]) == tuple(g_ptds.pool())
+        assert _native_runtime._workspaces[ptds_key].data_ptr() == cached_ptds_ptr
+        y_ptds.fill_(float("nan"))
+        g_ptds.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(y_ptds, ref)
+    finally:
+        g_ptds.reset()
+
+
+@pytest.mark.parametrize("api", ["runner", "run"])
+def test_cuda_graph_scratch_no_private_pool_leak_on_destroy(tmp_path, api):
+    """Destroying captured graphs must release all graph private-pool segments with zero workspace-cache growth."""
+    import gc
+
+    from tilefish import _native_runtime
+
+    m_dir = tmp_path / f"manifest_graph_leak_{api}"
+    m = runtime.export(lk.desc_scale, m_dir)
+    _native_runtime.clear_caches()
+    runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+
+    s = torch.cuda.Stream()
+    ios = []
+    for rows in (64, 4000, 64 * 680):
+        x = torch.randn((rows, 64), dtype=torch.float32, device="cuda")
+        y = torch.empty_like(x)
+        _launch_desc_scale(api, runner, m_dir, m.digest, x, y, stream=s)
+        ios.append((x, y))
+    torch.cuda.synchronize()
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    def _private_pool_segments() -> list[dict]:
+        return [seg for seg in torch.cuda.memory_snapshot() if tuple(seg.get("segment_pool_id", (0, 0))) != (0, 0)]
+
+    r0 = torch.cuda.memory_reserved()
+    a0 = torch.cuda.memory_allocated()
+    w0 = len(_native_runtime._workspaces)
+    priv0 = len(_private_pool_segments())
+
+    for i in range(30):
+        g = torch.cuda.CUDAGraph()
+        try:
+            cap_stream = s if i % 2 else None
+            x, y = ios[i % len(ios)]
+            with torch.cuda.graph(g, stream=cap_stream):
+                _launch_desc_scale(
+                    api,
+                    runner,
+                    m_dir,
+                    m.digest,
+                    x,
+                    y,
+                    stream=cap_stream if api == "runner" else None,
+                )
+            y.fill_(float("nan"))
+            g.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(y, x * 2.0)
+        finally:
+            g.reset()
+        del g
+
+    gc.collect()
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    priv_after = _private_pool_segments()
+    assert len(priv_after) == priv0, f"api={api}: private pool segments leaked: {len(priv_after)} (before={priv0})"
+    assert torch.cuda.memory_reserved() == r0, f"api={api}: reserved memory grew by {torch.cuda.memory_reserved() - r0} B"
+    assert torch.cuda.memory_allocated() == a0, f"api={api}: allocated memory grew by {torch.cuda.memory_allocated() - a0} B"
+    assert len(_native_runtime._workspaces) == w0, f"api={api}: _workspaces grew from {w0} to {len(_native_runtime._workspaces)}"
+
+    if api == "run":
+        gm_m = Dim("M", buckets=[64, 1024])
+        gm_k = Dim("K", 1024)
+        gm_n = Dim("N", 3072)
+
+        @tilefish.library("gemm", acc=f32, impl="cublaslt.gemm", workspace_bytes=16 * 1024 * 1024)
+        def g_leak(a: Tensor[gm_m, gm_k, bf16], b: Tensor[gm_n, gm_k, bf16]) -> Tensor[gm_m, gm_n, bf16]: ...
+
+        d_gl = tmp_path / "m_gemm_leak"
+        m_gl = runtime.export(g_leak, d_gl)
+        a_g = torch.randn((64, 1024), dtype=torch.bfloat16, device="cuda")
+        b_g = torch.randn((3072, 1024), dtype=torch.bfloat16, device="cuda")
+        with torch.cuda.stream(s):
+            ref_g = tilefish.run(g_leak, a_g, b_g, mode="replay", manifest=d_gl, pin=m_gl.digest)
+        torch.cuda.synchronize()
+        gc.collect()
+        torch.cuda.empty_cache()
+        rg0 = torch.cuda.memory_reserved()
+        ag0 = torch.cuda.memory_allocated()
+        wg0 = len(_native_runtime._workspaces)
+        priv_g0 = len(_private_pool_segments())
+
+        for i in range(10):
+            gg = torch.cuda.CUDAGraph()
+            out_g = None
+            try:
+                with torch.cuda.graph(gg, stream=s if i % 2 else None):
+                    out_g = tilefish.run(g_leak, a_g, b_g, mode="replay", manifest=d_gl, pin=m_gl.digest)
+                out_g.zero_()
+                gg.replay()
+                torch.cuda.synchronize()
+                assert torch.equal(out_g, ref_g)
+            finally:
+                gg.reset()
+                del out_g
+            del gg
+
+        gc.collect()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        assert len(_private_pool_segments()) == priv_g0
+        assert torch.cuda.memory_reserved() == rg0
+        assert torch.cuda.memory_allocated() == ag0
+        assert len(_native_runtime._workspaces) == wg0
