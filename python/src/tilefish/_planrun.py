@@ -1430,6 +1430,8 @@ class PlanRunner:
                 bound_memset = _MemsetBound.of(st["args"], shapes)
                 if 0 < bound_memset.nbytes <= _zero.ZERO_KERNEL_MAX_BYTES:
                     be.warm_memset(index)
+                    if use_native and self._can_run_native():
+                        _native_runtime.load_zero_kernels(index)
                 steps.append(_StepRT(bound_memset, None, (), None, None))
                 continue
             entry_stem = st["entry"]
