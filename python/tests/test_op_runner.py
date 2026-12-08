@@ -361,6 +361,161 @@ def test_prepare_op_validates_op_and_trust_anchor(tmp_path):
         runtime.prepare_op(scale, manifest=d, trust_directory=True)
 
 
+def test_prepare_op_and_run_accept_plan_set_pin_cpu(tmp_path, monkeypatch):
+    """`pin=` accepts `PlanSet.digest` for a plan set directory after verifying `plans.json` and `manifest.json`."""
+    import json
+
+    import gpu_kernels_p6 as kp6
+    import plan_fakes
+    from tilefish import _native_runtime, _plan
+
+    ps_dir = tmp_path / "set"
+    plans = [tilefish.plan(g) for g in (kp6.TILES[1], kp6.TILES[2])]
+    ps = plan_fakes.export_set(plans, ps_dir)
+    inner_digest = ps.manifest_digest
+    set_digest = ps.digest
+    assert inner_digest != set_digest
+
+    # Stub CUDA/native loading so prepare_op exercises its full pin-verification flow on CPU.
+    class _StubCuda:
+        @staticmethod
+        def init():
+            pass
+
+        @staticmethod
+        def current_device():
+            return 0
+
+        @staticmethod
+        def get_device_capability(idx):
+            return (10, 3)
+
+    class _StubTorch:
+        float32 = "torch.float32"
+        cuda = _StubCuda
+
+        @staticmethod
+        def device(kind, idx):
+            return SimpleNamespace(type=kind, index=idx)
+
+    class _StubNK:
+        tensor_names = ["x", "y"]
+
+    monkeypatch.setattr(runtime, "_torch", lambda: _StubTorch)
+    monkeypatch.setattr(_native_runtime, "load_kernel", lambda *a, **kw: _StubNK())
+
+    # 1. Both PlanSet.digest and inner Manifest.digest are accepted; runner.manifest_digest is the inner digest.
+    r_set = runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=set_digest)
+    assert r_set.manifest_digest == inner_digest
+    r_inner = runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=inner_digest)
+    assert r_inner.manifest_digest == inner_digest
+    # Also when manifest= points directly to manifest.json inside the plan set directory.
+    r_file = runtime.prepare_op(kp6.scale_add, manifest=ps_dir / "manifest.json", pin=set_digest)
+    assert r_file.manifest_digest == inner_digest
+
+    # 2. Unknown digest and individual plan digest are rejected with TilefishManifestError.
+    with pytest.raises(TilefishManifestError, match="not the manifest that was pinned"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin="0" * 64)
+    with pytest.raises(TilefishManifestError, match="not the manifest that was pinned"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=ps["tiles1"].digest)
+
+    # 3. tilefish.run(..., mode="replay", manifest=ps_dir, pin=...) shares the same pin check.
+    captured_pinned: list[bool] = []
+    monkeypatch.setattr(runtime, "_prepare", lambda *a, **kw: SimpleNamespace(results=["ok"]))
+    monkeypatch.setattr(runtime, "_run_replay", lambda prep, loaded, pinned, probes=None: captured_pinned.append(pinned))
+    assert tilefish.run(kp6.scale_add, object(), mode="replay", manifest=ps_dir, pin=set_digest) == "ok"
+    assert tilefish.run(kp6.scale_add, object(), mode="replay", manifest=ps_dir, pin=inner_digest) == "ok"
+    assert captured_pinned == [True, True]
+    with pytest.raises(TilefishManifestError, match="not the manifest that was pinned"):
+        tilefish.run(kp6.scale_add, object(), mode="replay", manifest=ps_dir, pin="0" * 64)
+
+    # 4. In-memory mutated Manifest is refused even when directory has valid plans.json.
+    m_obj = Manifest.load(ps_dir)
+    m_obj.doc["kernels"][0]["shared"] = int(m_obj.doc["kernels"][0].get("shared", 0)) + 16
+    with pytest.raises(TilefishManifestError, match="pins manifest digest"):
+        runtime.prepare_op(kp6.scale_add, manifest=m_obj, pin=set_digest)
+
+    # 5. Swapping manifest.json + cubins with another valid export is refused under PlanSet.digest.
+    other_dir = tmp_path / "other"
+    other_built = [fake_build(s, arch="sm_103") for s in compile_specs(scale)]
+    write_manifest(other_built, other_dir / "manifest.json", cubins=True)
+    saved_manifest = (ps_dir / "manifest.json").read_bytes()
+    saved_cubins = {p.name: p.read_bytes() for p in ps_dir.glob("*.cubin")}
+    for p in other_dir.glob("*.cubin"):
+        (ps_dir / p.name).write_bytes(p.read_bytes())
+    (ps_dir / "manifest.json").write_bytes((other_dir / "manifest.json").read_bytes())
+    runtime.clear_caches()
+    with pytest.raises(TilefishManifestError, match="pins manifest digest"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=set_digest)
+    with pytest.raises(TilefishManifestError, match="pins manifest digest"):
+        tilefish.run(kp6.scale_add, object(), mode="replay", manifest=ps_dir, pin=set_digest)
+    # Restore valid manifest.json and cubins (removing extra cubins copied from other_dir).
+    for p in ps_dir.glob("*.cubin"):
+        if p.name not in saved_cubins:
+            p.unlink()
+    (ps_dir / "manifest.json").write_bytes(saved_manifest)
+    for name, raw in saved_cubins.items():
+        (ps_dir / name).write_bytes(raw)
+    runtime.clear_caches()
+
+    # 6. Tampered plans.json (edited without re-digesting) is refused under PlanSet.digest,
+    #    while pinning the inner manifest directly still works; a wrong pin with a corrupted plans.json
+    #    reports both the manifest digest mismatch and the plans.json failure reason.
+    saved_plans_json = (ps_dir / "plans.json").read_bytes()
+    edited_index = json.loads(saved_plans_json)
+    edited_index["arch"] = "sm_90"
+    (ps_dir / "plans.json").write_text(json.dumps(edited_index))
+    with pytest.raises(TilefishManifestError, match="was edited"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=set_digest)
+    wrong_pin = "0" * 64
+    with pytest.raises(TilefishManifestError) as exc_corrupt:
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=wrong_pin)
+    msg_corrupt = str(exc_corrupt.value)
+    assert inner_digest in msg_corrupt and wrong_pin in msg_corrupt and "was edited" in msg_corrupt
+    assert runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=inner_digest).manifest_digest == inner_digest
+
+    # 7. Tampered plans.json with a forged valid set_digest != pin is refused.
+    forged_index = json.loads(saved_plans_json)
+    forged_index["manifest_digest"] = "f" * 64
+    forged_index["set_digest"] = _plan.set_digest(forged_index)
+    (ps_dir / "plans.json").write_text(json.dumps(forged_index))
+    with pytest.raises(TilefishManifestError, match="does not match the plan set digest"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=set_digest)
+
+    # 8. Symlink plans.json is refused.
+    alt_plans = tmp_path / "alt_plans.json"
+    alt_plans.write_bytes(saved_plans_json)
+    (ps_dir / "plans.json").unlink()
+    (ps_dir / "plans.json").symlink_to(alt_plans)
+    with pytest.raises(TilefishManifestError, match="symbolic link"):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=set_digest)
+    (ps_dir / "plans.json").unlink()
+    (ps_dir / "plans.json").write_bytes(saved_plans_json)
+
+    # 9. Relative manifest path cached before chdir still resolves plans.json when later called by absolute path.
+    orig_cwd = os.getcwd()
+    try:
+        runtime.clear_caches()
+        os.chdir(tmp_path)
+        r_rel = runtime.prepare_op(kp6.scale_add, manifest="set", pin=set_digest)
+        assert r_rel.manifest_digest == inner_digest
+        other_cwd = tmp_path / "other_cwd"
+        other_cwd.mkdir(exist_ok=True)
+        os.chdir(other_cwd)
+        r_abs = runtime.prepare_op(kp6.scale_add, manifest=str(ps_dir), pin=set_digest)
+        assert r_abs.manifest_digest == inner_digest
+        assert tilefish.run(kp6.scale_add, object(), mode="replay", manifest=str(ps_dir), pin=set_digest) == "ok"
+    finally:
+        os.chdir(orig_cwd)
+
+    # 10. Tampered cubin on disk is refused under PlanSet.digest (inner manifest verification intact).
+    cubin = ps_dir / next(iter(saved_cubins))
+    cubin.write_bytes(cubin.read_bytes() + b"\x00")
+    runtime.clear_caches()
+    with pytest.raises(TilefishManifestError):
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=set_digest)
+
+
 def test_op_runner_enforces_sm_partition_and_allocates_on_stream_cpu():
     import contextlib
 
@@ -460,7 +615,187 @@ def test_op_runner_enforces_sm_partition_and_allocates_on_stream_cpu():
         runner(x, stream=-1)
     with pytest.raises(TilefishRuntimeError, match="CUDA stream or raw stream handle"):
         runner(x, stream="bad")
+    with pytest.raises(TilefishRuntimeError, match="CUDA stream or raw stream handle"):
+        runner(x, stream=True)
     assert len(launches) == n_before
+
+
+def test_op_runner_raw_stream_lazy_and_cached_cpu(monkeypatch):
+    """Raw int stream handles skip ExternalStream construction when outputs= is given (no scratch),
+    skip stream switching when stream matches current_stream, cache non-owning wrappers (bounded),
+    and preserve scratch capture behavior."""
+    import contextlib
+
+    from tilefish import _native_runtime
+
+    spec = compile_specs(scale)[0]
+    built = fake_build(spec)
+    target = runtime._target(scale)
+    extern = target.launch_extern()
+
+    launches: list[int] = []
+    alloc_streams: list[int] = []
+    ext_created: list[int] = []
+    default_created: list[int] = []
+    active_streams: list[int] = [0]
+    fast_switches: list[tuple[int, int, int]] = []
+    cur_device = [0]
+
+    class _FakeNK:
+        tensor_names = ["x", "y"]
+
+        def launch(self, stream_ptr, tensors, given_dict):
+            launches.append(stream_ptr)
+
+    class _FakeStream:
+        def __init__(self, ptr: int, device_index: int = 0) -> None:
+            self.cuda_stream = ptr
+            self.stream_id = ptr
+            self.device_index = device_index
+            self.device_type = 1
+            self.device = SimpleNamespace(type="cuda", index=device_index)
+
+    class _FakeExternalStream(_FakeStream):
+        def __init__(self, ptr: int, device=None) -> None:
+            ext_created.append(ptr)
+            super().__init__(ptr, device_index=getattr(device, "index", 0))
+
+    class _FakeC:
+        @staticmethod
+        def _cuda_getCurrentRawStream(idx):
+            return active_streams[-1]
+
+        @staticmethod
+        def _cuda_getCurrentStream(idx):
+            return (active_streams[-1], idx, 1)
+
+        @staticmethod
+        def _cuda_setStream(stream_id, device_index, device_type):
+            fast_switches.append((stream_id, device_index, device_type))
+            active_streams[-1] = stream_id
+
+        @staticmethod
+        def _cuda_getDevice():
+            return cur_device[0]
+
+    class _FakeCudaMod:
+        Stream = _FakeStream
+        ExternalStream = _FakeExternalStream
+
+        @staticmethod
+        def current_stream(idx=0):
+            return _FakeStream(active_streams[-1], idx)
+
+        @staticmethod
+        def default_stream(idx=0):
+            default_created.append(idx)
+            return _FakeStream(0, idx)
+
+        @staticmethod
+        @contextlib.contextmanager
+        def stream(s):
+            active_streams.append(int(s.cuda_stream))
+            try:
+                yield
+            finally:
+                active_streams.pop()
+
+    class _FakeTorch:
+        bfloat16 = "torch.bfloat16"
+        uint8 = "torch.uint8"
+        cuda = _FakeCudaMod
+        _C = _FakeC
+
+        @staticmethod
+        def device(kind, idx):
+            return SimpleNamespace(type=kind, index=idx)
+
+        @staticmethod
+        def empty(shape, *, dtype, device):
+            alloc_streams.append(active_streams[-1])
+            return _FakeCudaTensor(shape, dtype=dtype, device_index=device.index)
+
+    runner = runtime.OpRunner(
+        target=target,
+        extern=extern,
+        manifest_digest="a" * 64,
+        arch="sm_120",
+        device_index=0,
+        torch_mod=_FakeTorch,
+        entries=[(spec, built, _FakeNK())],
+    )
+    x = _FakeCudaTensor((64,), dtype="torch.bfloat16", storage_nbytes=128)
+    y = _FakeCudaTensor((64,), dtype="torch.bfloat16", storage_nbytes=128)
+
+    # 1. Pre-allocated outputs + raw int handle: 0 ExternalStream created, 0 stream switches.
+    for _ in range(5):
+        runner(x, outputs=y, stream=0xBEEF)
+    assert ext_created == [] and default_created == [] and fast_switches == []
+    assert launches == [0xBEEF] * 5
+
+    # 2. Auto-allocated outputs when raw int handle equals current stream (0): 0 ExternalStream, 0 switches.
+    runner(x, stream=0)
+    assert ext_created == [] and default_created == [] and fast_switches == []
+    assert alloc_streams == [0] and launches[-1] == 0
+
+    # 3. Auto-allocated outputs on non-current raw int handle: ExternalStream constructed once, cached on repeats.
+    for _ in range(4):
+        runner(x, stream=0xCAFE)
+    assert ext_created == [0xCAFE]
+    assert alloc_streams[-4:] == [0xCAFE] * 4
+    assert active_streams == [0]  # previous stream restored every time
+    assert len(fast_switches) == 8  # enter + restore per call
+
+    # 4. Stream is restored even if output allocation raises.
+    with pytest.raises(TilefishTypeError):
+        runner(42, stream=0xCAFE)
+    assert active_streams == [0]
+
+    # 5. Cross-device fallback uses torch.cuda.stream context manager without calling _cuda_setStream.
+    sw_before = len(fast_switches)
+    cur_device[0] = 1
+    runner(x, stream=0xCAFE)
+    assert len(fast_switches) == sw_before
+    assert alloc_streams[-1] == 0xCAFE and active_streams == [0]
+    cur_device[0] = 0
+
+    # 6. Bounded cache evicts oldest entries past _MAX_EXT_STREAM_CACHE.
+    for h in range(0x1000, 0x1000 + runtime._MAX_EXT_STREAM_CACHE + 20):
+        runner(x, stream=h)
+    assert len(runner._ext_streams) == runtime._MAX_EXT_STREAM_CACHE
+
+    # 7. Kernel with scratch lazily resolves and caches ExternalStream for _workspace_tensor.
+    scratch_seen: list[int] = []
+
+    class _FakeScratchNK:
+        tensor_names = ["x", "y", "global_scratch"]
+
+        def launch(self, stream_ptr, tensors, given_dict):
+            launches.append(stream_ptr)
+
+    monkeypatch.setattr(_native_runtime, "_scratch_bytes_for_kernel", lambda *a, **kw: 256)
+
+    def _fake_ws(torch_mod, dev_idx, kind, nbytes, *, launch_stream=None):
+        scratch_seen.append(int(launch_stream.cuda_stream) if launch_stream is not None else -1)
+        return _FakeCudaTensor((nbytes,), dtype="torch.uint8", device_index=dev_idx)
+
+    monkeypatch.setattr(_native_runtime, "_workspace_tensor", _fake_ws)
+    ext_created.clear()
+    srunner = runtime.OpRunner(
+        target=target,
+        extern=extern,
+        manifest_digest="a" * 64,
+        arch="sm_120",
+        device_index=0,
+        torch_mod=_FakeTorch,
+        entries=[(spec, built, _FakeScratchNK())],
+    )
+    for _ in range(3):
+        srunner(x, outputs=y, stream=0xD00D)
+    assert ext_created == [0xD00D]
+    assert scratch_seen == [0xD00D, 0xD00D, 0xD00D]
+    srunner(x, outputs=y)
+    assert scratch_seen[-1] == -1  # stream=None still passes launch_stream=None
 
 
 def test_workspace_tensor_caches_per_stream_and_per_thread_for_ptds():

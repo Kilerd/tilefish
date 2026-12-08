@@ -904,10 +904,66 @@ def _load_manifest(manifest: Any, instrumented: bool = False) -> Manifest:
     with _lock:
         loaded = _manifests.get(key)
     if loaded is None:
-        loaded = Manifest.load(path, instrumented=instrumented)
+        # Normalize relative paths to absolute without dereferencing leaf symlinks, so a later chdir
+        # never makes cached `loaded.directory` / `loaded.path` point to the wrong working directory.
+        load_path = pathlib.Path(os.path.abspath(path))
+        loaded = Manifest.load(load_path, instrumented=instrumented)
         with _lock:
             _manifests[key] = loaded
     return loaded
+
+
+def _verify_manifest_pin(loaded: Manifest, manifest: Any, pin: "str | None") -> str:
+    """Return the verified manifest digest of ``loaded``, checking ``pin`` when given.
+
+    ``loaded`` (``manifest.json`` and all its cubins) is already fully verified before this check. ``pin``
+    may be the manifest's own digest (``Manifest.digest``) or, when ``loaded`` is ``manifest.json`` in an
+    exported plan set directory containing ``plans.json``, the plan set's digest (``PlanSet.digest``):
+    when ``pin`` does not match ``loaded``'s verified digest directly, ``plans.json`` in that directory
+    must pass full validation (strict JSON, schema, symlink refusal, and ``set_digest == pin``) and its
+    recorded ``manifest_digest`` must equal ``loaded``'s verified digest.
+    """
+    actual_digest = (
+        loaded._verified_digest
+        if (not isinstance(manifest, Manifest) and loaded._verified_digest is not None)
+        else loaded.digest
+    )
+    if pin is None or actual_digest == pin:
+        return actual_digest
+    from . import _plan
+
+    if isinstance(manifest, Manifest):
+        directory = pathlib.Path(loaded.directory)
+    else:
+        mpath = pathlib.Path(os.path.abspath(manifest))
+        directory = mpath if mpath.is_dir() else mpath.parent
+    plan_set_file = directory / _plan.PLAN_SET_NAME
+    if loaded.path.name == MANIFEST_NAME and (plan_set_file.is_symlink() or plan_set_file.is_file()):
+        try:
+            index = _plan.read_plan_set(directory)
+        except TilefishManifestError as exc:
+            raise TilefishManifestError(
+                f"the manifest in {str(directory)!r} has digest {actual_digest}, but pin= says {pin}: "
+                f"it is not the manifest that was pinned, and reading its plan set index failed ({exc})"
+            ) from exc
+        if index["set_digest"] == pin:
+            if actual_digest != index["manifest_digest"]:
+                raise TilefishManifestError(
+                    f"the plan set in {str(directory)!r} pins manifest digest {index['manifest_digest']}, "
+                    f"but the manifest in {str(directory)!r} has digest {actual_digest}: "
+                    "it is not the manifest that was pinned (it was changed, or it is another export)"
+                )
+            return actual_digest
+        raise TilefishManifestError(
+            f"the manifest in {str(directory)!r} has digest {actual_digest} "
+            f"(and its plan set has digest {index['set_digest']}), but pin= says {pin}: "
+            "it is not the manifest that was pinned and does not match the plan set digest "
+            "(it was changed, or it is another export)"
+        )
+    raise TilefishManifestError(
+        f"the manifest in {str(directory)!r} has digest {actual_digest}, but pin= says {pin}: "
+        "it is not the manifest that was pinned (it was changed, or it is another export)"
+    )
 
 
 def _current_ir(prep: "_Prepared", cap: int, built_with: "str | None") -> "tuple[str | None, str | None]":
@@ -1509,6 +1565,18 @@ def bind_weights(op: GraphOp, weights: Any, **options: Any) -> Any:
     return _bind_weights(op, weights, **options)
 
 
+_MAX_EXT_STREAM_CACHE = 64
+
+
+def _stream_triple(stream_obj: Any) -> "tuple[int, int, int] | None":
+    sid = getattr(stream_obj, "stream_id", None)
+    didx = getattr(stream_obj, "device_index", None)
+    dtype = getattr(stream_obj, "device_type", None)
+    if type(sid) is int and type(didx) is int and type(dtype) is int:
+        return (sid, didx, dtype)
+    return None
+
+
 class OpRunner:
     """Prepared, reusable single-operator replay handle returned by :func:`prepare_op`.
 
@@ -1548,7 +1616,20 @@ class OpRunner:
         self._cuda_mod = cuda_mod
         self._torch = torch_mod
         self._torch_device = torch_mod.device("cuda", device_index)
-        self._get_raw_stream = getattr(getattr(torch_mod, "_C", None), "_cuda_getCurrentRawStream", None)
+        torch_c = getattr(torch_mod, "_C", None)
+        self._get_raw_stream = getattr(torch_c, "_cuda_getCurrentRawStream", None)
+        self._get_cur_stream = getattr(torch_c, "_cuda_getCurrentStream", None)
+        self._set_stream = getattr(torch_c, "_cuda_setStream", None)
+        self._get_cur_device = getattr(torch_c, "_cuda_getDevice", None)
+        self._can_fast_switch = (
+            self._get_cur_stream is not None and self._set_stream is not None and self._get_cur_device is not None
+        )
+        dev_count_fn = getattr(getattr(torch_mod, "cuda", None), "device_count", None)
+        self._single_device = bool(dev_count_fn is not None and int(dev_count_fn()) == 1 and device_index == 0)
+        self._stream_cls = getattr(getattr(torch_mod, "cuda", None), "Stream", None)
+        self._default_stream_entry: "tuple[Any, tuple[int, int, int] | None] | None" = None
+        self._ext_streams: "dict[int, tuple[Any, tuple[int, int, int] | None]]" = {}
+        self._ext_stream_lock = threading.Lock()
         self._entries = tuple(entries)
         self._specs = tuple(spec for spec, _, _ in entries)
         self._buckets = tuple(dict(spec.buckets) for spec, _, _ in entries)
@@ -1705,18 +1786,37 @@ class OpRunner:
         part = "" if self._sm_partition is None else f" sm_partition={self._sm_partition}"
         return f"<OpRunner {self._name!r} arch={self._arch} device={self._device_index} buckets={len(self._entries)}{part}>"
 
+    def _get_stream_entry(self, stream_ptr: int) -> "tuple[Any, tuple[int, int, int] | None]":
+        if stream_ptr == 0:
+            entry = self._default_stream_entry
+            if entry is None:
+                obj = self._torch.cuda.default_stream(self._device_index)
+                entry = (obj, _stream_triple(obj))
+                self._default_stream_entry = entry
+            return entry
+        entry = self._ext_streams.get(stream_ptr)
+        if entry is not None:
+            return entry
+        # Non-owning ExternalStream wraps only (device, handle) with no mutable state or stream lifetime ownership.
+        obj = self._torch.cuda.ExternalStream(stream_ptr, device=self._torch_device)
+        entry = (obj, _stream_triple(obj))
+        with self._ext_stream_lock:
+            existing = self._ext_streams.get(stream_ptr)
+            if existing is not None:
+                return existing
+            if len(self._ext_streams) >= _MAX_EXT_STREAM_CACHE:
+                try:
+                    self._ext_streams.pop(next(iter(self._ext_streams)), None)
+                except (StopIteration, RuntimeError):
+                    pass
+            self._ext_streams[stream_ptr] = entry
+        return entry
+
     def _resolve_stream(self, stream: Any) -> "tuple[int, Any]":
-        torch = self._torch
         if isinstance(stream, int) and not isinstance(stream, bool):
             if stream < 0:
                 raise TilefishRuntimeError(f"stream= raw stream handle must be non-negative, got {stream!r}")
-            stream_ptr = stream
-            stream_obj = (
-                torch.cuda.default_stream(self._device_index)
-                if stream_ptr == 0
-                else torch.cuda.ExternalStream(stream_ptr, device=self._torch_device)
-            )
-            return stream_ptr, stream_obj
+            return stream, None
         if hasattr(stream, "cuda_stream"):
             sdev = getattr(stream, "device", None)
             if sdev is not None:
@@ -1726,17 +1826,38 @@ class OpRunner:
                         f"stream= belongs to CUDA device {sidx}, but this OpRunner is bound to device {self._device_index}"
                     )
             stream_ptr = int(stream.cuda_stream)
-            stream_cls = getattr(torch.cuda, "Stream", None)
-            if stream_cls is not None and isinstance(stream, stream_cls):
-                stream_obj = stream
-            else:
-                stream_obj = (
-                    torch.cuda.default_stream(self._device_index)
-                    if stream_ptr == 0
-                    else torch.cuda.ExternalStream(stream_ptr, device=self._torch_device)
-                )
+            if stream_ptr < 0:
+                raise TilefishRuntimeError(f"stream= raw stream handle must be non-negative, got {stream!r}")
+            stream_obj = stream if (self._stream_cls is not None and isinstance(stream, self._stream_cls)) else None
             return stream_ptr, stream_obj
         raise TilefishRuntimeError(f"stream= must be a CUDA stream or raw stream handle, got {stream!r}")
+
+    def _alloc_outputs_on_stream(
+        self,
+        in_tensors: "tuple[Any, ...]",
+        stream_ptr: int,
+        target_stream: Any,
+    ) -> "tuple[Any, ...]":
+        if self._get_raw_stream is None and stream_ptr == int(self._torch.cuda.current_stream(self._device_index).cuda_stream):
+            return self._alloc_outputs(in_tensors)
+        if target_stream is not None:
+            stream_obj = target_stream
+            triple = _stream_triple(target_stream) if self._can_fast_switch else None
+        else:
+            entry = self._ext_streams.get(stream_ptr) if stream_ptr != 0 else self._default_stream_entry
+            if entry is None:
+                entry = self._get_stream_entry(stream_ptr)
+            stream_obj, triple = entry
+        if triple is not None and self._can_fast_switch and (self._single_device or self._get_cur_device() == self._device_index):
+            set_stream = self._set_stream
+            prev = self._get_cur_stream(self._device_index)
+            set_stream(triple[0], triple[1], triple[2])
+            try:
+                return self._alloc_outputs(in_tensors)
+            finally:
+                set_stream(prev[0], prev[1], prev[2])
+        with self._torch.cuda.stream(stream_obj):
+            return self._alloc_outputs(in_tensors)
 
     def _bind_args(self, args: "tuple[Any, ...]", kwargs: "dict[str, Any]") -> "tuple[tuple[Any, ...], dict[str, int] | None, dict[str, Any]]":
         try:
@@ -1798,6 +1919,7 @@ class OpRunner:
         out_tensors: "tuple[Any, ...]",
         nk: Any,
         target_stream: Any = None,
+        stream_ptr: "int | None" = None,
     ) -> "tuple[Any, ...]":
         if self._direct_concat:
             return (*in_tensors, *out_tensors)
@@ -1813,8 +1935,14 @@ class OpRunner:
         dims = bind_outputs(self._name, self._extern_sig, {k: infos[k] for k in self._result_names}, dims)
         grid = eval_grid(spec, _grid_of(self._extern, spec), dims)
         need = _native_runtime._scratch_bytes_for_kernel(self._torch, built, grid, self._device_index)
+        launch_stream = target_stream
+        if launch_stream is None and stream_ptr is not None:
+            entry = self._ext_streams.get(stream_ptr) if stream_ptr != 0 else self._default_stream_entry
+            if entry is None:
+                entry = self._get_stream_entry(stream_ptr)
+            launch_stream = entry[0]
         scratch = _native_runtime._workspace_tensor(
-            self._torch, self._device_index, "kernel_scratch", need, launch_stream=target_stream
+            self._torch, self._device_index, "kernel_scratch", need, launch_stream=launch_stream
         )
         return tuple(
             in_tensors[idx] if src == 0 else (out_tensors[idx] if src == 1 else scratch)
@@ -1855,7 +1983,11 @@ class OpRunner:
     def __call__(self, *args: Any, outputs: Any = None, stream: Any = None, **kwargs: Any) -> Any:
         """Launch the prepared kernel on ``stream`` (default: the current CUDA stream of the bound device).
 
-        When ``outputs=None``, output tensors are allocated on ``stream`` so PyTorch's caching allocator tracks
+        ``stream`` accepts ``None`` (current stream), a ``torch.cuda.Stream`` / ``ExternalStream``, any object
+        with a ``.cuda_stream`` attribute, or a non-negative raw CUDA stream handle ``int``. Raw handles avoid
+        constructing a stream wrapper when no output or scratch allocation needs one, and otherwise reuse a
+        bounded per-runner cache of non-owning ``ExternalStream`` handles keyed by stream handle on the bound
+        device. When ``outputs=None``, output tensors are allocated on ``stream`` so PyTorch's caching allocator tracks
         their lifetime on the launching stream. Shared kernel scratch buffers are cached per device and per stream;
         concurrent multi-threaded use of the per-thread default stream ``0x2`` is unsafe (PyTorch's caching
         allocator treats every thread's ``0x2`` as one stream — use an explicit ``torch.cuda.Stream()`` per
@@ -1878,12 +2010,20 @@ class OpRunner:
 
         if stream is None:
             if self._get_raw_stream is not None:
-                stream_ptr = int(self._get_raw_stream(self._device_index))
+                stream_ptr = self._get_raw_stream(self._device_index)
             else:
                 stream_ptr = int(self._torch.cuda.current_stream(self._device_index).cuda_stream)
             target_stream = None
+            explicit_stream = False
+        elif type(stream) is int:
+            if stream < 0:
+                raise TilefishRuntimeError(f"stream= raw stream handle must be non-negative, got {stream!r}")
+            stream_ptr = stream
+            target_stream = None
+            explicit_stream = True
         else:
             stream_ptr, target_stream = self._resolve_stream(stream)
+            explicit_stream = True
 
         explicit_consts: "dict[str, Any] | None" = None
         if self._fast_pos_inputs and not kwargs and len(args) == self._n_in:
@@ -1923,11 +2063,12 @@ class OpRunner:
                 out_tensors = tuple(outputs)
         elif self._n_out == 0:
             out_tensors = ()
-        elif target_stream is not None:
-            with self._torch.cuda.stream(target_stream):
-                out_tensors = self._alloc_outputs(in_tensors)
-        else:
+        elif not explicit_stream:
             out_tensors = self._alloc_outputs(in_tensors)
+        elif self._get_raw_stream is not None and stream_ptr == self._get_raw_stream(self._device_index):
+            out_tensors = self._alloc_outputs(in_tensors)
+        else:
+            out_tensors = self._alloc_outputs_on_stream(in_tensors, stream_ptr, target_stream)
 
         # Select bucket NativeKernel.
         if self._single_nk is not None:
@@ -1964,7 +2105,13 @@ class OpRunner:
         if self._direct_concat:
             tensors: "tuple[Any, ...]" = (*in_tensors, *out_tensors)
         else:
-            tensors = self._assemble_tensors(in_tensors, out_tensors, nk, target_stream=target_stream)
+            tensors = self._assemble_tensors(
+                in_tensors,
+                out_tensors,
+                nk,
+                target_stream=target_stream,
+                stream_ptr=stream_ptr if explicit_stream else None,
+            )
 
         nk.launch(stream_ptr, tensors, given_dict)
 
@@ -1987,7 +2134,11 @@ def prepare_op(
     """Verify and load a single operator (``@tilefish.extern``, ``@tilefish.kernel``, or :class:`~tilefish.lower.LoweredKernel`)
     from a manifest once, returning a reusable callable :class:`OpRunner` for low-overhead eager and CUDA graph replay.
 
-    All one-time checks happen here: trust anchor validation (``pin=`` or ``trust_directory=True``), manifest and cubin digest
+    All one-time checks happen here: trust anchor validation (``pin=`` — either ``Manifest.digest`` or, for an exported
+    plan set directory containing ``plans.json``, ``PlanSet.digest``; ``manifest.json`` and all its cubins are fully
+    verified first, and when ``pin=`` does not equal ``Manifest.digest`` directly, ``plans.json`` in the same directory
+    must pass full validation with ``set_digest == pin`` and its recorded ``manifest_digest`` matching the verified
+    manifest digest — or ``trust_directory=True``), manifest and cubin digest
     verification, Triton/Gluon/CuTe IR staleness checks (under :func:`tilefish._ir.frontend_scope` so the frontend runs once per
     distinct kernel configuration), launch config validation, and CUDA module loading. The returned runner freezes the verified
     manifest/cubins (no hot-reload; call ``prepare_op`` again after re-exporting), the target CUDA ``device``, the selected
@@ -2008,8 +2159,8 @@ def prepare_op(
         )
     if trust_directory is not True and trust_directory is not False:
         raise TilefishRuntimeError(f"trust_directory= is True or False, got {trust_directory!r}")
-    if pin is not None and not (isinstance(pin, str) and len(pin) == 64 and all(c in "0123456789abcdef" for c in pin)):
-        raise TilefishRuntimeError(f"pin= is the 64 lowercase hex digits of a manifest digest, got {pin!r}")
+    if pin is not None and not _is_hex64(pin):
+        raise TilefishRuntimeError(f"pin= is the 64 lowercase hex digits of a manifest or plan set digest, got {pin!r}")
     if pin is not None and trust_directory:
         raise TilefishRuntimeError(
             "pass either pin= (a manifest with another digest is refused) or trust_directory=True (whatever the directory "
@@ -2017,17 +2168,12 @@ def prepare_op(
         )
     if pin is None and not trust_directory:
         raise TilefishRuntimeError(
-            "prepare_op needs a trust anchor: pass pin=<the manifest's digest> (Manifest.digest, which export returns) "
+            "prepare_op needs a trust anchor: pass pin=<the manifest's digest> (Manifest.digest or PlanSet.digest, which export returns) "
             "or trust_directory=True to run whatever the directory holds"
         )
 
     loaded = _load_manifest(manifest, instrumented=False)
-    actual_digest = loaded._verified_digest if (not isinstance(manifest, Manifest) and loaded._verified_digest is not None) else loaded.digest
-    if pin is not None and actual_digest != pin:
-        raise TilefishManifestError(
-            f"the manifest in {str(loaded.directory)!r} has digest {actual_digest}, but pin= says {pin}: "
-            "it is not the manifest that was pinned (it was changed, or it is another export)"
-        )
+    actual_digest = _verify_manifest_pin(loaded, manifest, pin)
 
     torch = _torch()
     if hasattr(torch.cuda, "init"):
@@ -2095,8 +2241,9 @@ def prepare_op(
 def prepare(op: GraphOp, **options: Any) -> Any:
     """Do ahead of time what a run of a graph's plan does for itself the first time (allocate its arena, build or load every binary, create the cuBLASLt
     handle), none of which can happen while a CUDA graph is being captured, and return the reusable callable :class:`~tilefish._planrun.PlanRunner`.
-    ``runner = prepare(graph, mode="jit" | "replay", plan=..., pin=..., device=..., buckets=..., ordering="event" | "stream")``, then call
-    ``runner(*args, outputs=...)``; see :func:`tilefish._planrun.prepare`."""
+    ``runner = prepare(graph, mode="jit" | "replay", plan=..., pin=..., device=..., buckets=..., ordering="event" | "stream", name=None)``, then call
+    ``runner(*args, outputs=...)``. ``name=`` (optional non-empty string) gives the plan a separate named arena (same semantics as :func:`share_arena`,
+    allowed for both ``ordering="event"`` and ``ordering="stream"``); see :func:`tilefish._planrun.prepare`."""
     from ._planrun import prepare as _prepare_plan
 
     return _prepare_plan(op, **options)
@@ -2176,7 +2323,11 @@ def run(
     there and nowhere else.
 
     A replay needs a trust anchor, one of ``pin`` and ``trust_directory``, and refuses to run without. ``pin`` is the
-    digest of the manifest (``Manifest.digest``, what ``export`` returns, kept somewhere you trust): a manifest with any
+    digest of the manifest (``Manifest.digest``, what ``export`` returns, kept somewhere you trust) or, for an exported
+    plan set directory containing ``plans.json``, the plan set's digest (``PlanSet.digest``; ``manifest.json`` and all
+    its cubins are fully verified first, and when ``pin`` does not match ``Manifest.digest`` directly, ``plans.json``
+    in the same directory must pass full validation with ``set_digest == pin`` and its recorded ``manifest_digest``
+    matching the verified manifest digest): a manifest with any
     other digest is refused, so the directory is trusted only as far as the digest you hold. ``trust_directory=True`` says
     that you trust whatever the directory holds, which is what whoever can write it makes it (the digests sit next to the
     files they describe); it is for a directory you wrote yourself a moment ago, and is not combined with ``pin``. For a
@@ -2212,8 +2363,8 @@ def run(
         raise TilefishRuntimeError(f"trust_directory= is True or False, got {trust_directory!r}")
     if mode != "replay" and trust_directory:
         raise TilefishRuntimeError(f"trust_directory= is for mode='replay'; mode {mode!r} runs no manifest to trust")
-    if pin is not None and not (isinstance(pin, str) and len(pin) == 64 and all(c in "0123456789abcdef" for c in pin)):
-        raise TilefishRuntimeError(f"pin= is the 64 lowercase hex digits of a manifest digest, got {pin!r}")
+    if pin is not None and not _is_hex64(pin):
+        raise TilefishRuntimeError(f"pin= is the 64 lowercase hex digits of a manifest or plan set digest, got {pin!r}")
     if mode == "replay":
         if pin is not None and trust_directory:
             raise TilefishRuntimeError(
@@ -2245,12 +2396,7 @@ def run(
                 f"probes= replays an instrumented export (tilefish.runtime.export(..., instrument=True), docs/en/instrument.md), and the manifest in "
                 f"{str(loaded.directory)!r} is a production one, whose binaries record nothing"
             )
-        actual_digest = loaded._verified_digest if (not isinstance(manifest, Manifest) and loaded._verified_digest is not None) else loaded.digest
-        if pin is not None and actual_digest != pin:
-            raise TilefishManifestError(
-                f"the manifest in {str(loaded.directory)!r} has digest {actual_digest}, but pin= says {pin}: "
-                "it is not the manifest that was pinned (it was changed, or it is another export)"
-            )
+        _verify_manifest_pin(loaded, manifest, pin)
     if is_library:
         return _run_library(op, args, kwargs, mode, loaded)
     assert target is not None
