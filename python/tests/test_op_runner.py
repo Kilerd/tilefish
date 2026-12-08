@@ -563,3 +563,127 @@ def test_workspace_tensor_caches_per_stream_and_per_thread_for_ptds():
     finally:
         _native_runtime.clear_caches()
         assert _native_runtime._workspaces == {}
+
+
+def test_workspace_tensor_skips_cache_while_stream_capturing(monkeypatch):
+    import contextlib
+
+    from tilefish import _native_runtime
+
+    active_streams: list[int] = [0]
+    capturing_streams: set[int] = set()
+    alloc_records: list[tuple[int, int]] = []
+
+    class _FakeStream:
+        def __init__(self, ptr: int, device_index: int = 0) -> None:
+            self.cuda_stream = ptr
+            self.device = SimpleNamespace(type="cuda", index=device_index)
+
+    class _FakeBuf:
+        def __init__(self, nbytes: int, alloc_stream: int) -> None:
+            self._nbytes = nbytes
+            self.alloc_stream = alloc_stream
+
+        def numel(self) -> int:
+            return self._nbytes
+
+    class _FakeCudaMod:
+        @staticmethod
+        @contextlib.contextmanager
+        def device(idx):
+            yield
+
+        @staticmethod
+        def current_stream(idx=0):
+            return _FakeStream(active_streams[-1], idx)
+
+        @staticmethod
+        @contextlib.contextmanager
+        def stream(s):
+            active_streams.append(int(s.cuda_stream))
+            try:
+                yield
+            finally:
+                active_streams.pop()
+
+        @staticmethod
+        def is_current_stream_capturing() -> bool:
+            return active_streams[-1] in capturing_streams
+
+    class _FakeTorch:
+        uint8 = "torch.uint8"
+        cuda = _FakeCudaMod
+
+        @staticmethod
+        def empty(nbytes, *, dtype, device):
+            alloc_records.append((int(nbytes), active_streams[-1]))
+            return _FakeBuf(int(nbytes), active_streams[-1])
+
+    def _forbid_driver(stream_ptr: int, *_args) -> bool:
+        raise AssertionError(f"fake torch stream handle {stream_ptr:#x} must not invoke CUDA driver")
+
+    monkeypatch.setattr(_native, "stream_is_capturing", _forbid_driver)
+
+    _native_runtime.clear_caches()
+    try:
+        s1 = _FakeStream(0x1111)
+        s2 = _FakeStream(0x2222)
+
+        # Legacy default stream 0 uses cache without invoking the driver.
+        b0 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 512)
+        assert _native_runtime._workspaces[(0, "kernel_scratch", 0)] is b0
+        assert _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 256) is b0
+
+        # 1. Pre-warmed stream s1: while capturing, neither small nor large requests read or overwrite cache.
+        cached_s1 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 4096, launch_stream=s1)
+        assert _native_runtime._workspaces[(0, "kernel_scratch", 0x1111)] is cached_s1
+
+        capturing_streams.add(0x1111)
+        with _FakeCudaMod.stream(s1):
+            cap_small = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 256)
+            cap_big = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 8192)
+        assert cap_small is not cached_s1 and cap_small.alloc_stream == 0x1111
+        assert cap_big is not cached_s1 and cap_big is not cap_small and cap_big.alloc_stream == 0x1111
+        assert _native_runtime._workspaces[(0, "kernel_scratch", 0x1111)] is cached_s1
+
+        # 2 & 3. Cold stream s2 capturing while current_stream is 0 (launch_stream != current_stream):
+        # allocates on s2 for all workspace kinds without populating _workspaces, and restores current_stream.
+        capturing_streams.add(0x2222)
+        assert active_streams == [0]
+        cap_s2_scratch = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 1024, launch_stream=s2)
+        cap_s2_gemm = _native_runtime._workspace_tensor(_FakeTorch, 0, "gemm", 2048, launch_stream=s2)
+        cap_s2_conv = _native_runtime._workspace_tensor(_FakeTorch, 0, "conv", 3072, launch_stream=s2)
+        assert active_streams == [0]
+        assert cap_s2_scratch.alloc_stream == 0x2222
+        assert cap_s2_gemm.alloc_stream == 0x2222
+        assert cap_s2_conv.alloc_stream == 0x2222
+        assert (0, "kernel_scratch", 0x2222) not in _native_runtime._workspaces
+        assert (0, "gemm", 0x2222) not in _native_runtime._workspaces
+        assert (0, "conv", 0x2222) not in _native_runtime._workspaces
+
+        # Also when s2 is the current stream (launch_stream=None).
+        with _FakeCudaMod.stream(s2):
+            cap_s2_cur = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 512)
+        assert cap_s2_cur.alloc_stream == 0x2222
+        assert (0, "kernel_scratch", 0x2222) not in _native_runtime._workspaces
+
+        # Once capture ends, eager caching resumes normally on s2.
+        capturing_streams.remove(0x2222)
+        eager_s2 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 1024, launch_stream=s2)
+        assert _native_runtime._workspaces[(0, "kernel_scratch", 0x2222)] is eager_s2
+        assert _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 512, launch_stream=s2) is eager_s2
+
+        assert alloc_records == [
+            (512, 0),
+            (4096, 0x1111),
+            (256, 0x1111),
+            (8192, 0x1111),
+            (1024, 0x2222),
+            (2048, 0x2222),
+            (3072, 0x2222),
+            (512, 0x2222),
+            (1024, 0x2222),
+        ]
+    finally:
+        _native_runtime.clear_caches()
+        assert _native_runtime._workspaces == {}
