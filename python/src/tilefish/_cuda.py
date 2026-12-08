@@ -531,7 +531,7 @@ def load(built: "BuiltKernel", device_index: int) -> LoadedKernel:
 
 
 def unload_all() -> None:
-    """Unload every module this process loaded (for tests, and to give the memory back).
+    """Unload every module this process loaded (for tests, and to give the memory back): :func:`take_modules`, then :func:`unload_modules`.
 
     A launch of a kernel may still be running on any stream when this is called (nothing in a launch waits for the device), and a module must not be
     unloaded under a kernel that runs from it: ``cuModuleUnload`` does not return before the work already queued in the module's context has run (on
@@ -542,29 +542,42 @@ def unload_all() -> None:
     (:func:`note_capture`) is refused first (:func:`refuse_open_captures`), with nothing unloaded. A CUDA graph that captured a launch of an unloaded
     module cannot be replayed after this. The driver bindings are not imported when no module is loaded.
     """
-    from . import _native_runtime, _zero
+    from . import _native_runtime
 
     with _native_runtime.thread_local_capture_mode():
-        while True:
-            noted = _captures_noted[0]
-            refuse_open_captures()
-            with _lock:  # the entries are taken under the lock and unloaded outside it: an unload blocks until the context's queued work has run
-                if _captures_noted[0] != noted:  # a capture was noted meanwhile (before its launch loads): ask again
-                    continue
-                loaded = list(_loaded.items())
-                for key, k in loaded:
-                    if _loaded.get(key) is k:
-                        del _loaded[key]
-            break
-        if loaded:
-            drv = _driver()
-            for _, k in loaded:
-                _check(drv.cuCtxPushCurrent(k.context), "cuCtxPushCurrent")  # a module is unloaded from its own context
-                try:
-                    drv.cuModuleUnload(k.module)  # (blocks until the work queued in the context has run)
-                finally:
-                    drv.cuCtxPopCurrent()
-        _zero.unload_all()
+        unload_modules(take_modules())
+
+
+def take_modules() -> "list[LoadedKernel]":
+    """Forget every module this process loaded, for :func:`unload_modules` (``tilefish.runtime.clear_caches`` takes them while it waits, before it
+    releases anything, and unloads them last). Raises :class:`~tilefish.errors.TilefishRuntimeError`, having taken nothing, while a capture that ran
+    a plan or launched one of them may still be in progress (:func:`refuse_open_captures`). A launch that a capture takes notes the capture before it
+    loads (``tilefish.runtime._launch_stream``): a capture noted after this has taken the modules loads its own."""
+    while True:
+        noted = _captures_noted[0]
+        refuse_open_captures()
+        with _lock:
+            if _captures_noted[0] != noted:  # a capture was noted meanwhile (before its launch loads): ask again
+                continue
+            loaded = list(_loaded.values())
+            _loaded.clear()
+            return loaded
+
+
+def unload_modules(loaded: "list[LoadedKernel]") -> None:
+    """Unload the modules :func:`take_modules` took (outside the lock: an unload blocks until the context's queued work has run), then the zeroing
+    kernels (``_zero.unload_all``). Called with the calling thread's capture mode ``THREAD_LOCAL``."""
+    from . import _zero
+
+    if loaded:
+        drv = _driver()
+        for k in loaded:
+            _check(drv.cuCtxPushCurrent(k.context), "cuCtxPushCurrent")  # a module is unloaded from its own context
+            try:
+                drv.cuModuleUnload(k.module)  # (blocks until the work queued in the context has run)
+            finally:
+                drv.cuCtxPopCurrent()
+    _zero.unload_all()
 
 
 # -- the CUDA graph captures that hold what unload_all unloads (tilefish._planrun, tilefish.runtime) -----------------------------------------------
@@ -581,14 +594,17 @@ def note_capture(ident: int, stream: int, device: int, ask: Any, watch: Any = No
     :func:`refuse_open_captures` (on the capturing thread, on the capture path only; once per capture and stream). ``ask()`` gives the id of the
     capture the stream takes part in now (``None``: none). A stream that may be destroyed (one torch did not make) is never asked by its handle, which
     may name freed memory then: ``ask`` is ``None``, and ``watch()`` gives a :class:`~tilefish._native.NativeGraphWatch` of the capture's graph
-    (:func:`watch_capture`), called only when the capture is new."""
+    (:func:`watch_capture`), called only when the capture is new; when it gives ``None`` (the stream no longer captures), nothing is noted."""
     key = (ident, stream)
     with _captures_lock:
         if key in _open_captures:
             return
         for k in [k for k in _open_captures if k[1] == stream]:  # a stream takes part in one capture at a time: an earlier one on it has ended
             del _open_captures[k]
-        _open_captures[key] = (device, ask, None if watch is None else watch())
+        watched = None if watch is None else watch()
+        if watch is not None and watched is None:  # the stream no longer captures (that capture failed): no graph of it will be instantiated
+            return
+        _open_captures[key] = (device, ask, watched)
         _captures_noted[0] += 1
 
 

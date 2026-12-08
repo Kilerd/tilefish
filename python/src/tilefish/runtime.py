@@ -192,16 +192,20 @@ def clear_caches() -> None:
     with _planrun.exclusive(), _native_runtime.thread_local_capture_mode():
         arenas = _planrun.wait_for_arenas()
         workspaces = _native_runtime.wait_for_workspaces()
-        # Nothing was released above: a wait that cannot be made raised with every cache as it was.
-        with _lock:
-            _builds.clear()
-            _manifests.clear()
-            _pins.clear()
-            _cute_digests.clear()
-        _planrun.release_caches(arenas)  # the runners of launch plans, and the arenas they hold
-        _native_runtime.release_caches(workspaces)  # cached Rust NativeContext / NativeKernel / NativeGemm / NativeConv handles
-        del arenas, workspaces
-        _cuda.unload_all()  # nothing to do (and no driver imported) when no module was loaded
+        # the modules Python loaded, taken last before the first release: a capture noted since the first check (wait_for_arenas) refuses here
+        modules = _cuda.take_modules()
+        # Nothing was released above: a wait that cannot be made, or a capture in progress, raised with every cache as it was.
+        try:
+            with _lock:
+                _builds.clear()
+                _manifests.clear()
+                _pins.clear()
+                _cute_digests.clear()
+            _planrun.release_caches(arenas)  # the runners of launch plans, and the arenas they hold
+            _native_runtime.release_caches(workspaces)  # cached Rust NativeContext / NativeKernel / NativeGemm / NativeConv handles
+            del arenas, workspaces
+        finally:
+            _cuda.unload_modules(modules)  # (no driver imported when no module was loaded)
 
 
 # -- what is being run ----------------------------------------------------------------------------------------------------

@@ -402,7 +402,8 @@ pub(crate) fn synchronize_streams(py: Python<'_>, device: i32, streams: Vec<usiz
 /// without a handle of any stream and without `cuCtxSynchronize`: a `cuMemFree` of a small allocation does not return
 /// before that work has run, and no capture refuses it (or is broken by it) while the calling thread's capture mode is
 /// `THREAD_LOCAL`, whatever the capture mode of another thread's capture (measured on the driver; the streams being
-/// captured have nothing queued). Nothing is waited for when the device's primary context is not active. The GIL is
+/// captured have nothing queued). Nothing is waited for when the device's primary context is not active. Refused
+/// (`TilefishRuntimeError`, nothing waited for) when the device has no memory left for those 256 bytes. The GIL is
 /// released while the host waits.
 #[pyfunction]
 pub(crate) fn drain_device(py: Python<'_>, device: i32) -> PyResult<()> {
@@ -417,7 +418,17 @@ pub(crate) fn drain_device(py: Python<'_>, device: i32) -> PyResult<()> {
         // SAFETY: `ptr` was just allocated in this context and is used by nothing.
         unsafe { sys::cuMemFree_v2(ptr) }.result().map_err(|e| ("cuMemFree", e))
     });
-    freed.map_err(|(call, e)| driver_err(py, call, e))
+    freed.map_err(|(call, e)| match e.0 {
+        sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY => runtime_err(
+            py,
+            format!(
+                "device {device} has no memory left for the 256 bytes that are allocated and freed to wait for the work queued on it (an \
+                 ordering=\"stream\" arena is bound to a stream torch did not make, whose handle is not used): nothing was released; free some \
+                 device memory (torch.cuda.empty_cache(), say) and call it again"
+            ),
+        ),
+        _ => driver_err(py, call, e),
+    })
 }
 
 /// Whether a CUDA graph still exists: [`watch_graph`] makes the graph hold a user object (`cuUserObjectCreate`), whose
