@@ -124,3 +124,143 @@ def test_clear_caches_refuses_on_a_thread_that_is_capturing_and_releases_nothing
         with pytest.raises(TilefishRuntimeError, match="while this thread is capturing a CUDA graph"):
             call()
         assert mode[0] == 0
+
+
+def test_a_capture_is_refused_until_its_stream_says_it_ended_or_its_graph_is_destroyed():
+    """``_cuda.refuse_open_captures``: a capture on a stream torch made is asked by its stream (in progress while the stream still takes part in
+    it); one on any other stream is never asked (the stream may have been destroyed), and counts as in progress until its graph is destroyed. Ended
+    captures are forgotten; a new capture on a stream replaces the one before it; a capture is noted once (its graph watched once)."""
+    now = {0x10: 5}
+    watches: list[SimpleNamespace] = []
+
+    def watch():
+        watches.append(SimpleNamespace(alive=True))
+        return watches[-1]
+
+    _cuda.note_capture(5, 0x10, 0, lambda: now.get(0x10))
+    _cuda.note_capture(5, 0x10, 0, lambda: pytest.fail("a capture is noted once"))
+    with pytest.raises(TilefishRuntimeError, match="on device 0 is still in progress \\(stream 0x10\\)"):
+        _cuda.refuse_open_captures()
+    now[0x10] = 6  # the stream now takes part in another capture, which launched nothing of tilefish
+    _cuda.refuse_open_captures()
+    assert _cuda._open_captures == {}
+
+    _cuda.note_capture(7, 0x20, 1, None, watch)
+    _cuda.note_capture(7, 0x20, 1, None, watch)
+    assert len(watches) == 1
+    with pytest.raises(TilefishRuntimeError, match="stream 0x20 of device 1, a stream torch did not make.*still exists.*nothing was released"):
+        _cuda.refuse_open_captures()
+    watches[0].alive = False
+    _cuda.refuse_open_captures()
+    assert _cuda._open_captures == {}
+
+    _cuda.note_capture(8, 0x30, 0, None, watch)
+    _cuda.note_capture(9, 0x30, 0, lambda: None)  # the handle names another stream now: the capture of the one before ended
+    assert list(_cuda._open_captures) == [(9, 0x30)]
+
+
+class FakeTorchStreams:
+    """The ``torch`` that ``runtime._launch_stream`` sees: one current stream."""
+
+    def __init__(self, cuda_stream: int, stream_id: int) -> None:
+        current = SimpleNamespace(cuda_stream=cuda_stream, stream_id=stream_id)
+        self.cuda = SimpleNamespace(current_stream=lambda index: current, device=lambda index: contextlib.nullcontext())
+
+
+@pytest.mark.parametrize("stream_id", [3, 0x7000])
+def test_a_captured_launch_of_a_module_loaded_by_python_is_noted_before_it_loads(monkeypatch, stream_id):
+    """``mode="jit"`` (and a replay that falls back to Python's loading): a launch that a CUDA graph capture takes is noted for ``clear_caches`` and
+    ``unload_all`` before its module is loaded. Torch's own streams (odd stream id) are asked later by their handle; an ``ExternalStream`` (its id is
+    its even handle) is not, its capture's graph is watched instead. A launch on a stream that is not capturing notes nothing."""
+    capturing = {0x7000: True}
+    monkeypatch.setattr(runtime, "_stream_is_capturing", lambda stream, index: capturing.get(stream, False))
+    monkeypatch.setattr(_cuda, "capture_id", lambda stream: 41 if capturing.get(stream) else None)
+    watched: list[int] = []
+    monkeypatch.setattr(_cuda, "watch_capture", lambda stream: watched.append(stream) or SimpleNamespace(alive=True))
+
+    assert runtime._launch_stream(FakeTorchStreams(0x7000, stream_id), 0) == 0x7000
+    ((key, (device, ask, watch)),) = _cuda._open_captures.items()
+    assert key == (41, 0x7000) and device == 0
+    if stream_id & 1:
+        assert ask() == 41 and watch is None and watched == []
+    else:
+        assert ask is None and watch.alive and watched == [0x7000]
+    with pytest.raises(TilefishRuntimeError, match="captur"):
+        _cuda.refuse_open_captures()
+
+    _cuda._open_captures.clear()
+    capturing[0x7000] = False
+    assert runtime._launch_stream(FakeTorchStreams(0x7000, stream_id), 0) == 0x7000
+    assert runtime._launch_stream(FakeTorchStreams(1, 1), 0) == 1  # (the legacy stream: not asked)
+    assert _cuda._open_captures == {}
+
+
+class FakeUnloadDriver:
+    """A driver whose unloads check that no lock of tilefish's module caches is held (an unload blocks until the work queued in the context has
+    run)."""
+
+    def __init__(self) -> None:
+        self.log: list[tuple] = []
+        self.CUresult = SimpleNamespace(CUDA_SUCCESS=0)
+
+    def _unlocked(self, what, handle):
+        assert not _cuda._lock.locked() and not _zero._lock.locked(), f"{what} under a lock"
+        self.log.append((what, handle))
+        return (0,)
+
+    def cuCtxPushCurrent(self, ctx):
+        return (0,)
+
+    def cuCtxPopCurrent(self):
+        return (0, None)
+
+    def cuCtxGetCurrent(self):
+        return (0, 100)
+
+    def cuDeviceGet(self, ordinal):
+        return (0, ordinal)
+
+    def cuDevicePrimaryCtxRetain(self, dev):
+        return (0, 100)
+
+    def cuDevicePrimaryCtxRelease(self, dev):
+        return (0,)
+
+    def cuModuleUnload(self, module):
+        return self._unlocked("cuModuleUnload", module)
+
+    def cuLibraryUnload(self, lib):
+        return self._unlocked("cuLibraryUnload", lib)
+
+
+def test_unload_all_refuses_while_a_noted_capture_is_in_progress_then_unloads_outside_the_locks(monkeypatch):
+    """``_cuda.unload_all`` asks the captures noted first, and unloads nothing while one is in progress; then it takes the entries under the locks and
+    unloads them outside (another thread's load or ``sm_count`` does not wait for the work queued on the device)."""
+    mode = [0]
+
+    def exchange(new):
+        old, mode[0] = mode[0], new
+        return old
+
+    monkeypatch.setattr(_native, "driver_available", lambda: True)
+    monkeypatch.setattr(_native, "exchange_stream_capture_mode", exchange, raising=False)
+    monkeypatch.setattr(_native, "this_thread_is_capturing", lambda: False, raising=False)
+    monkeypatch.setattr(_zero, "_rust_deferred_count", lambda: 0)
+    monkeypatch.setattr(_zero, "_unload_rust_deferred", lambda: None)
+    drv = FakeUnloadDriver()
+    monkeypatch.setattr(_cuda, "_driver", lambda: drv)
+    monkeypatch.setattr(_cuda, "_loaded", {("a", 0): SimpleNamespace(module="mod_a", context=100)})
+    monkeypatch.setattr(_zero, "_ctx_funcs", {7: (100, "fn_v4", "fn_bytes", "zero_mod")})
+    monkeypatch.setattr(_zero, "_ctx_fast", {7: ("fn_v4", "fn_bytes")})
+    monkeypatch.setattr(_zero, "_libraries", {0: ("zero_lib", "k_v4", "k_bytes")})
+
+    in_progress = [True]
+    _cuda.note_capture(3, 0x40, 0, lambda: 3 if in_progress[0] else None)
+    with pytest.raises(TilefishRuntimeError, match="still in progress"):
+        _cuda.unload_all()
+    assert drv.log == [] and _cuda._loaded and _zero._ctx_funcs and mode[0] == 0
+
+    in_progress[0] = False
+    _cuda.unload_all()
+    assert sorted(drv.log) == [("cuLibraryUnload", "zero_lib"), ("cuModuleUnload", "mod_a"), ("cuModuleUnload", "zero_mod")]
+    assert _cuda._loaded == {} and _zero._ctx_funcs == {} and _zero._libraries == {} and mode[0] == 0

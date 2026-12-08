@@ -212,21 +212,26 @@ def test_clear_caches_releases_nothing_when_the_bound_stream_cannot_be_waited_fo
     assert r.arena_of(0) is None
 
 
-def test_clear_caches_keeps_the_arena_of_a_stream_that_no_longer_exists(monkeypatch):
-    """The work queued on a destroyed stream cannot be waited for: its arena is forgotten (a new one is made) but never freed."""
+def test_clear_caches_drains_the_device_for_an_arena_bound_to_a_stream_torch_did_not_make(monkeypatch):
+    """A stream torch did not make (an ``ExternalStream``) may have been destroyed, and then its handle may name freed memory: the arena bound to it
+    is freed after all the work queued on its device has run (``drain_device``, once per device), without the stream's handle."""
     be = FakeBackend()
     monkeypatch.setattr(_planrun, "_torch_backend", [be])
-    monkeypatch.setattr(_planrun, "_unreleasable", [])
-    r, _ = _make_runner(ordering="stream", backend=be)
-    r.prepare(0)
+    a, _ = _make_runner(ordering="stream", backend=be)
+    b = _planrun.PlanRunner(tilefish.plan(pm.block), FakeProvider(), be, ordering="stream", name="other")
+    a.prepare(0)
+    b.prepare(0)
+    be.external.update({55, 56})
     be.current = 55
-    r(*Weights(64).args())
-    arena = r.arena_of(0)
-    monkeypatch.setattr(be, "synchronize_streams", lambda index, streams: list(streams))
+    a(*Weights(64).args())
+    be.current = 56
+    b(*Weights(64).args())
+    assert not a.arena_of(0).bound_owned and not b.arena_of(0).bound_owned
+    be.log.clear()
 
     _planrun.clear_caches()
-    assert r.arena_of(0) is None and arena not in be.arena_registry().values()
-    assert _planrun._unreleasable == [arena]
+    assert [e for e in be.log if e[0].startswith(("sync", "drain"))] == [("drain_device", 0)]
+    assert a.arena_of(0) is None and b.arena_of(0) is None and not be.arena_registry()
 
 
 def test_failed_first_call_does_not_bind_stream_ordered_arena():

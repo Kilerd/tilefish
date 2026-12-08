@@ -125,6 +125,15 @@ def _isolated_build_cache(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fresh_capture_registry(monkeypatch):
+    """Every test starts with no CUDA graph capture remembered for ``clear_caches`` (``_cuda._open_captures``): a test backend's capture that a test
+    left open is not asked by the next test's ``clear_caches`` (a tree without that registry, which a test may be run against, has nothing to reset)."""
+    from tilefish import _cuda
+
+    monkeypatch.setattr(_cuda, "_open_captures", {}, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _made_up_algo_decode(request, monkeypatch):
     """Off the GPU, an export reads the configuration of a cuBLASLt pin (the tests' pins are made up) with the stand-in of ``algo_fakes``; a ``gpu``
     test reads it from cuBLASLt."""

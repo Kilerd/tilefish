@@ -9,6 +9,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 import traceback
 
 import pytest
@@ -17,6 +18,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
 drv = pytest.importorskip("cuda.bindings.driver")
 
+import conv_kernels as ck  # noqa: E402
 import gpu_kernels_plans as kp  # noqa: E402
 import launch_kernels as lk  # noqa: E402
 import plan_model as pm  # noqa: E402
@@ -97,14 +99,21 @@ def built(tmp_path_factory):
     scratch = runtime.export(lk.desc_scale, d / "scratch")
     gemm = runtime.export(pm.gemm_o, d / "gemm")
     memset = runtime.export(kp.zero_and_add, d / "memset")
-    yield {"scratch": (d / "scratch", scratch.digest), "gemm": (d / "gemm", gemm.digest), "memset": (d / "memset", memset.digest)}
+    conv = runtime.export(ck.conv_k7_dil, d / "conv")
+    yield {
+        "scratch": (d / "scratch", scratch.digest),
+        "gemm": (d / "gemm", gemm.digest),
+        "memset": (d / "memset", memset.digest),
+        "conv": (d / "conv", conv.digest),
+    }
     runtime.clear_caches()
 
 
 def warm(built) -> None:
     """Fill every cache ``clear_caches`` releases, on a torch stream, and check the results: a kernel with a global scratch (its workspace and
-    ``NativeKernel``), a cuBLASLt GEMM (its workspace, ``NativeGemm`` and the context's cuBLASLt handle), a plan with memsets (its arena, executor and
-    the zeroing kernels) and a kernel launched by ``mode="jit"`` (a module loaded by Python)."""
+    ``NativeKernel``), a cuBLASLt GEMM (its workspace, ``NativeGemm`` and the context's cuBLASLt handle), a cuDNN convolution (``NativeConv`` and the
+    context's cuDNN handle), a plan with memsets (its arena, executor and the zeroing kernels) and a kernel launched by ``mode="jit"`` (a module
+    loaded by Python)."""
     s = torch.cuda.Stream()
     x = randn((1000, 64), F32, seed=1)
     a = randn((64, pm.D_MODEL), torch.bfloat16, seed=2)
@@ -113,18 +122,22 @@ def warm(built) -> None:
     state = torch.full((8, 64), float("nan"), dtype=F32, device="cuda")
     acc = torch.full((8, 64), float("nan"), dtype=F32, device="cuda")
     zeros = torch.full((8, 64), -1, dtype=torch.int32, device="cuda")
+    cx = ck.operands(ck.conv_k7_dil, {"T": 646})
     torch.cuda.synchronize()
     with torch.cuda.stream(s):
         d, pin = built["scratch"]
         y_scratch = runtime.prepare_op(lk.desc_scale, manifest=d, pin=pin)(x)
         d, pin = built["gemm"]
         y_gemm = tilefish.run(pm.gemm_o, a, w, mode="replay", manifest=d, pin=pin)
+        d, pin = built["conv"]
+        y_conv = tilefish.run(ck.conv_k7_dil, *cx, mode="replay", manifest=d, pin=pin)
         d, pin = built["memset"]
         tilefish.run(kp.zero_and_add, xm, state, outputs=(acc, zeros), mode="replay", plan=d, pin=pin)
         y_jit = tilefish.run(lk.desc_scale, x, mode="jit")
     s.synchronize()
     assert torch.equal(y_scratch, x * 2.0) and torch.equal(y_jit, x * 2.0)
     torch.testing.assert_close(y_gemm, tilefish.run(pm.gemm_o, a, w, mode="jit"), rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(y_conv, tilefish.run(ck.conv_k7_dil, *cx, mode="jit"), rtol=1e-2, atol=1e-2)
     assert same_bytes(acc, xm + xm) and same_bytes(state, xm) and not zeros.any().item()
 
 
@@ -134,6 +147,7 @@ def cached() -> dict:
         "workspaces": dict(_native_runtime._workspaces),
         "kernels": dict(_native_runtime._kernels),
         "gemms": dict(_native_runtime._gemms),
+        "convs": dict(_native_runtime._convs),
         "zero_kernels": dict(_native_runtime._zero_kernels),
         "modules": dict(_cuda._loaded),
         "zero_functions": dict(_zero._ctx_funcs),
@@ -151,7 +165,7 @@ def test_clear_caches_while_another_thread_captures_keeps_that_capture_valid(bui
     while any stream of the context is capturing, in every capture mode, and invalidates that capture)."""
     runtime.clear_caches()
     warm(built)
-    assert all(cached()[k] for k in ("workspaces", "kernels", "gemms", "zero_kernels", "modules", "zero_functions", "arenas"))
+    assert all(cached()[k] for k in ("workspaces", "kernels", "gemms", "convs", "zero_kernels", "modules", "zero_functions", "arenas"))
     with OtherThreadCapture(mode) as cap:
         runtime.clear_caches()
         after = cached()
@@ -280,26 +294,23 @@ def test_clear_caches_waits_for_queued_launches_before_it_releases_and_unloads(b
     assert same_bytes(acc, xm + xm) and same_bytes(state, xm) and not zeros.any().item()
 
 
-@pytest.mark.parametrize("stream", ["per_thread", "torch"])
 @pytest.mark.parametrize("mode", ["thread_local", "relaxed"])  # (under a global capture, torch itself refuses a new thread's first allocation)
-def test_a_plan_run_on_a_new_thread_while_a_blocking_stream_captures(built, mode, stream):
-    """A new thread's first run of a plan binds the device's context without asking any stream whether it captures (a stream query can fail while
-    another thread captures a blocking stream); the run is right and the capture stays valid."""
+def test_a_new_thread_captures_a_plan_while_a_blocking_stream_captures(built, mode):
+    """A new thread's first call of a plan binds the device's context without asking any stream whether it captures: its current stream is the
+    legacy default stream, which cannot be asked while another thread captures a blocking stream (the query fails). Its ``tilefish.capture`` (on a
+    stream of its own) succeeds, the other capture stays valid, and the captured plan replays right."""
     d, pin = built["memset"]
-    runner = runtime.prepare(kp.zero_and_add, mode="replay", plan=d, pin=pin)
     xm = randn((8, 64), F32, seed=11)
-    runner(xm, xm.clone())  # loads the executor and allocates the arena on this thread
-    twice = xm + xm
+    state = torch.full((8, 64), float("nan"), dtype=F32, device="cuda")
+    acc = torch.full((8, 64), float("nan"), dtype=F32, device="cuda")
+    zeros = torch.full((8, 64), -1, dtype=torch.int32, device="cuda")
+    tilefish.run(kp.zero_and_add, xm, xm.clone(), mode="replay", plan=d, pin=pin)  # loads the executor and allocates the arena on this thread
     torch.cuda.synchronize()
     out = {}
 
-    def new_thread():  # every CUDA call of this thread is on `on`: the legacy stream cannot be used while a blocking stream captures
+    def new_thread():  # nothing on the legacy stream: it cannot be used while a blocking stream captures
         try:
-            on = torch.cuda.ExternalStream(2) if stream == "per_thread" else torch.cuda.Stream()
-            with torch.cuda.stream(on):
-                state = torch.full((8, 64), float("nan"), dtype=F32, device="cuda")
-                acc, zeros = runner(xm, state)
-                out["ok"] = torch.equal(acc, twice) and torch.equal(state, xm) and not zeros.any().item()
+            out["captured"] = tilefish.capture(kp.zero_and_add, xm, state, mode="replay", plan=d, pin=pin, outputs=(acc, zeros))
         except Exception:  # noqa: BLE001
             out["error"] = traceback.format_exc()
 
@@ -308,7 +319,164 @@ def test_a_plan_run_on_a_new_thread_while_a_blocking_stream_captures(built, mode
         t.start()
         t.join(120)
     assert cap.result == "replayed", cap.result
-    assert out.get("ok") is True, out
+    assert "captured" in out, out.get("error")
+    for tensor in (state, acc):
+        tensor.fill_(float("nan"))
+    zeros.fill_(-1)
+    out["captured"].replay()
+    torch.cuda.synchronize()
+    assert same_bytes(acc, xm + xm) and same_bytes(state, xm) and not zeros.any().item()
+
+
+def released_graphs(timeout: float = 5.0) -> bool:
+    """Whether every graph watched for ``clear_caches`` (a capture on a stream torch did not make) is destroyed, waiting up to ``timeout`` seconds
+    for the driver to run the destructor of its user object."""
+    deadline = time.monotonic() + timeout
+    while any(w is not None and w.alive for _, _, w in _cuda._open_captures.values()):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+@pytest.mark.parametrize("on", ["torch", "external"])
+@pytest.mark.parametrize("mode", MODES)
+def test_clear_caches_refuses_while_another_thread_captures_a_jit_launch_and_releases_nothing(built, mode, on):
+    """A launch of a module loaded by Python (``mode="jit"``) captured in a graph that another thread has not ended: the graph holds the module, and
+    unloading it would make the end of that capture fail (a crash in the instantiation). ``clear_caches`` and ``unload_all`` refuse and release
+    nothing, the capture ends and replays right, and a later call releases; for a capture on an ``ExternalStream`` (destroyed after it), once the
+    graph is destroyed."""
+    runtime.clear_caches()
+    warm(built)
+    x = randn((1000, 64), F32, seed=12)
+    box = {}
+
+    def body():
+        box["y"] = tilefish.run(lk.desc_scale, x, mode="jit")
+
+        def reset():
+            box["y"].fill_(float("nan"))
+
+        return reset, lambda: torch.equal(box["y"], x * 2.0)
+
+    with OtherThreadCapture(mode, blocking=on == "external", body=body) as cap:
+        before = cached()
+        with pytest.raises(TilefishRuntimeError, match="still in progress" if on == "torch" else "a stream torch did not make"):
+            runtime.clear_caches()
+        with pytest.raises(TilefishRuntimeError, match="captur"):
+            _cuda.unload_all()
+        assert same_cache(cached(), before)
+    assert cap.result == "replayed", cap.result
+    assert released_graphs()
+    runtime.clear_caches()
+    assert not _cuda._loaded and not _cuda._open_captures
+
+
+NON_BLOCKING = 1  # CU_STREAM_NON_BLOCKING
+
+
+def raw_stream() -> "tuple[object, object]":
+    err, raw = drv.cuStreamCreate(NON_BLOCKING)
+    assert err == drv.CUresult.CUDA_SUCCESS
+    return raw, torch.cuda.ExternalStream(int(raw))
+
+
+def churn() -> None:
+    """Make and destroy many streams (and move torch's blocks), so that the handle of a destroyed stream names freed memory or another stream."""
+    raws = [raw_stream()[0] for _ in range(64)]
+    for raw in raws:
+        drv.cuStreamDestroy(raw)
+    junk = [torch.empty(1 << 20, device="cuda") for _ in range(16)]
+    del junk
+
+
+def test_clear_caches_after_the_stream_a_plan_was_captured_on_is_destroyed(built):
+    """A plan captured with ``torch.cuda.graph`` on an ``ExternalStream``, which is destroyed once the capture ended (and many streams made and
+    destroyed since): that stream is never asked. While the graph exists, ``clear_caches`` refuses and releases nothing (the graph replays right on
+    another stream); once it is deleted, ``clear_caches`` frees."""
+    runtime.clear_caches()
+    d, pin = built["memset"]
+    runner = runtime.prepare(kp.zero_and_add, mode="replay", plan=d, pin=pin)
+    xm = randn((8, 64), F32, seed=13)
+    state = torch.full((8, 64), float("nan"), dtype=F32, device="cuda")
+    runner(xm, xm.clone())
+    torch.cuda.synchronize()
+    raw, s = raw_stream()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        acc, zeros = runner(xm, state)
+    torch.cuda.synchronize()
+    drv.cuStreamDestroy(raw)
+    churn()
+
+    before = cached()
+    with pytest.raises(TilefishRuntimeError, match="a stream torch did not make.*still exists"):
+        runtime.clear_caches()
+    assert same_cache(cached(), before)
+    for tensor in (state, acc):
+        tensor.fill_(float("nan"))
+    zeros.fill_(-1)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        g.replay()
+    torch.cuda.synchronize()
+    assert same_bytes(acc, xm + xm) and same_bytes(state, xm) and not zeros.any().item()
+
+    del g
+    assert released_graphs()
+    runtime.clear_caches()
+    assert not _planrun.torch_backend().arena_registry() and not _cuda._open_captures
+
+
+@pytest.mark.parametrize("case", ["queued", "done"])
+def test_clear_caches_after_the_bound_stream_of_a_stream_ordered_arena_is_destroyed(built, case):
+    """An ``ordering="stream"`` arena bound to an ``ExternalStream`` that is destroyed before ``clear_caches`` (``queued``: with a second of runs
+    still queued on it, and a new stream made at once, which the driver may give the same handle; ``done``: after its work, and many streams made and
+    destroyed since). Its handle is never used: ``clear_caches`` waits for all the work queued on the device, then frees the arena; every queued run
+    is right, and blocks allocated on that stream's pool after it are not written by a run."""
+    runtime.clear_caches()
+    d, pin = built["memset"]
+    runner = runtime.prepare(kp.zero_and_add, mode="replay", plan=d, pin=pin, ordering="stream", name=f"destroyed_{case}")
+    xm = randn((8, 64), F32, seed=14)
+    big = randn((8, 64), F32, seed=15)
+    raw, s = raw_stream()
+    with torch.cuda.stream(s):
+        acc, _ = runner(xm, xm.clone())  # binds the arena to s, and allocates it on s
+    s.synchronize()
+    assert torch.equal(acc, xm + xm)
+    arena = runner.arena_of(0)
+    assert arena.bound_stream == int(raw) and not arena.bound_owned
+    nbytes = int(arena.nbytes)
+    results = []
+    done = torch.cuda.Event()
+    if case == "queued":
+        with torch.cuda.stream(s):
+            torch.cuda._sleep(int(2e9))
+            results = [runner(big, big.clone()) for _ in range(50)]
+            done.record(s)
+    drv.cuStreamDestroy(raw)
+    raw2, s2 = raw_stream()
+    if case == "done":
+        churn()
+    else:
+        assert not done.query()
+
+    runtime.clear_caches()
+    if case == "queued":
+        assert done.query(), "clear_caches returned before the runs queued on the destroyed stream ran"
+    assert not _planrun.torch_backend().arena_registry()
+    del arena
+    thieves = []
+    with torch.cuda.stream(s2):  # (the pool of the destroyed stream's handle, when the driver gave it again)
+        for _ in range(8):
+            t = torch.empty(max(nbytes, 1), dtype=torch.uint8, device="cuda")
+            t.fill_(0x7E)
+            thieves.append(t)
+    torch.cuda.synchronize()
+    assert all(bool((t == 0x7E).all()) for t in thieves)
+    assert all(torch.equal(a, big + big) for a, _ in results)
+    del thieves
+    torch.cuda.synchronize()
+    drv.cuStreamDestroy(raw2)
 
 
 def test_stream_is_capturing_before_the_driver_is_initialized_is_false():
