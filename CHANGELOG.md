@@ -5,6 +5,16 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
+## tilefish 0.0.27 (2026-12-08)
+
+Unified PyPI and crates.io release (`0.0.27`), verified on **NVIDIA GeForce RTX 5090 (`sm_120`)**. Manifest schema 3, plan schema 1 (`tilefish.plan.v1`), and lock schema (`tilefish.lock.v3`, `COMPILER_RECIPE = 2`) are unchanged; specs, manifests, plan documents, digests, and lock files for existing graphs are byte-identical to 0.0.26.
+
+### Changes
+
+- **Accept `PlanSet.digest` as `pin=` in `prepare_op` and `tilefish.run(..., mode="replay")` (#48)**: for an exported plan set directory containing `plans.json` alongside `manifest.json`, `pin=` now accepts either `Manifest.digest` or `PlanSet.digest`. `manifest.json` and all of its cubins are fully verified first as before; when `pin=` does not match `Manifest.digest` directly, `plans.json` in the same directory is validated (strict JSON, schema, symlink refusal, and `set_digest == pin`) and its recorded `manifest_digest` must match the verified manifest digest, keeping verification strength unchanged.
+- **Avoid per-call `ExternalStream` construction in `OpRunner(..., stream=<int>)` (#48)**: passing a raw CUDA stream handle (`int`) to `OpRunner` no longer creates a new `torch.cuda.ExternalStream` on every call. With caller-supplied `outputs=`, dispatch overhead matches `stream=None`; same-stream auto-allocation skips stream switching, and cross-stream or scratch paths reuse a bounded per-runner cache of non-owning `ExternalStream` wrappers. Known limitation: cross-stream calls with auto-allocated outputs (`outputs=None` when `stream` differs from the current CUDA stream) still add roughly 1 μs over `stream=None` for switching PyTorch's thread-local current stream.
+- **Add optional `name=` arena isolation parameter to `tilefish.runtime.prepare` (#48)**: `prepare(graph, ..., name=...)` allocates an independent arena for the same graph under the same rules as `share_arena(..., name=...)` (non-empty string, allowed for both `ordering="event"` and `ordering="stream"`, default `name=None` unchanged). Stream- or thread-mismatch errors on `ordering="stream"` arenas now suggest using `name=` (or `clear_caches()`).
+
 ## tilefish 0.0.26 (2026-12-08)
 
 Unified PyPI and crates.io bug-fix release (`0.0.26`), verified on **NVIDIA GeForce RTX 5090 (`sm_120`)**. Manifest schema 3, plan schema 1 (`tilefish.plan.v1`), and lock schema (`tilefish.lock.v3`, `COMPILER_RECIPE = 2`) are unchanged; specs, manifests, plan documents, digests, and lock files for existing graphs are byte-identical to 0.0.25.
