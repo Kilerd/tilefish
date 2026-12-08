@@ -106,6 +106,13 @@ def clear_caches() -> None:
                 dropped_handles.append(val)
         dropped_contexts = list(_contexts.values())
         _contexts.clear()
+    # Clear snapshot and loop references first so handles drop before contexts.
+    zk_items.clear()
+    ws_items.clear()
+    ctx_by_dev.clear()
+    ctx = None
+    key = None
+    val = None
     del dropped_handles
     del dropped_contexts
 

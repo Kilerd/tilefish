@@ -79,7 +79,8 @@ pub unsafe extern "C" fn tilefish_kernel_stem(h: *const tilefish_kernel) -> *con
     quiet(std::ptr::null(), || unsafe { h.as_ref() }.map_or(std::ptr::null(), |h| h.stem.as_ptr()))
 }
 
-/// Destroy a kernel handle (NULL is a no-op), after the launches that used it are enqueued (the driver keeps what they need).
+/// Destroy a kernel handle (NULL is a no-op), after the launches that used it are enqueued (the driver keeps what eager launches need;
+/// if the kernel was captured into a caller-owned CUDA graph, keep the handle alive until the graph will no longer be replayed).
 ///
 /// # Safety
 ///
@@ -198,7 +199,9 @@ pub unsafe extern "C" fn tilefish_kernel_check(
 /// # Safety
 ///
 /// `kernel` is a live handle; `stream` is a valid stream of its context (or NULL) for the call; `tensors` points at `n_tensors` tensors (and
-/// `given` at `n_given` values), valid for the call, each tensor's region as `tilefish_tensor` says.
+/// `given` at `n_given` values), valid for the call, each tensor's region as `tilefish_tensor` says. If `stream` is capturing a caller-owned
+/// CUDA graph, `kernel` must remain alive for as long as the captured graph may be replayed (destroying the last handle sharing its module
+/// unloads the module).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tilefish_kernel_launch(
     kernel: *const tilefish_kernel,

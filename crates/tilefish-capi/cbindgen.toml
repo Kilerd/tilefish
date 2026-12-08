@@ -22,7 +22,9 @@ header = """
  *  - Every function that can fail returns a tilefish_status (TILEFISH_OK is 0) and writes its result through an out-parameter, which is NULL
  *    after a failure; tilefish_last_error has the details of the last failure of the thread.
  *  - A handle is made by a *_load, *_create or *_instantiate function and freed by its *_destroy function (NULL is a no-op there). Handles are
- *    independent: a kernel keeps its context and module alive, a run its plan and arena, so they can be destroyed in any order.
+ *    independent: a kernel keeps its context and module alive, a run its plan and arena, so they can be destroyed in any order. When a
+ *    single kernel launch is captured into a caller-owned CUDA graph, keep the tilefish_kernel handle alive for as long as the graph may be
+ *    replayed (destroying the last handle sharing the module unloads it).
  *  - Strings are NUL-terminated UTF-8. A string the library returns is owned by the handle it came from (or is static) and lives as long as it.
  *  - Arrays are a pointer and a count; the pointer may be NULL when the count is 0. Nothing the caller passes is kept after a call returns,
  *    except the memory regions of a captured plan's externals and taps and of a weighted run's weights (see tilefish_tensor).
