@@ -33,6 +33,12 @@ MODES = ["global", "thread_local", "relaxed"]
 F32 = torch.float32
 
 
+@tilefish.graph
+def tripled_plus_one(x: tilefish.Tensor[kp.Rs, 64, tilefish.f32]) -> tilefish.Tensor[kp.Rs, 64, tilefish.f32]:
+    """A plan with an intermediate in its arena, no memset and no library call."""
+    return kp.plus_one(kp.tripled(x))
+
+
 class OtherThreadCapture:
     """A ``torch.cuda.graph`` that another thread captures in ``mode`` on a stream of its own (a blocking ``cuStreamCreate(0)`` stream when
     ``blocking``) and holds open until the ``with`` block ends; ``body`` (called inside the capture) may enqueue more and returns ``(reset, check)``,
@@ -100,11 +106,13 @@ def built(tmp_path_factory):
     gemm = runtime.export(pm.gemm_o, d / "gemm")
     memset = runtime.export(kp.zero_and_add, d / "memset")
     conv = runtime.export(ck.conv_k7_dil, d / "conv")
+    chain = runtime.export(tripled_plus_one, d / "chain")
     yield {
         "scratch": (d / "scratch", scratch.digest),
         "gemm": (d / "gemm", gemm.digest),
         "memset": (d / "memset", memset.digest),
         "conv": (d / "conv", conv.digest),
+        "chain": (d / "chain", chain.digest),
     }
     runtime.clear_caches()
 
@@ -477,6 +485,48 @@ def test_clear_caches_after_the_bound_stream_of_a_stream_ordered_arena_is_destro
     del thieves
     torch.cuda.synchronize()
     drv.cuStreamDestroy(raw2)
+
+
+def test_clear_caches_waits_for_the_runs_queued_on_a_destroyed_bound_stream_when_nothing_else_waits(built):
+    """An ``ordering="stream"`` arena allocated by ``prepare`` (on the default stream) and bound to an ``ExternalStream``, destroyed with a second of
+    runs still queued on it. The plan has no memset or library call, and its executors are kept alive here, so no module is unloaded by
+    ``clear_caches`` (an unload waits for all the work queued in the context, which would hide a missing wait): the wait for all the work queued on the
+    device (``drain_device``) is what keeps the arena, which goes back to the default stream's pool, from being handed out under those runs."""
+    runtime.clear_caches()
+    d, pin = built["chain"]
+    runner = runtime.prepare(tripled_plus_one, mode="replay", plan=d, pin=pin, ordering="stream", name="drain_only")
+    xm = randn((8, 64), F32, seed=16)
+    big = randn((8, 64), F32, seed=17)
+    raw, s = raw_stream()
+    with torch.cuda.stream(s):
+        y = runner(xm)  # binds the arena to s
+    s.synchronize()
+    torch.testing.assert_close(y, xm * 3.0 + 1.0)
+    arena = runner.arena_of(0)
+    assert arena.nbytes and not arena.bound_owned
+    nbytes = int(arena.nbytes)
+    del arena
+    done = torch.cuda.Event()
+    with torch.cuda.stream(s):
+        torch.cuda._sleep(int(2e9))
+        results = [runner(big) for _ in range(50)]
+        done.record(s)
+    drv.cuStreamDestroy(raw)
+    assert not done.query()
+    executors = dict(runner._executors)  # (their modules stay loaded through clear_caches)
+
+    runtime.clear_caches()
+    assert done.query(), "clear_caches returned before the runs queued on the destroyed stream ran"
+    del executors
+    thieves = []
+    for _ in range(8):  # on the default stream, whose pool the arena went back to
+        t = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
+        t.fill_(0x7E)
+        thieves.append(t)
+    torch.cuda.synchronize()
+    assert all(bool((t == 0x7E).all()) for t in thieves)
+    for r in results:
+        torch.testing.assert_close(r, big * 3.0 + 1.0)
 
 
 def test_stream_is_capturing_before_the_driver_is_initialized_is_false():

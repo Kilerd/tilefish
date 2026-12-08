@@ -93,7 +93,7 @@ def test_clear_caches_runs_with_the_threads_capture_mode_thread_local_and_restor
     monkeypatch.setattr(_planrun, "_torch_backend", [])
     monkeypatch.setattr(_native_runtime, "_contexts", {})
     during: list[int] = []
-    monkeypatch.setattr(_cuda, "unload_all", lambda: during.append(mode[0]))
+    monkeypatch.setattr(_cuda, "unload_modules", lambda modules: during.append(mode[0]))
 
     runtime.clear_caches()
     assert seen and seen[0] == 1  # CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
@@ -264,3 +264,78 @@ def test_unload_all_refuses_while_a_noted_capture_is_in_progress_then_unloads_ou
     _cuda.unload_all()
     assert sorted(drv.log) == [("cuLibraryUnload", "zero_lib"), ("cuModuleUnload", "mod_a"), ("cuModuleUnload", "zero_mod")]
     assert _cuda._loaded == {} and _zero._ctx_funcs == {} and _zero._libraries == {} and mode[0] == 0
+
+
+def test_a_capture_whose_graph_cannot_be_watched_is_not_noted():
+    """A capture on a stream torch did not make that has failed between its id and its graph being asked (the stream no longer captures: no graph of it
+    will be instantiated) is not noted: noted with nothing to watch, it would refuse every ``clear_caches`` after it."""
+    _cuda.note_capture(7, 0x50, 0, None, lambda: None)
+    assert _cuda._open_captures == {}
+    _cuda.refuse_open_captures()
+
+
+def test_clear_caches_refuses_a_capture_noted_while_it_waits_having_released_nothing(monkeypatch):
+    """A capture that launches a module loaded by Python may begin on another thread after ``clear_caches`` first asked the captures (``wait_for_arenas``)
+    and while it waits: the modules are taken (``_cuda.take_modules``) after every wait and before the first release, asking the captures again, so
+    ``clear_caches`` refuses with nothing released (no build, runner, arena, native handle or module)."""
+    mode = [0]
+
+    def exchange(new):
+        old, mode[0] = mode[0], new
+        return old
+
+    def forbidden(*args):
+        raise AssertionError("nothing is released")
+
+    monkeypatch.setattr(_native, "driver_available", lambda: True)
+    monkeypatch.setattr(_native, "exchange_stream_capture_mode", exchange, raising=False)
+    monkeypatch.setattr(_native, "this_thread_is_capturing", lambda: False, raising=False)
+    monkeypatch.setattr(_planrun, "_torch_backend", [])
+    module = SimpleNamespace(module="mod", context=100)
+    monkeypatch.setattr(_cuda, "_loaded", {("k", 0): module})
+    monkeypatch.setattr(runtime, "_builds", {"b": 1})
+    monkeypatch.setattr(_planrun, "release_caches", forbidden)
+    monkeypatch.setattr(_native_runtime, "release_caches", forbidden)
+    monkeypatch.setattr(_cuda, "unload_modules", forbidden)
+    waited = _native_runtime.wait_for_workspaces
+
+    def capture_begins_meanwhile():
+        _cuda.note_capture(11, 0x60, 0, lambda: 11)  # (another thread's jit launch, captured)
+        return waited()
+
+    monkeypatch.setattr(_native_runtime, "wait_for_workspaces", capture_begins_meanwhile)
+    with pytest.raises(TilefishRuntimeError, match="still in progress \\(stream 0x60\\).*nothing was released"):
+        runtime.clear_caches()
+    assert _cuda._loaded == {("k", 0): module} and runtime._builds == {"b": 1} and mode[0] == 0
+
+
+def test_take_modules_asks_again_when_a_capture_is_noted_between_its_question_and_its_lock(monkeypatch):
+    """A launch that a capture takes notes the capture, then loads: a capture noted after ``take_modules`` asked the captures but before it takes the
+    modules under the lock may use one of them, so it asks again (and refuses), taking nothing."""
+    asked = _cuda.refuse_open_captures
+    calls = [0]
+
+    def ask_then_a_capture_is_noted():
+        asked()
+        calls[0] += 1
+        if calls[0] == 1:
+            _cuda.note_capture(12, 0x70, 0, lambda: 12)
+
+    monkeypatch.setattr(_cuda, "refuse_open_captures", ask_then_a_capture_is_noted)
+    module = SimpleNamespace(module="mod", context=100)
+    monkeypatch.setattr(_cuda, "_loaded", {("k", 0): module})
+    with pytest.raises(TilefishRuntimeError, match="still in progress \\(stream 0x70\\)"):
+        _cuda.take_modules()
+    assert calls[0] == 1 and _cuda._loaded == {("k", 0): module}
+
+
+def test_the_drain_of_a_device_is_the_drivers(monkeypatch):
+    """``TorchBackend.drain_device`` waits for the work queued on the device with ``_native.drain_device`` (none without a CUDA driver)."""
+    drained: list[int] = []
+    monkeypatch.setattr(_native, "drain_device", drained.append, raising=False)
+    be = torch_backend(monkeypatch, FakeCuda())
+    monkeypatch.setattr(_native, "driver_available", lambda: True)
+    be.drain_device(2)
+    monkeypatch.setattr(_native, "driver_available", lambda: False)
+    be.drain_device(3)
+    assert drained == [2]
