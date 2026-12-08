@@ -1857,3 +1857,411 @@ def test_op_runner_raw_stream_lazy_cached_and_handle_reuse_gpu(tmp_path, monkeyp
 
     if not reused_captured:
         pytest.skip("CUDA driver did not reuse any of 32 destroyed CUstream handles within 256 concurrent allocations")
+
+
+def _distinct_cuda_streams(n: int) -> list:
+    """Allocate ``n`` ``torch.cuda.Stream`` objects with strictly distinct raw CUDA stream handles."""
+    streams = []
+    seen: set[int] = set()
+    for _ in range(n * 4):
+        s = torch.cuda.Stream()
+        h = int(s.cuda_stream)
+        if h not in seen:
+            seen.add(h)
+            streams.append(s)
+            if len(streams) == n:
+                return streams
+    raise AssertionError(f"could not obtain {n} distinct torch.cuda.Stream handles (got {len(streams)})")
+
+
+def test_workspace_lru_bounds_entries_and_memory_and_reuses_evicted_streams(tmp_path):
+    """Per-(device, kind) LRU caps cached workspaces at 8 streams, bounds VRAM, reuses evicted streams safely,
+    and preserves CUDA graph capture bypass when the cache is full."""
+    import gc
+
+    from cuda.bindings import driver as drv
+    from tilefish import _cuda, _native_runtime, f16
+
+    m_dir = tmp_path / "manifest_ws_lru"
+    m = runtime.export(lk.desc_scale, m_dir)
+    _native_runtime.clear_caches()
+    runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+
+    streams = _distinct_cuda_streams(16)
+    handles = [int(s.cuda_stream) for s in streams]
+
+    # 1. kernel_scratch: 8-stream LRU cap, LRU promotion on hit, and exact results when evicted streams run again.
+    x = torch.randn((1000, 64), dtype=torch.float32, device="cuda")
+    ref = x * 2.0
+    y = torch.empty_like(x)
+    for i in range(8):
+        runner(x, outputs=y, stream=streams[i])
+    torch.cuda.synchronize()
+    ks_keys = [k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch")]
+    assert len(ks_keys) == 8
+
+    # Touch streams[0] so streams[1] is the LRU entry; adding streams[8] must evict streams[1], keeping streams[0].
+    runner(x, outputs=y, stream=streams[0])
+    runner(x, outputs=y, stream=streams[8])
+    torch.cuda.synchronize()
+    assert (0, "kernel_scratch", handles[0]) in _native_runtime._workspaces
+    assert (0, "kernel_scratch", handles[1]) not in _native_runtime._workspaces
+    assert (0, "kernel_scratch", handles[8]) in _native_runtime._workspaces
+    assert len([k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch")]) == 8
+
+    # Run streams[9..15], then re-run all evicted streams[0..7] and verify exact results + constant cap of 8.
+    for i in range(9, 16):
+        y.fill_(float("nan"))
+        runner(x, outputs=y, stream=streams[i])
+        streams[i].synchronize()
+        assert torch.equal(y, ref)
+    assert len([k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch")]) == 8
+    for i in range(8):
+        y.fill_(float("nan"))
+        runner(x, outputs=y, stream=streams[i])
+        streams[i].synchronize()
+        assert torch.equal(y, ref)
+    assert len([k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch")]) == 8
+
+    # Destroyed raw streams must not accumulate past the 8-stream cap.
+    for _ in range(32):
+        err_s, raw_h = drv.cuStreamCreate(int(drv.CUstream_flags.CU_STREAM_NON_BLOCKING))
+        assert err_s == drv.CUresult.CUDA_SUCCESS
+        try:
+            y.fill_(float("nan"))
+            runner(x, outputs=y, stream=int(raw_h))
+            _cuda._check(drv.cuStreamSynchronize(raw_h), "cuStreamSynchronize")
+            assert torch.equal(y, ref)
+        finally:
+            _cuda._check(drv.cuStreamDestroy(raw_h), "cuStreamDestroy")
+    assert len([k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch")]) == 8
+
+    # 2. CUDA graph capture on both a cold 9th stream and a cached stream leaves a full 8-entry cache untouched.
+    _native_runtime._workspaces.clear()
+    for i in range(8):
+        runner(x, outputs=y, stream=streams[i])
+    torch.cuda.synchronize()
+    full_snap = list(_native_runtime._workspaces.items())
+    for cap_stream in (streams[8], streams[0]):
+        g = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(g, stream=cap_stream):
+                runner(x, outputs=y, stream=cap_stream)
+            assert list(_native_runtime._workspaces.items()) == full_snap
+            y.fill_(float("nan"))
+            g.replay()
+            cap_stream.synchronize()
+            assert torch.equal(y, ref)
+        finally:
+            g.reset()
+
+    # 3. GEMM + Conv workspaces (16 MiB each): 16 streams stay capped at 8 buffers per kind and bounded VRAM.
+    gm_m = Dim("M", buckets=[64])
+    gm_k = Dim("K", 1024)
+    gm_n = Dim("N", 3072)
+
+    @tilefish.library("gemm_lru", acc=f32, impl="cublaslt.gemm", workspace_bytes=16 * 1024 * 1024)
+    def g_lru(a: Tensor[gm_m, gm_k, bf16], b: Tensor[gm_n, gm_k, bf16]) -> Tensor[gm_m, gm_n, bf16]: ...
+
+    cv_n = Dim("N", buckets=[1])
+    cv_l = Dim("L", buckets=[64])
+    cv_c = Dim("C", 32)
+    cv_k = Dim("K", 32)
+
+    @tilefish.library("conv_lru", acc=f32, impl="cudnn.conv_fwd", stride=1, padding=1, dilation=1, workspace_bytes=16 * 1024 * 1024)
+    def c_lru(x: Tensor[cv_n, cv_c, cv_l, f16], w: Tensor[cv_k, cv_c, 3, f16]) -> Tensor[cv_n, cv_k, cv_l, f16]: ...
+
+    d_lib = tmp_path / "m_lib_lru"
+    m_lib = runtime.export([g_lru, c_lru], d_lib)
+    a_g = torch.randn((64, 1024), dtype=torch.bfloat16, device="cuda")
+    b_g = torch.randn((3072, 1024), dtype=torch.bfloat16, device="cuda")
+    x_c = torch.randn((1, 32, 64), dtype=torch.float16, device="cuda")
+    w_c = torch.randn((32, 32, 3), dtype=torch.float16, device="cuda")
+
+    # Warm native handles and references, then drop workspaces to measure steady-state workspace VRAM growth.
+    ref_g = tilefish.run(g_lru, a_g, b_g, mode="replay", manifest=d_lib, pin=m_lib.digest)
+    ref_c = tilefish.run(c_lru, x_c, w_c, mode="replay", manifest=d_lib, pin=m_lib.digest)
+    torch.cuda.synchronize()
+    _native_runtime._workspaces.clear()
+    gc.collect()
+    torch.cuda.empty_cache()
+    alloc_before = torch.cuda.memory_allocated()
+
+    for s in streams:
+        with torch.cuda.stream(s):
+            out_g = tilefish.run(g_lru, a_g, b_g, mode="replay", manifest=d_lib, pin=m_lib.digest)
+            out_c = tilefish.run(c_lru, x_c, w_c, mode="replay", manifest=d_lib, pin=m_lib.digest)
+        s.synchronize()
+        assert torch.equal(out_g, ref_g)
+        assert torch.equal(out_c, ref_c)
+        del out_g, out_c
+
+    torch.cuda.synchronize()
+    gemm_ws = [v for k, v in _native_runtime._workspaces.items() if k[:2] == (0, "gemm")]
+    conv_ws = [v for k, v in _native_runtime._workspaces.items() if k[:2] == (0, "conv")]
+    assert len(gemm_ws) == 8 and len(conv_ws) == 8
+    ws_bytes_total = sum(int(t.numel()) for t in gemm_ws) + sum(int(t.numel()) for t in conv_ws)
+    alloc_delta = torch.cuda.memory_allocated() - alloc_before
+    # Without LRU, 16 streams * (16 + 16) MiB = 512 MiB; with 8-stream LRU it stays near 256 MiB.
+    assert alloc_delta <= ws_bytes_total + (32 << 20), (
+        f"workspace memory_allocated grew by {alloc_delta / 2**20:.1f} MiB (expected ~{ws_bytes_total / 2**20:.1f} MiB)"
+    )
+
+    # Re-running evicted stream 0 produces exact GEMM and Conv outputs while keeping the 8-entry cap.
+    with torch.cuda.stream(streams[0]):
+        out_g0 = tilefish.run(g_lru, a_g, b_g, mode="replay", manifest=d_lib, pin=m_lib.digest)
+        out_c0 = tilefish.run(c_lru, x_c, w_c, mode="replay", manifest=d_lib, pin=m_lib.digest)
+    streams[0].synchronize()
+    assert torch.equal(out_g0, ref_g)
+    assert torch.equal(out_c0, ref_c)
+    assert len([k for k in _native_runtime._workspaces if k[:2] == (0, "gemm")]) == 8
+    assert len([k for k in _native_runtime._workspaces if k[:2] == (0, "conv")]) == 8
+    _native_runtime.clear_caches()
+
+
+def test_workspace_lru_concurrent_streams_and_ptds_eviction_safety(tmp_path):
+    """Concurrent normal-stream LRU evictions while kernels are in flight produce 0 errors, and per-thread default
+    stream 0x2 entries are never evicted by concurrent streams or threads."""
+    import threading
+
+    from tilefish import _native_runtime
+
+    m_dir = tmp_path / "manifest_ws_lru_conc"
+    m = runtime.export(lk.desc_scale, m_dir)
+    _native_runtime.clear_caches()
+    runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+
+    streams = _distinct_cuda_streams(16)
+    rows = 64 * 256
+    xs = [torch.randn((rows, 64), dtype=torch.float32, device="cuda") + float(i * 10) for i in range(16)]
+    refs = [x * 2.0 for x in xs]
+    torch.cuda.synchronize()
+
+    # 1. In-flight eviction safety on normal streams: gate all 16 streams so streams[0..7] are evicted while
+    #    their wave-1 kernels have not yet executed, then launch wave-2 on all 16 streams (evicting wave-1's
+    #    streams[8..15] while still gated). Every wave must produce exact outputs.
+    gate_stream = torch.cuda.Stream()
+    while int(gate_stream.cuda_stream) in {int(s.cuda_stream) for s in streams}:
+        gate_stream = torch.cuda.Stream()
+    # Warm torch caching allocator on every stream so gated launches do not block on cudaMalloc.
+    tmp_y = torch.empty_like(xs[0])
+    for s in streams:
+        runner(xs[0], outputs=tmp_y, stream=s)
+    torch.cuda.synchronize()
+    _native_runtime._workspaces.clear()
+
+    wave1 = [torch.full_like(xs[i], float("nan")) for i in range(16)]
+    wave2 = [torch.full_like(xs[i], float("nan")) for i in range(16)]
+    with torch.cuda.stream(gate_stream):
+        torch.cuda._sleep(1_200_000_000)
+        gate = torch.cuda.Event()
+        gate.record(gate_stream)
+    for s in streams:
+        s.wait_event(gate)
+    for i in range(16):
+        runner(xs[i], outputs=wave1[i], stream=streams[i])
+    for i in range(16):
+        runner(xs[(i + 1) % 16], outputs=wave2[i], stream=streams[i])
+    assert not gate.query(), "gated launches drained before eviction churn completed"
+    torch.cuda.synchronize()
+    assert sum(not bool(torch.equal(wave1[i], refs[i])) for i in range(16)) == 0
+    assert sum(not bool(torch.equal(wave2[i], refs[(i + 1) % 16])) for i in range(16)) == 0
+    assert len([k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch")]) == 8
+
+    # 2. Multi-threaded multi-stream churn across 8 threads and 16 streams (OpRunner + tilefish.run).
+    mt_errors: list[str] = []
+    mt_lock = threading.Lock()
+    start_bar = threading.Barrier(8)
+
+    def _mt_worker(tid_idx: int):
+        try:
+            y_loc = torch.empty_like(xs[0])
+            start_bar.wait(timeout=15.0)
+            for it in range(30):
+                s_idx = (tid_idx * 3 + it) % 16
+                st = streams[s_idx]
+                y_loc.fill_(float("nan"))
+                if it % 5 == 0:
+                    with torch.cuda.stream(st):
+                        tilefish.run(lk.desc_scale, xs[s_idx], mode="replay", manifest=m_dir, pin=m.digest, outputs=y_loc)
+                else:
+                    runner(xs[s_idx], outputs=y_loc, stream=st)
+                st.synchronize()
+                if not torch.equal(y_loc, refs[s_idx]):
+                    with mt_lock:
+                        mt_errors.append(f"t={tid_idx} it={it} s={s_idx}: output mismatch")
+        except Exception as exc:  # noqa: BLE001
+            with mt_lock:
+                mt_errors.append(f"t={tid_idx}: {type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=_mt_worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert mt_errors == [], f"multi-stream LRU concurrency errors: {mt_errors[:5]}"
+    assert len([k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch")]) == 8
+
+    # 3. 0x2 safety: Thread A queues slow work on 0x2 while Thread B churns 16 normal streams and 10 other threads
+    #    concurrently allocate and launch on 0x2. Thread A's 0x2 cache entry must never be evicted and outputs must be exact.
+    _native_runtime._workspaces.clear()
+    with torch.cuda.stream(torch.cuda.ExternalStream(2)):
+        seed = torch.empty(16 << 20, dtype=torch.uint8, device="cuda")
+    torch.cuda.synchronize()
+    del seed
+
+    a_queued = threading.Event()
+    churn_done = threading.Event()
+    a_state: dict[str, object] = {}
+    ya = [torch.full_like(xs[0], float("nan")) for _ in range(16)]
+    ptds_other_errors: list[str] = []
+    ptds_other_lock = threading.Lock()
+    ptds_tids: list[int] = []
+
+    def _thread_a():
+        try:
+            tid_a = threading.get_ident()
+            with torch.cuda.stream(torch.cuda.ExternalStream(2)):
+                runner(xs[0], outputs=ya[0], stream=2)
+                torch.cuda.current_stream().synchronize()
+                key_a = (0, "kernel_scratch", (2, tid_a))
+                a_state["tid"] = tid_a
+                a_state["ptr_before"] = _native_runtime._workspaces[key_a].data_ptr()
+                a_state["nbytes"] = int(_native_runtime._workspaces[key_a].numel())
+                torch.cuda._sleep(800_000_000)
+                for out_t in ya:
+                    runner(xs[0], outputs=out_t, stream=2)
+            a_queued.set()
+            churn_done.wait(timeout=30.0)
+            key_a = (0, "kernel_scratch", (2, tid_a))
+            entry_after = _native_runtime._workspaces.get(key_a)
+            a_state["still_cached"] = entry_after is not None and entry_after.data_ptr() == a_state["ptr_before"]
+            with torch.cuda.stream(torch.cuda.ExternalStream(2)):
+                torch.cuda.current_stream().synchronize()
+        except Exception as exc:  # noqa: BLE001
+            a_state["exc"] = f"{type(exc).__name__}: {exc}"
+            a_queued.set()
+
+    t_a = threading.Thread(target=_thread_a)
+    t_a.start()
+    assert a_queued.wait(timeout=30.0)
+    assert "exc" not in a_state, f"Thread A setup failed: {a_state}"
+
+    # Concurrently churn 16 normal streams and 10 live 0x2 threads (exceeding the 8-stream normal cap).
+    n_other_ptds = 10
+    ptds_bar = threading.Barrier(n_other_ptds)
+
+    def _other_ptds(idx: int):
+        try:
+            tid = threading.get_ident()
+            with ptds_other_lock:
+                ptds_tids.append(tid)
+            y_o = torch.full_like(xs[(idx % 15) + 1], float("nan"))
+            with torch.cuda.stream(torch.cuda.ExternalStream(2)):
+                # Also allocate a scratch-sized tensor on 0x2 that would steal Thread A's block if evicted.
+                probe = torch.full((int(a_state["nbytes"]),), 0x3C, dtype=torch.uint8, device="cuda")
+                runner(xs[(idx % 15) + 1], outputs=y_o, stream=2)
+                torch.cuda.current_stream().synchronize()
+                del probe
+            if not torch.equal(y_o, refs[(idx % 15) + 1]):
+                with ptds_other_lock:
+                    ptds_other_errors.append(f"other_ptds[{idx}] mismatch")
+            ptds_bar.wait(timeout=20.0)
+        except Exception as exc:  # noqa: BLE001
+            ptds_bar.abort()
+            with ptds_other_lock:
+                ptds_other_errors.append(f"other_ptds[{idx}]: {type(exc).__name__}: {exc}")
+
+    other_threads = [threading.Thread(target=_other_ptds, args=(i,)) for i in range(n_other_ptds)]
+    for t in other_threads:
+        t.start()
+
+    y_b = torch.empty_like(xs[1])
+    for s in streams:
+        runner(xs[1], outputs=y_b, stream=s)
+    for s in streams:
+        s.synchronize()
+    for t in other_threads:
+        t.join()
+
+    normal_count = len(
+        [k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch") and not isinstance(k[2], tuple)]
+    )
+    ptds_count = len(
+        [k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch") and isinstance(k[2], tuple)]
+    )
+    churn_done.set()
+    t_a.join()
+    torch.cuda.synchronize()
+
+    assert "exc" not in a_state, f"Thread A failed: {a_state}"
+    assert a_state.get("still_cached") is True, "Thread A's 0x2 workspace entry was evicted during concurrent activity"
+    assert normal_count == 8
+    assert ptds_count >= len(set(ptds_tids) | {int(a_state["tid"])})
+    assert ptds_other_errors == [], f"other 0x2 threads failed: {ptds_other_errors}"
+    assert sum(not bool(torch.equal(t, refs[0])) for t in ya) == 0
+    _native_runtime.clear_caches()
+
+
+def test_op_runner_ext_stream_lru_gpu(tmp_path, monkeypatch):
+    """OpRunner's 64-entry raw-stream ExternalStream cache uses LRU eviction on real CUDA stream handles."""
+    from cuda.bindings import driver as drv
+    from tilefish import _cuda
+
+    m_dir = tmp_path / "manifest_ext_lru"
+    m = runtime.export(k_add_scale, m_dir)
+    runner = runtime.prepare_op(k_add_scale, manifest=m_dir, pin=m.digest)
+
+    x = torch.randn((256,), dtype=torch.float32, device="cuda")
+    y = torch.randn((256,), dtype=torch.float32, device="cuda")
+    ref = (x + y) * 2.0
+
+    orig_ext = torch.cuda.ExternalStream
+    ext_calls: list[int] = []
+
+    def _counting_ext(ptr, *a, **kw):
+        ext_calls.append(int(ptr))
+        return orig_ext(ptr, *a, **kw)
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", _counting_ext)
+
+    cap = runtime._MAX_EXT_STREAM_CACHE
+    raw_handles = []
+    try:
+        for _ in range(cap + 1):
+            err_s, raw_h = drv.cuStreamCreate(int(drv.CUstream_flags.CU_STREAM_NON_BLOCKING))
+            assert err_s == drv.CUresult.CUDA_SUCCESS
+            raw_handles.append(raw_h)
+        ptrs = [int(h) for h in raw_handles]
+
+        for i in range(cap):
+            out = runner(x, y, stream=ptrs[i])
+            _cuda._check(drv.cuStreamSynchronize(raw_handles[i]), "cuStreamSynchronize")
+            assert torch.equal(out, ref)
+        assert len(runner._ext_streams) == cap
+        assert len(ext_calls) == cap
+
+        # Touch ptrs[0] to promote it to MRU so ptrs[1] is the LRU entry.
+        out0 = runner(x, y, stream=ptrs[0])
+        _cuda._check(drv.cuStreamSynchronize(raw_handles[0]), "cuStreamSynchronize")
+        assert torch.equal(out0, ref)
+        assert len(ext_calls) == cap
+
+        # Adding the 65th handle evicts ptrs[1], preserving ptrs[0].
+        out_last = runner(x, y, stream=ptrs[cap])
+        _cuda._check(drv.cuStreamSynchronize(raw_handles[cap]), "cuStreamSynchronize")
+        assert torch.equal(out_last, ref)
+        assert len(runner._ext_streams) == cap
+        assert ptrs[0] in runner._ext_streams
+        assert ptrs[1] not in runner._ext_streams
+        assert ptrs[cap] in runner._ext_streams
+
+        # Re-calling ptrs[0] stays a cache hit without recreating ExternalStream.
+        calls_before = len(ext_calls)
+        out0_again = runner(x, y, stream=ptrs[0])
+        _cuda._check(drv.cuStreamSynchronize(raw_handles[0]), "cuStreamSynchronize")
+        assert torch.equal(out0_again, ref)
+        assert len(ext_calls) == calls_before
+    finally:
+        for raw_h in raw_handles:
+            _cuda._check(drv.cuStreamDestroy(raw_h), "cuStreamDestroy")

@@ -12,6 +12,7 @@ Handles:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import glob
 import importlib.util
 import math
@@ -55,6 +56,8 @@ _DTYPE_BYTES: "dict[str, int]" = {
     "torch.float8_e5m2": 1,
 }
 
+_MAX_WORKSPACES_PER_KIND = 8
+
 _lock = threading.Lock()
 _preloaded: "set[str]" = set()
 _contexts: "dict[int, Any]" = {}
@@ -62,11 +65,13 @@ _kernels: "dict[tuple[Any, ...], Any]" = {}
 _gemms: "dict[tuple[Any, ...], Any]" = {}
 _convs: "dict[tuple[Any, ...], Any]" = {}
 _zero_kernels: "dict[int, Any]" = {}
-_workspaces: "dict[tuple[Any, ...], Any]" = {}
+_workspaces: "OrderedDict[tuple[Any, ...], Any]" = OrderedDict()
+_workspace_mru_key: Any = None
 
 
 def clear_caches() -> None:
     """Synchronize devices with cached workspaces or zeroing kernels, then release all cached native handles and workspaces."""
+    global _workspace_mru_key
     with _lock:
         ws_items = list(_workspaces.items())
         zk_items = list(_zero_kernels.items())
@@ -104,6 +109,8 @@ def clear_caches() -> None:
             if _workspaces.get(key) is val:
                 del _workspaces[key]
                 dropped_handles.append(val)
+                if _workspace_mru_key == key:
+                    _workspace_mru_key = None
         dropped_contexts = list(_contexts.values())
         _contexts.clear()
     # Clear snapshot and loop references first so handles drop before contexts.
@@ -265,6 +272,27 @@ def _workspace_stream_key(stream_id: int) -> "int | tuple[int, int]":
     return (2, threading.get_ident()) if stream_id == 2 else stream_id
 
 
+def _evict_workspace_lru_locked(device_index: int, kind: str) -> "list[Any]":
+    """Evict least-recently-used non-PTDS workspace entries for ``(device_index, kind)`` beyond
+    :data:`_MAX_WORKSPACES_PER_KIND`.
+
+    Caller must hold :data:`_lock`. Per-thread default stream ``0x2`` entries (tuple stream keys) are
+    excluded from LRU eviction: PyTorch's caching allocator pools all threads' ``0x2`` allocations under
+    one stream handle, so evicting one thread's ``0x2`` entry could let another thread reuse that memory
+    while the first thread's queued work still uses it. Returns evicted tensors so callers drop references
+    outside :data:`_lock`.
+    """
+    matching = [
+        k
+        for k in _workspaces
+        if k[0] == device_index and k[1] == kind and not isinstance(k[2], tuple)
+    ]
+    overflow = len(matching) - _MAX_WORKSPACES_PER_KIND
+    if overflow <= 0:
+        return []
+    return [_workspaces.pop(k) for k in matching[:overflow]]
+
+
 def _is_stream_capturing(torch: Any, device_index: int, eff_stream: Any, eff_stream_id: int, cur_stream: Any) -> bool:
     """Return whether ``eff_stream`` is currently capturing a CUDA graph.
 
@@ -298,9 +326,14 @@ def _workspace_tensor(
     """Per-stream 256-byte-aligned `uint8` CUDA workspace of at least ``max(nbytes, 1)`` bytes.
 
     In eager execution, each CUDA stream caches and grows its own buffer; same-stream FIFO ordering keeps
-    reuse and growth safe without cross-stream synchronization. Concurrent multi-threaded use of the
-    per-thread default stream ``0x2`` is not safe (PyTorch's caching allocator treats every thread's ``0x2``
-    as the same stream; callers should give each thread an explicit ``torch.cuda.Stream()``).
+    reuse, growth, and LRU eviction safe without cross-stream synchronization. Each ``(device, kind)``
+    retains at most :data:`_MAX_WORKSPACES_PER_KIND` (8) most-recently-used stream entries, dropping
+    references to older entries so PyTorch's caching allocator can reclaim their device memory on each
+    stream's FIFO timeline. Per-thread default stream ``0x2`` entries do not participate in LRU eviction
+    (they remain until :func:`clear_caches`) because PyTorch's caching allocator pools all threads' ``0x2``
+    allocations under one stream handle, so evicting one thread's ``0x2`` entry could hand its memory to
+    another thread while earlier ``0x2`` work is still in flight. Concurrent multi-threaded use of ``0x2``
+    remains unsafe regardless (callers should give each thread an explicit ``torch.cuda.Stream()``).
 
     While the launching stream is capturing a CUDA graph (``torch.cuda.graph`` / ``torch.cuda.CUDAGraph``),
     the per-stream cache is neither read nor written: a fresh tensor is allocated on that stream from the
@@ -310,6 +343,7 @@ def _workspace_tensor(
     (scratch returns to the allocator right after launch enqueue, so replay writes into freed memory and
     silently produces wrong results).
     """
+    global _workspace_mru_key
     want = max(int(nbytes), 1)
     with torch.cuda.device(device_index):
         cur_stream = torch.cuda.current_stream(device_index)
@@ -320,22 +354,39 @@ def _workspace_tensor(
                 with torch.cuda.stream(eff_stream):
                     return torch.empty(want, dtype=torch.uint8, device=f"cuda:{device_index}")
             return torch.empty(want, dtype=torch.uint8, device=f"cuda:{device_index}")
-        key = (device_index, kind, _workspace_stream_key(eff_stream_id))
+        is_ptds = eff_stream_id == 2
+        key = (device_index, kind, (2, threading.get_ident()) if is_ptds else eff_stream_id)
         with _lock:
             buf = _workspaces.get(key)
+            if buf is not None and not is_ptds and _workspace_mru_key != key:
+                _workspaces.move_to_end(key)
+                _workspace_mru_key = key
         if buf is None or int(buf.numel()) < want:
             if eff_stream_id != int(cur_stream.cuda_stream):
                 with torch.cuda.stream(eff_stream):
                     new_buf = torch.empty(want, dtype=torch.uint8, device=f"cuda:{device_index}")
             else:
                 new_buf = torch.empty(want, dtype=torch.uint8, device=f"cuda:{device_index}")
+            dropped: "list[Any]" = []
             with _lock:
                 cur = _workspaces.get(key)
                 if cur is None or int(cur.numel()) < want:
+                    if cur is not None:
+                        dropped.append(cur)
                     _workspaces[key] = new_buf
+                    if not is_ptds:
+                        if _workspace_mru_key != key:
+                            _workspaces.move_to_end(key)
+                            _workspace_mru_key = key
+                        dropped.extend(_evict_workspace_lru_locked(device_index, kind))
                     buf = new_buf
                 else:
+                    if not is_ptds and _workspace_mru_key != key:
+                        _workspaces.move_to_end(key)
+                        _workspace_mru_key = key
                     buf = cur
+                    dropped.append(new_buf)
+            dropped.clear()
     return buf
 
 

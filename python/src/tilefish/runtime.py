@@ -1627,8 +1627,11 @@ class OpRunner:
         dev_count_fn = getattr(getattr(torch_mod, "cuda", None), "device_count", None)
         self._single_device = bool(dev_count_fn is not None and int(dev_count_fn()) == 1 and device_index == 0)
         self._stream_cls = getattr(getattr(torch_mod, "cuda", None), "Stream", None)
-        self._default_stream_entry: "tuple[Any, tuple[int, int, int] | None] | None" = None
-        self._ext_streams: "dict[int, tuple[Any, tuple[int, int, int] | None]]" = {}
+        self._default_stream_entry: "tuple[int, Any, tuple[int, int, int] | None] | None" = None
+        self._ext_streams: "dict[int, tuple[int, Any, tuple[int, int, int] | None]]" = {}
+        self._ext_stream_stamp: "dict[int, int]" = {}
+        self._ext_stream_seq = 0
+        self._ext_stream_mru: "tuple[int, Any, tuple[int, int, int] | None] | None" = None
         self._ext_stream_lock = threading.Lock()
         self._entries = tuple(entries)
         self._specs = tuple(spec for spec, _, _ in entries)
@@ -1786,30 +1789,48 @@ class OpRunner:
         part = "" if self._sm_partition is None else f" sm_partition={self._sm_partition}"
         return f"<OpRunner {self._name!r} arch={self._arch} device={self._device_index} buckets={len(self._entries)}{part}>"
 
-    def _get_stream_entry(self, stream_ptr: int) -> "tuple[Any, tuple[int, int, int] | None]":
+    def _get_stream_entry(self, stream_ptr: int) -> "tuple[int, Any, tuple[int, int, int] | None]":
         if stream_ptr == 0:
             entry = self._default_stream_entry
             if entry is None:
                 obj = self._torch.cuda.default_stream(self._device_index)
-                entry = (obj, _stream_triple(obj))
+                entry = (0, obj, _stream_triple(obj))
                 self._default_stream_entry = entry
             return entry
-        entry = self._ext_streams.get(stream_ptr)
-        if entry is not None:
-            return entry
+        mru = self._ext_stream_mru
+        if mru is not None and mru[0] == stream_ptr:
+            return mru
+        existing = self._ext_streams.get(stream_ptr)
+        if existing is not None:
+            seq = self._ext_stream_seq + 1
+            self._ext_stream_seq = seq
+            self._ext_stream_stamp[stream_ptr] = seq
+            self._ext_stream_mru = existing
+            return existing
         # Non-owning ExternalStream wraps only (device, handle) with no mutable state or stream lifetime ownership.
         obj = self._torch.cuda.ExternalStream(stream_ptr, device=self._torch_device)
-        entry = (obj, _stream_triple(obj))
+        entry = (stream_ptr, obj, _stream_triple(obj))
         with self._ext_stream_lock:
             existing = self._ext_streams.get(stream_ptr)
             if existing is not None:
+                seq = self._ext_stream_seq + 1
+                self._ext_stream_seq = seq
+                self._ext_stream_stamp[stream_ptr] = seq
+                self._ext_stream_mru = existing
                 return existing
-            if len(self._ext_streams) >= _MAX_EXT_STREAM_CACHE:
-                try:
-                    self._ext_streams.pop(next(iter(self._ext_streams)), None)
-                except (StopIteration, RuntimeError):
-                    pass
+            while len(self._ext_streams) >= _MAX_EXT_STREAM_CACHE:
+                victim = min(self._ext_streams, key=lambda k: self._ext_stream_stamp.get(k, 0))
+                self._ext_streams.pop(victim, None)
+                self._ext_stream_stamp.pop(victim, None)
+            if len(self._ext_stream_stamp) > _MAX_EXT_STREAM_CACHE:
+                for ghost in list(self._ext_stream_stamp):
+                    if ghost not in self._ext_streams:
+                        self._ext_stream_stamp.pop(ghost, None)
             self._ext_streams[stream_ptr] = entry
+            seq = self._ext_stream_seq + 1
+            self._ext_stream_seq = seq
+            self._ext_stream_stamp[stream_ptr] = seq
+            self._ext_stream_mru = entry
         return entry
 
     def _resolve_stream(self, stream: Any) -> "tuple[int, Any]":
@@ -1844,10 +1865,24 @@ class OpRunner:
             stream_obj = target_stream
             triple = _stream_triple(target_stream) if self._can_fast_switch else None
         else:
-            entry = self._ext_streams.get(stream_ptr) if stream_ptr != 0 else self._default_stream_entry
-            if entry is None:
-                entry = self._get_stream_entry(stream_ptr)
-            stream_obj, triple = entry
+            if stream_ptr == 0:
+                entry = self._default_stream_entry
+                if entry is None:
+                    entry = self._get_stream_entry(0)
+            else:
+                mru = self._ext_stream_mru
+                if mru is not None and mru[0] == stream_ptr:
+                    entry = mru
+                else:
+                    entry = self._ext_streams.get(stream_ptr)
+                    if entry is not None:
+                        seq = self._ext_stream_seq + 1
+                        self._ext_stream_seq = seq
+                        self._ext_stream_stamp[stream_ptr] = seq
+                        self._ext_stream_mru = entry
+                    else:
+                        entry = self._get_stream_entry(stream_ptr)
+            _, stream_obj, triple = entry
         if triple is not None and self._can_fast_switch and (self._single_device or self._get_cur_device() == self._device_index):
             set_stream = self._set_stream
             prev = self._get_cur_stream(self._device_index)
@@ -1937,10 +1972,24 @@ class OpRunner:
         need = _native_runtime._scratch_bytes_for_kernel(self._torch, built, grid, self._device_index)
         launch_stream = target_stream
         if launch_stream is None and stream_ptr is not None:
-            entry = self._ext_streams.get(stream_ptr) if stream_ptr != 0 else self._default_stream_entry
-            if entry is None:
-                entry = self._get_stream_entry(stream_ptr)
-            launch_stream = entry[0]
+            if stream_ptr == 0:
+                entry = self._default_stream_entry
+                if entry is None:
+                    entry = self._get_stream_entry(0)
+            else:
+                mru = self._ext_stream_mru
+                if mru is not None and mru[0] == stream_ptr:
+                    entry = mru
+                else:
+                    entry = self._ext_streams.get(stream_ptr)
+                    if entry is not None:
+                        seq = self._ext_stream_seq + 1
+                        self._ext_stream_seq = seq
+                        self._ext_stream_stamp[stream_ptr] = seq
+                        self._ext_stream_mru = entry
+                    else:
+                        entry = self._get_stream_entry(stream_ptr)
+            launch_stream = entry[1]
         scratch = _native_runtime._workspace_tensor(
             self._torch, self._device_index, "kernel_scratch", need, launch_stream=launch_stream
         )
@@ -1986,9 +2035,11 @@ class OpRunner:
         ``stream`` accepts ``None`` (current stream), a ``torch.cuda.Stream`` / ``ExternalStream``, any object
         with a ``.cuda_stream`` attribute, or a non-negative raw CUDA stream handle ``int``. Raw handles avoid
         constructing a stream wrapper when no output or scratch allocation needs one, and otherwise reuse a
-        bounded per-runner cache of non-owning ``ExternalStream`` handles keyed by stream handle on the bound
+        bounded per-runner LRU cache of non-owning ``ExternalStream`` handles keyed by stream handle on the bound
         device. When ``outputs=None``, output tensors are allocated on ``stream`` so PyTorch's caching allocator tracks
-        their lifetime on the launching stream. Shared kernel scratch buffers are cached per device and per stream;
+        their lifetime on the launching stream. Shared workspace buffers are cached per device, per kind, and per stream
+        (each ``(device, kind)`` keeps at most the 8 most recently used streams by LRU; per-thread default stream ``0x2``
+        entries are not evicted by LRU and are released by ``clear_caches()``);
         concurrent multi-threaded use of the per-thread default stream ``0x2`` is unsafe (PyTorch's caching
         allocator treats every thread's ``0x2`` as one stream — use an explicit ``torch.cuda.Stream()`` per
         thread). While the launching stream is capturing a CUDA graph (``torch.cuda.graph`` /

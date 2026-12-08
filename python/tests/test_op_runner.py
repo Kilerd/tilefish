@@ -1022,3 +1022,315 @@ def test_workspace_tensor_skips_cache_while_stream_capturing(monkeypatch):
     finally:
         _native_runtime.clear_caches()
         assert _native_runtime._workspaces == {}
+
+
+def test_workspace_tensor_lru_eviction_and_ptds_exemption(monkeypatch):
+    """Per-(device, kind) workspace cache enforces an 8-stream LRU cap while exempting 0x2 entries and capture."""
+    import contextlib
+    import threading
+
+    from tilefish import _native_runtime
+
+    active_streams: list[int] = [0]
+    capturing_streams: set[int] = set()
+    alloc_records: list[tuple[int, int]] = []
+
+    class _FakeStream:
+        def __init__(self, ptr: int, device_index: int = 0) -> None:
+            self.cuda_stream = ptr
+            self.device = SimpleNamespace(type="cuda", index=device_index)
+
+    class _FakeBuf:
+        def __init__(self, nbytes: int, alloc_stream: int) -> None:
+            self._nbytes = nbytes
+            self.alloc_stream = alloc_stream
+
+        def numel(self) -> int:
+            return self._nbytes
+
+    class _FakeCudaMod:
+        @staticmethod
+        @contextlib.contextmanager
+        def device(idx):
+            yield
+
+        @staticmethod
+        def current_stream(idx=0):
+            return _FakeStream(active_streams[-1], idx)
+
+        @staticmethod
+        @contextlib.contextmanager
+        def stream(s):
+            active_streams.append(int(s.cuda_stream))
+            try:
+                yield
+            finally:
+                active_streams.pop()
+
+        @staticmethod
+        def is_current_stream_capturing() -> bool:
+            return active_streams[-1] in capturing_streams
+
+    class _FakeTorch:
+        uint8 = "torch.uint8"
+        cuda = _FakeCudaMod
+
+        @staticmethod
+        def empty(nbytes, *, dtype, device):
+            alloc_records.append((int(nbytes), active_streams[-1]))
+            return _FakeBuf(int(nbytes), active_streams[-1])
+
+    def _forbid_driver(stream_ptr: int, *_args) -> bool:
+        raise AssertionError(f"fake torch stream handle {stream_ptr:#x} must not invoke CUDA driver")
+
+    monkeypatch.setattr(_native, "stream_is_capturing", _forbid_driver)
+    assert _native_runtime._MAX_WORKSPACES_PER_KIND == 8
+
+    _native_runtime.clear_caches()
+    try:
+        streams = [_FakeStream(0x1000 + i) for i in range(16)]
+        bufs = [
+            _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 1024, launch_stream=streams[i])
+            for i in range(8)
+        ]
+        ks_keys = [k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch")]
+        assert len(ks_keys) == 8
+
+        # Touch s0 (hit) and grow s1 so s2 becomes the least-recently-used stream.
+        assert _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 512, launch_stream=streams[0]) is bufs[0]
+        grown_s1 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 4096, launch_stream=streams[1])
+        assert grown_s1 is not bufs[1]
+
+        # 9th stream (s8) evicts s2 (the LRU entry), keeping s0 and s1 intact.
+        b8 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 1024, launch_stream=streams[8])
+        assert (0, "kernel_scratch", 0x1002) not in _native_runtime._workspaces
+        assert _native_runtime._workspaces[(0, "kernel_scratch", 0x1000)] is bufs[0]
+        assert _native_runtime._workspaces[(0, "kernel_scratch", 0x1001)] is grown_s1
+        assert _native_runtime._workspaces[(0, "kernel_scratch", 0x1008)] is b8
+        assert len([k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch")]) == 8
+
+        # Reusing evicted s2 allocates a fresh buffer and evicts s3.
+        b2_new = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 1024, launch_stream=streams[2])
+        assert b2_new is not bufs[2]
+        assert (0, "kernel_scratch", 0x1003) not in _native_runtime._workspaces
+        assert len([k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch")]) == 8
+
+        # Other (device, kind) buckets have independent 8-stream caps and do not evict (0, "kernel_scratch").
+        ks_snap = {k: v for k, v in _native_runtime._workspaces.items() if k[:2] == (0, "kernel_scratch")}
+        for kind in ("gemm", "conv"):
+            for i in range(12):
+                _native_runtime._workspace_tensor(_FakeTorch, 0, kind, 2048, launch_stream=streams[i])
+            assert len([k for k in _native_runtime._workspaces if k[:2] == (0, kind)]) == 8
+        for i in range(12):
+            _native_runtime._workspace_tensor(_FakeTorch, 1, "kernel_scratch", 2048, launch_stream=streams[i])
+        assert len([k for k in _native_runtime._workspaces if k[:2] == (1, "kernel_scratch")]) == 8
+        assert {k: v for k, v in _native_runtime._workspaces.items() if k[:2] == (0, "kernel_scratch")} == ks_snap
+
+        # Per-thread default stream 0x2 entries are exempt from LRU eviction across both 0x2 threads and normal streams.
+        n_ptds = 10
+        barrier = threading.Barrier(n_ptds)
+        ptds_stream = _FakeStream(2)
+        ptds_entries: list[tuple[int, object]] = []
+        ptds_lock = threading.Lock()
+
+        def _ptds_worker():
+            tid = threading.get_ident()
+            buf = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 512, launch_stream=ptds_stream)
+            with ptds_lock:
+                ptds_entries.append((tid, buf))
+            barrier.wait(timeout=10.0)
+
+        threads = [threading.Thread(target=_ptds_worker) for _ in range(n_ptds)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len({tid for tid, _ in ptds_entries}) == n_ptds
+        for tid, buf in ptds_entries:
+            assert _native_runtime._workspaces[(0, "kernel_scratch", (2, tid))] is buf
+
+        # Churn 12 more normal streams on (0, "kernel_scratch"): normal entries stay at 8, all 10 0x2 entries survive.
+        for ptr in range(0x2000, 0x200C):
+            _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 1024, launch_stream=_FakeStream(ptr))
+        normal_ks = [
+            k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch") and not isinstance(k[2], tuple)
+        ]
+        assert [k[2] for k in normal_ks] == list(range(0x2004, 0x200C))
+        for tid, buf in ptds_entries:
+            assert _native_runtime._workspaces[(0, "kernel_scratch", (2, tid))] is buf
+
+        # Capture bypasses cache even when full: neither inserts nor evicts nor reorders normal entries.
+        full_snap = list(_native_runtime._workspaces.items())
+        cap_new = _FakeStream(0x9999)
+        cap_existing = _FakeStream(0x2004)
+        capturing_streams.update({0x9999, 0x2004})
+        c1 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 1024, launch_stream=cap_new)
+        c2 = _native_runtime._workspace_tensor(_FakeTorch, 0, "kernel_scratch", 1024, launch_stream=cap_existing)
+        assert c1.alloc_stream == 0x9999 and c2.alloc_stream == 0x2004
+        assert list(_native_runtime._workspaces.items()) == full_snap
+    finally:
+        _native_runtime.clear_caches()
+        assert _native_runtime._workspaces == {}
+
+
+def test_op_runner_ext_stream_cache_lru_and_threads_cpu():
+    """OpRunner's 64-entry raw-stream ExternalStream cache uses LRU eviction (not FIFO) and is thread-safe."""
+    import contextlib
+    import threading
+
+    spec = compile_specs(scale)[0]
+    built = fake_build(spec)
+    target = runtime._target(scale)
+    extern = target.launch_extern()
+
+    ext_created: list[int] = []
+    ext_lock = threading.Lock()
+    tls = threading.local()
+
+    def _cur_stream_id() -> int:
+        stack = getattr(tls, "streams", None)
+        if stack is None:
+            stack = [0]
+            tls.streams = stack
+        return stack[-1]
+
+    class _FakeNK:
+        tensor_names = ["x", "y"]
+
+        def launch(self, stream_ptr, tensors, given_dict):
+            pass
+
+    class _FakeStream:
+        def __init__(self, ptr: int, device_index: int = 0) -> None:
+            self.cuda_stream = ptr
+            self.stream_id = ptr
+            self.device_index = device_index
+            self.device_type = 1
+            self.device = SimpleNamespace(type="cuda", index=device_index)
+
+    class _FakeExternalStream(_FakeStream):
+        def __init__(self, ptr: int, device=None) -> None:
+            with ext_lock:
+                ext_created.append(ptr)
+            super().__init__(ptr, device_index=getattr(device, "index", 0))
+
+    class _FakeC:
+        @staticmethod
+        def _cuda_getCurrentRawStream(idx):
+            return _cur_stream_id()
+
+        @staticmethod
+        def _cuda_getCurrentStream(idx):
+            return (_cur_stream_id(), idx, 1)
+
+        @staticmethod
+        def _cuda_setStream(stream_id, device_index, device_type):
+            stack = getattr(tls, "streams", None)
+            if stack is None:
+                tls.streams = [stream_id]
+            else:
+                stack[-1] = stream_id
+
+        @staticmethod
+        def _cuda_getDevice():
+            return 0
+
+    class _FakeCudaMod:
+        Stream = _FakeStream
+        ExternalStream = _FakeExternalStream
+
+        @staticmethod
+        def current_stream(idx=0):
+            return _FakeStream(_cur_stream_id(), idx)
+
+        @staticmethod
+        def default_stream(idx=0):
+            return _FakeStream(0, idx)
+
+        @staticmethod
+        @contextlib.contextmanager
+        def stream(s):
+            stack = getattr(tls, "streams", None)
+            if stack is None:
+                stack = [0]
+                tls.streams = stack
+            stack.append(int(s.cuda_stream))
+            try:
+                yield
+            finally:
+                stack.pop()
+
+    class _FakeTorch:
+        bfloat16 = "torch.bfloat16"
+        cuda = _FakeCudaMod
+        _C = _FakeC
+
+        @staticmethod
+        def device(kind, idx):
+            return SimpleNamespace(type=kind, index=idx)
+
+        @staticmethod
+        def empty(shape, *, dtype, device):
+            return _FakeCudaTensor(shape, dtype=dtype, device_index=device.index)
+
+    runner = runtime.OpRunner(
+        target=target,
+        extern=extern,
+        manifest_digest="a" * 64,
+        arch="sm_120",
+        device_index=0,
+        torch_mod=_FakeTorch,
+        entries=[(spec, built, _FakeNK())],
+    )
+    x = _FakeCudaTensor((64,), dtype="torch.bfloat16", storage_nbytes=128)
+    cap = runtime._MAX_EXT_STREAM_CACHE
+    assert cap == 64
+
+    # Fill to exact capacity with handles 0x1000 .. 0x1000 + 63.
+    for h in range(0x1000, 0x1000 + cap):
+        runner(x, stream=h)
+    assert len(runner._ext_streams) == cap
+    assert len(ext_created) == cap
+
+    # Touch the oldest handle (0x1000) twice (promoting it to MRU and hitting the 1-slot MRU fast path).
+    runner(x, stream=0x1000)
+    runner(x, stream=0x1000)
+    assert len(ext_created) == cap  # cache hit, no ExternalStream reconstructed
+
+    # Insert one new handle: LRU eviction must drop 0x1001, NOT 0x1000.
+    runner(x, stream=0x1000 + cap)
+    assert len(runner._ext_streams) == cap
+    assert 0x1000 in runner._ext_streams
+    assert 0x1001 not in runner._ext_streams
+    assert (0x1000 + cap) in runner._ext_streams
+
+    # Repeating 0x1000 stays a hit; calling evicted 0x1001 reconstructs it and evicts 0x1002.
+    before_reuse = len(ext_created)
+    runner(x, stream=0x1000)
+    assert len(ext_created) == before_reuse
+    runner(x, stream=0x1001)
+    assert len(ext_created) == before_reuse + 1
+    assert 0x1001 in runner._ext_streams
+    assert 0x1002 not in runner._ext_streams
+
+    # Concurrent multi-threaded churn past capacity stays bounded and error-free.
+    errors: list[Exception] = []
+
+    def _churn(tid_idx: int):
+        try:
+            for j in range(120):
+                h = 0x3000 + ((tid_idx * 17 + j) % (cap + 32))
+                runner(x, stream=h)
+                if j % 10 == 0:
+                    runner(x, stream=0)
+                    runner(x)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_churn, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert len(runner._ext_streams) <= cap
