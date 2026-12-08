@@ -5,6 +5,19 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
+## tilefish 0.0.26 (2026-12-08)
+
+Unified PyPI and crates.io bug-fix release (`0.0.26`), verified on **NVIDIA GeForce RTX 5090 (`sm_120`)**. Manifest schema 3, plan schema 1 (`tilefish.plan.v1`), and lock schema (`tilefish.lock.v3`, `COMPILER_RECIPE = 2`) are unchanged; specs, manifests, plan documents, digests, and lock files for existing graphs are byte-identical to 0.0.25.
+
+### Fixes
+
+- **Allocate workspaces from the graph private pool during CUDA graph capture (#42)**: while a stream is capturing a CUDA graph (`torch.cuda.graph` / `torch.cuda.CUDAGraph`), kernel scratch, cuBLASLt, and cuDNN workspaces are allocated directly from that graph's private memory pool instead of the per-stream cache. This fixes three correctness bugs: warming on a stream before capture and later growing the workspace caused graph replay to write into freed memory; a stream handle collision between a capturing stream and an eager stream produced wrong results; and two graphs sharing a capture stream and replaying concurrently produced wrong results. Documented limitations: raw capture via `cuStreamBeginCapture` (bypassing `torch.cuda.CUDAGraph`) is not supported; multiple graphs that explicitly share one `torch.cuda.graph_pool_handle()` must not be replayed concurrently; and sharing the per-thread default stream (`0x2`) across multiple threads is not safe.
+- **Compare traced `Value` objects by identity during fusion verification and ops (#46)**: exporting fused graphs with mixed `f32`/`bf16` outputs (for example, an add+norm epilogue) no longer fails fusion verification with a `TilefishTypeError`. Traced `Value` lookups and pending-step removal in fusion verification, as well as indexing, slice, store, and option checks in `ops`, now check identity instead of invoking `Value.__eq__`.
+
+### Documentation
+
+- **External CUDA graph kernel handle lifetime (#45)**: Rust (`crates/tilefish`) and C API (`crates/tilefish-capi`) documentation now notes that a kernel handle captured into an external CUDA graph must outlive the graph.
+
 ## tilefish 0.0.25 (2026-12-08)
 
 Unified PyPI and crates.io bug-fix release (`0.0.25`), verified on **NVIDIA GeForce RTX 5090 (`sm_120`)** and **NVIDIA B300 (`sm_103`)**. Manifest schema 3, plan schema 1 (`tilefish.plan.v1`), and lock schema (`tilefish.lock.v3`, `COMPILER_RECIPE = 2`) are unchanged; specs, manifests, plan documents, digests, and lock files are byte-identical to 0.0.24.
