@@ -459,13 +459,19 @@ def test_prepare_op_and_run_accept_plan_set_pin_cpu(tmp_path, monkeypatch):
     runtime.clear_caches()
 
     # 6. Tampered plans.json (edited without re-digesting) is refused under PlanSet.digest,
-    #    while pinning the inner manifest directly still works.
+    #    while pinning the inner manifest directly still works; a wrong pin with a corrupted plans.json
+    #    reports both the manifest digest mismatch and the plans.json failure reason.
     saved_plans_json = (ps_dir / "plans.json").read_bytes()
     edited_index = json.loads(saved_plans_json)
     edited_index["arch"] = "sm_90"
     (ps_dir / "plans.json").write_text(json.dumps(edited_index))
     with pytest.raises(TilefishManifestError, match="was edited"):
         runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=set_digest)
+    wrong_pin = "0" * 64
+    with pytest.raises(TilefishManifestError) as exc_corrupt:
+        runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=wrong_pin)
+    msg_corrupt = str(exc_corrupt.value)
+    assert inner_digest in msg_corrupt and wrong_pin in msg_corrupt and "was edited" in msg_corrupt
     assert runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=inner_digest).manifest_digest == inner_digest
 
     # 7. Tampered plans.json with a forged valid set_digest != pin is refused.
@@ -486,7 +492,23 @@ def test_prepare_op_and_run_accept_plan_set_pin_cpu(tmp_path, monkeypatch):
     (ps_dir / "plans.json").unlink()
     (ps_dir / "plans.json").write_bytes(saved_plans_json)
 
-    # 9. Tampered cubin on disk is refused under PlanSet.digest (inner manifest verification intact).
+    # 9. Relative manifest path cached before chdir still resolves plans.json when later called by absolute path.
+    orig_cwd = os.getcwd()
+    try:
+        runtime.clear_caches()
+        os.chdir(tmp_path)
+        r_rel = runtime.prepare_op(kp6.scale_add, manifest="set", pin=set_digest)
+        assert r_rel.manifest_digest == inner_digest
+        other_cwd = tmp_path / "other_cwd"
+        other_cwd.mkdir(exist_ok=True)
+        os.chdir(other_cwd)
+        r_abs = runtime.prepare_op(kp6.scale_add, manifest=str(ps_dir), pin=set_digest)
+        assert r_abs.manifest_digest == inner_digest
+        assert tilefish.run(kp6.scale_add, object(), mode="replay", manifest=str(ps_dir), pin=set_digest) == "ok"
+    finally:
+        os.chdir(orig_cwd)
+
+    # 10. Tampered cubin on disk is refused under PlanSet.digest (inner manifest verification intact).
     cubin = ps_dir / next(iter(saved_cubins))
     cubin.write_bytes(cubin.read_bytes() + b"\x00")
     runtime.clear_caches()

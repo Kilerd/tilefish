@@ -1676,7 +1676,27 @@ def test_prepare_op_and_run_accept_plan_set_digest_gpu(tmp_path):
         runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=ps.digest)
     (ps_dir / "plans.json").write_bytes(saved_plans)
 
-    # 6. Tampered cubin is rejected under PlanSet.digest.
+    # 6. Relative manifest path cached before chdir still accepts PlanSet.digest via absolute path.
+    import os
+
+    orig_cwd = os.getcwd()
+    try:
+        runtime.clear_caches()
+        os.chdir(tmp_path)
+        r_rel = runtime.prepare_op(kp6.halve, manifest="plan_set", pin=ps.digest)
+        assert torch.equal(r_rel(x), ref_halve)
+        other_cwd = tmp_path / "elsewhere"
+        other_cwd.mkdir(exist_ok=True)
+        os.chdir(other_cwd)
+        r_abs = runtime.prepare_op(kp6.halve, manifest=str(ps_dir), pin=ps.digest)
+        assert r_abs.manifest_digest == ps.manifest_digest
+        assert torch.equal(r_abs(x), ref_halve)
+        y_abs = tilefish.run(kp6.halve, x, mode="replay", manifest=str(ps_dir), pin=ps.digest)
+        assert torch.equal(y_abs, ref_halve)
+    finally:
+        os.chdir(orig_cwd)
+
+    # 7. Tampered cubin is rejected under PlanSet.digest.
     cubin = next(ps_dir.glob("*.cubin"))
     cubin.write_bytes(cubin.read_bytes() + b"\x00")
     runtime.clear_caches()
@@ -1746,40 +1766,94 @@ def test_op_runner_raw_stream_lazy_cached_and_handle_reuse_gpu(tmp_path, monkeyp
     assert torch.equal(ys, xs * 2.0)
     assert ext_calls == [raw]
 
-    # 5. Stream destruction and raw handle reuse (eager + CUDA graph capture) leave no stale state.
+    # 5. Unconditional CUDA graph capture with raw int handle bypasses eager workspace cache.
     monkeypatch.setattr(torch.cuda, "ExternalStream", orig_ext)
-    seen_ptrs: set[int] = set()
-    reused_ptr: int | None = None
-    for _ in range(64):
-        err_s, raw_h = drv.cuStreamCreate(int(drv.CUstream_flags.CU_STREAM_NON_BLOCKING))
-        assert err_s == drv.CUresult.CUDA_SUCCESS
-        ptr = int(raw_h)
-        try:
+    ws_before = dict(_native_runtime._workspaces)
+    ys.fill_(float("nan"))
+    g_raw = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(g_raw, stream=s):
+            srunner(xs, outputs=ys, stream=raw)
+        assert set(_native_runtime._workspaces) == set(ws_before)
+        assert all(_native_runtime._workspaces[k] is ws_before[k] for k in ws_before)
+        ys.fill_(float("nan"))
+        g_raw.replay()
+        s.synchronize()
+        assert torch.equal(ys, xs * 2.0)
+    finally:
+        g_raw.reset()
+
+    # 6. Stream destruction and raw handle reuse (hitting cached ExternalStream) leave no stale state
+    #    for eager launches or CUDA graph capture. Pre-warm 32 handles (<= cache cap) so none are
+    #    evicted, destroy them, then probe cuStreamCreate until one of those cached handles is reused.
+    cached_ptrs: set[int] = set()
+    batch_handles = []
+    try:
+        for _ in range(32):
+            err_s, raw_h = drv.cuStreamCreate(int(drv.CUstream_flags.CU_STREAM_NON_BLOCKING))
+            assert err_s == drv.CUresult.CUDA_SUCCESS
+            batch_handles.append(raw_h)
+            ptr = int(raw_h)
+            cached_ptrs.add(ptr)
             out_a = runner(x, y, stream=ptr)
             srunner(xs, outputs=ys, stream=ptr)
             _cuda._check(drv.cuStreamSynchronize(raw_h), "cuStreamSynchronize")
             assert torch.equal(out_a, ref)
             assert torch.equal(ys, xs * 2.0)
-            if ptr in seen_ptrs and reused_ptr is None:
-                reused_ptr = ptr
-                # Verify capture on a reused raw handle still bypasses eager workspace cache.
-                ext_reused = torch.cuda.ExternalStream(ptr)
-                ys.fill_(float("nan"))
-                g = torch.cuda.CUDAGraph()
-                try:
-                    with torch.cuda.graph(g, stream=ext_reused):
-                        srunner(xs, outputs=ys, stream=ptr)
-                    ys.fill_(float("nan"))
-                    g.replay()
-                    _cuda._check(drv.cuStreamSynchronize(raw_h), "cuStreamSynchronize")
-                    assert torch.equal(ys, xs * 2.0)
-                finally:
-                    g.reset()
-                break
-            seen_ptrs.add(ptr)
-        finally:
+    finally:
+        for raw_h in batch_handles:
             _cuda._check(drv.cuStreamDestroy(raw_h), "cuStreamDestroy")
-    # Ensure cached non-owning wrappers never keep destroyed streams alive and cache stays bounded.
+    torch.cuda.synchronize()
+
+    reused_captured = False
+    probe_handles = []
+    try:
+        # Keep non-matching handles open during the probe so LIFO free-lists drain past recent entries
+        # into the 32 destroyed handles still held in `_ext_streams`.
+        for _ in range(256):
+            err_s, raw_h = drv.cuStreamCreate(int(drv.CUstream_flags.CU_STREAM_NON_BLOCKING))
+            assert err_s == drv.CUresult.CUDA_SUCCESS
+            probe_handles.append(raw_h)
+            ptr = int(raw_h)
+            if ptr not in cached_ptrs:
+                continue
+            assert ptr in runner._ext_streams and ptr in srunner._ext_streams
+            out_r = runner(x, y, stream=ptr)
+            srunner(xs, outputs=ys, stream=ptr)
+            _cuda._check(drv.cuStreamSynchronize(raw_h), "cuStreamSynchronize")
+            assert torch.equal(out_r, ref)
+            assert torch.equal(ys, xs * 2.0)
+
+            ws_snap = dict(_native_runtime._workspaces)
+            ext_reused = torch.cuda.ExternalStream(ptr)
+            ys.fill_(float("nan"))
+            g = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(g, stream=ext_reused):
+                    srunner(xs, outputs=ys, stream=ptr)
+                assert set(_native_runtime._workspaces) == set(ws_snap)
+                assert all(_native_runtime._workspaces[k] is ws_snap[k] for k in ws_snap)
+                ys.fill_(float("nan"))
+                g.replay()
+                _cuda._check(drv.cuStreamSynchronize(raw_h), "cuStreamSynchronize")
+                assert torch.equal(ys, xs * 2.0)
+            finally:
+                g.reset()
+            reused_captured = True
+            break
+    finally:
+        for raw_h in probe_handles:
+            _cuda._check(drv.cuStreamDestroy(raw_h), "cuStreamDestroy")
+
+    # 7. Bounded cache eviction keeps _ext_streams <= _MAX_EXT_STREAM_CACHE.
+    evict_streams = [torch.cuda.Stream() for _ in range(runtime._MAX_EXT_STREAM_CACHE + 16)]
+    for es in evict_streams:
+        out_e = runner(x, y, stream=int(es.cuda_stream))
+        es.synchronize()
+        assert torch.equal(out_e, ref)
     assert len(runner._ext_streams) <= runtime._MAX_EXT_STREAM_CACHE
     assert len(srunner._ext_streams) <= runtime._MAX_EXT_STREAM_CACHE
     _native_runtime.clear_caches()
+
+    if not reused_captured:
+        pytest.skip("CUDA driver did not reuse any of 32 destroyed CUstream handles within 256 concurrent allocations")

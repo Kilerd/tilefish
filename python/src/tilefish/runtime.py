@@ -904,7 +904,10 @@ def _load_manifest(manifest: Any, instrumented: bool = False) -> Manifest:
     with _lock:
         loaded = _manifests.get(key)
     if loaded is None:
-        loaded = Manifest.load(path, instrumented=instrumented)
+        # Normalize relative paths to absolute without dereferencing leaf symlinks, so a later chdir
+        # never makes cached `loaded.directory` / `loaded.path` point to the wrong working directory.
+        load_path = pathlib.Path(os.path.abspath(path))
+        loaded = Manifest.load(load_path, instrumented=instrumented)
         with _lock:
             _manifests[key] = loaded
     return loaded
@@ -913,10 +916,12 @@ def _load_manifest(manifest: Any, instrumented: bool = False) -> Manifest:
 def _verify_manifest_pin(loaded: Manifest, manifest: Any, pin: "str | None") -> str:
     """Return the verified manifest digest of ``loaded``, checking ``pin`` when given.
 
-    ``pin`` may be the manifest's own digest (``Manifest.digest``) or, when ``loaded`` is the ``manifest.json``
-    of an exported plan set directory (with ``plans.json`` alongside it), the plan set's digest
-    (``PlanSet.digest``): ``plans.json`` is verified first (strict JSON, schema, and ``set_digest`` matching
-    ``pin``), and then its recorded ``manifest_digest`` is verified against ``loaded``'s actual digest.
+    ``loaded`` (``manifest.json`` and all its cubins) is already fully verified before this check. ``pin``
+    may be the manifest's own digest (``Manifest.digest``) or, when ``loaded`` is ``manifest.json`` in an
+    exported plan set directory containing ``plans.json``, the plan set's digest (``PlanSet.digest``):
+    when ``pin`` does not match ``loaded``'s verified digest directly, ``plans.json`` in that directory
+    must pass full validation (strict JSON, schema, symlink refusal, and ``set_digest == pin``) and its
+    recorded ``manifest_digest`` must equal ``loaded``'s verified digest.
     """
     actual_digest = (
         loaded._verified_digest
@@ -927,10 +932,20 @@ def _verify_manifest_pin(loaded: Manifest, manifest: Any, pin: "str | None") -> 
         return actual_digest
     from . import _plan
 
-    directory = pathlib.Path(loaded.directory)
+    if isinstance(manifest, Manifest):
+        directory = pathlib.Path(loaded.directory)
+    else:
+        mpath = pathlib.Path(os.path.abspath(manifest))
+        directory = mpath if mpath.is_dir() else mpath.parent
     plan_set_file = directory / _plan.PLAN_SET_NAME
     if loaded.path.name == MANIFEST_NAME and (plan_set_file.is_symlink() or plan_set_file.is_file()):
-        index = _plan.read_plan_set(directory)
+        try:
+            index = _plan.read_plan_set(directory)
+        except TilefishManifestError as exc:
+            raise TilefishManifestError(
+                f"the manifest in {str(directory)!r} has digest {actual_digest}, but pin= says {pin}: "
+                f"it is not the manifest that was pinned, and reading its plan set index failed ({exc})"
+            ) from exc
         if index["set_digest"] == pin:
             if actual_digest != index["manifest_digest"]:
                 raise TilefishManifestError(
@@ -946,7 +961,7 @@ def _verify_manifest_pin(loaded: Manifest, manifest: Any, pin: "str | None") -> 
             "(it was changed, or it is another export)"
         )
     raise TilefishManifestError(
-        f"the manifest in {str(loaded.directory)!r} has digest {actual_digest}, but pin= says {pin}: "
+        f"the manifest in {str(directory)!r} has digest {actual_digest}, but pin= says {pin}: "
         "it is not the manifest that was pinned (it was changed, or it is another export)"
     )
 
@@ -2120,8 +2135,10 @@ def prepare_op(
     from a manifest once, returning a reusable callable :class:`OpRunner` for low-overhead eager and CUDA graph replay.
 
     All one-time checks happen here: trust anchor validation (``pin=`` — either ``Manifest.digest`` or, for an exported
-    plan set directory containing ``plans.json``, ``PlanSet.digest``, which verifies ``plans.json`` first and then checks
-    ``manifest.json`` against its recorded ``manifest_digest`` — or ``trust_directory=True``), manifest and cubin digest
+    plan set directory containing ``plans.json``, ``PlanSet.digest``; ``manifest.json`` and all its cubins are fully
+    verified first, and when ``pin=`` does not equal ``Manifest.digest`` directly, ``plans.json`` in the same directory
+    must pass full validation with ``set_digest == pin`` and its recorded ``manifest_digest`` matching the verified
+    manifest digest — or ``trust_directory=True``), manifest and cubin digest
     verification, Triton/Gluon/CuTe IR staleness checks (under :func:`tilefish._ir.frontend_scope` so the frontend runs once per
     distinct kernel configuration), launch config validation, and CUDA module loading. The returned runner freezes the verified
     manifest/cubins (no hot-reload; call ``prepare_op`` again after re-exporting), the target CUDA ``device``, the selected
@@ -2307,8 +2324,10 @@ def run(
 
     A replay needs a trust anchor, one of ``pin`` and ``trust_directory``, and refuses to run without. ``pin`` is the
     digest of the manifest (``Manifest.digest``, what ``export`` returns, kept somewhere you trust) or, for an exported
-    plan set directory containing ``plans.json``, the plan set's digest (``PlanSet.digest``, which verifies ``plans.json``
-    first and checks ``manifest.json`` against its recorded ``manifest_digest``): a manifest with any
+    plan set directory containing ``plans.json``, the plan set's digest (``PlanSet.digest``; ``manifest.json`` and all
+    its cubins are fully verified first, and when ``pin`` does not match ``Manifest.digest`` directly, ``plans.json``
+    in the same directory must pass full validation with ``set_digest == pin`` and its recorded ``manifest_digest``
+    matching the verified manifest digest): a manifest with any
     other digest is refused, so the directory is trusted only as far as the digest you hold. ``trust_directory=True`` says
     that you trust whatever the directory holds, which is what whoever can write it makes it (the digests sit next to the
     files they describe); it is for a directory you wrote yourself a moment ago, and is not combined with ``pin``. For a
