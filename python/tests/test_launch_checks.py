@@ -671,15 +671,15 @@ def test_two_loads_of_one_cubin_with_another_launch_are_not_the_same_kernel():
 
 
 class _FakeDriver:
-    """The driver calls of unload_all, recorded: which context is current at each."""
+    """The driver calls of unload_all, recorded: which context is current at each, and the calling thread's stream-capture mode."""
 
     class CUresult:
         CUDA_SUCCESS = 0
 
-    def __init__(self, fail_sync=False):
+    def __init__(self, mode):
         self.log = []
         self.stack = []
-        self.fail_sync = fail_sync
+        self.mode = mode
 
     def cuCtxPushCurrent(self, ctx):
         self.stack.append(ctx)
@@ -689,38 +689,37 @@ class _FakeDriver:
         return (0, self.stack.pop())
 
     def cuCtxSynchronize(self):
-        self.log.append(("synchronize", self.stack[-1]))
-        return (1 if self.fail_sync else 0,)
+        pytest.fail("cuCtxSynchronize fails while any stream of the context is captured, and invalidates that capture")
 
     def cuModuleUnload(self, module):
-        self.log.append(("unload", module, self.stack[-1]))
+        self.log.append(("unload", module, self.stack[-1], self.mode[0]))
         return (0,)
 
-    def cuGetErrorString(self, err):
-        return (0, b"a stream is being captured")
 
-
-def test_unload_all_synchronizes_every_context_before_a_module_is_unloaded(monkeypatch):
-    """A kernel launched from a module may still run on any stream: the module is unloaded only after its context is synchronized, from that context."""
+def test_unload_all_unloads_each_module_from_its_context_without_waiting_for_the_device(monkeypatch):
+    """A kernel launched from a module may still run on any stream; ``cuModuleUnload`` waits for it, so the device is not synchronized (that would
+    break another thread's capture). Each module is unloaded from its own context, with the thread's capture mode ``THREAD_LOCAL``, restored after."""
     from types import SimpleNamespace
 
-    from tilefish import _cuda
+    from tilefish import _cuda, _native
 
-    drv = _FakeDriver()
+    mode = [0]
+
+    def exchange(new):
+        old, mode[0] = mode[0], new
+        return old
+
+    monkeypatch.setattr(_native, "driver_available", lambda: True)
+    monkeypatch.setattr(_native, "exchange_stream_capture_mode", exchange, raising=False)
+    monkeypatch.setattr(_native, "this_thread_is_capturing", lambda: False, raising=False)
+    drv = _FakeDriver(mode)
     monkeypatch.setattr(_cuda, "_driver", lambda: drv)
     loaded = {("a", 0): SimpleNamespace(module="mod_a", context=100), ("b", 1): SimpleNamespace(module="mod_b", context=200), ("c", 0): SimpleNamespace(module="mod_c", context=100)}
     monkeypatch.setattr(_cuda, "_loaded", dict(loaded))
+    monkeypatch.setattr(_cuda._zero, "unload_all", lambda: None)
     _cuda.unload_all()
-    assert drv.log[:2] == [("synchronize", 100), ("synchronize", 200)]
-    assert sorted(drv.log[2:]) == [("unload", "mod_a", 100), ("unload", "mod_b", 200), ("unload", "mod_c", 100)]
-    assert _cuda._loaded == {} and drv.stack == []
-
-    drv = _FakeDriver(fail_sync=True)  # a context that cannot be synchronized: nothing is unloaded, nothing forgotten
-    monkeypatch.setattr(_cuda, "_driver", lambda: drv)
-    monkeypatch.setattr(_cuda, "_loaded", dict(loaded))
-    with pytest.raises(TilefishRuntimeError, match="cuCtxSynchronize failed"):
-        _cuda.unload_all()
-    assert not [e for e in drv.log if e[0] == "unload"] and _cuda._loaded == loaded and drv.stack == []
+    assert sorted(drv.log) == [("unload", "mod_a", 100, 1), ("unload", "mod_b", 200, 1), ("unload", "mod_c", 100, 1)]
+    assert _cuda._loaded == {} and drv.stack == [] and mode[0] == 0
 
     monkeypatch.setattr(_cuda, "_driver", lambda: pytest.fail("the driver is not needed when nothing is loaded"))
     monkeypatch.setattr(_cuda, "_loaded", {})

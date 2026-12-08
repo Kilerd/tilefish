@@ -54,6 +54,8 @@ class FakeBackend(Backend):
         self.capture = False
         self.capture_ident = 1  # the id of the capture the current stream takes part in, while `capture` is set
         self.current = 7  # the current stream
+        self.external = set()  # streams torch did not make (Backend.stream_owned)
+        self.watches = []  # what watch_capture gave
         self.next = 1 << 40
         self.arenas = 0
         self.graphs = 0
@@ -76,8 +78,18 @@ class FakeBackend(Backend):
     def synchronize_stream(self, stream):
         self.log.append(("drain", stream))
 
-    def synchronize_device(self, index):
-        self.log.append(("sync_device", index))
+    def synchronize_streams(self, index, streams):
+        self.log.append(("sync_streams", index, tuple(streams)))
+
+    def drain_device(self, index):
+        self.log.append(("drain_device", index))
+
+    def stream_owned(self, index, stream):
+        return stream not in self.external
+
+    def watch_capture(self, stream):
+        self.watches.append(SimpleNamespace(alive=True, stream=stream))
+        return self.watches[-1]
 
     def capture_id(self, stream):
         return self.capture_ident if self.capture else None
@@ -549,6 +561,62 @@ def test_clear_caches_waits_for_the_last_run_on_every_arena_before_it_frees_it(m
     with pytest.raises(TilefishRuntimeError, match="cannot wait"):
         _planrun.clear_caches()
     assert r.arena_of(0) is not None  # nothing that a kernel may still use was freed
+
+
+@pytest.mark.parametrize("with_arena", [True, False])
+def test_clear_caches_refuses_while_a_capture_that_ran_a_plan_is_in_progress(monkeypatch, with_arena):
+    """A ``torch.cuda.graph`` capture that ran a plan holds the plan's binaries and the address of its arena (a plan with no arena: its binaries)
+    until it ends: while it is in progress, clear_caches raises having released nothing; once it has ended, clear_caches frees and resets."""
+    from tilefish import _cuda, _planrun
+
+    @tilefish.graph
+    def single(a: Tensor[pm.Q, pm.W, f32]) -> Tensor[pm.Q, pm.W, f32]:
+        return pm.twice(a)
+
+    be = FakeBackend()
+    monkeypatch.setattr(_planrun, "_torch_backend", [be])
+    r, _ = runner(None if with_arena else tilefish.plan(single), backend=be)
+    r.prepare(0)
+    be.capture = True
+    r.run(Weights(64).args() if with_arena else (FakeTensor((16, 128), "f32", 1 << 36),), {})
+    arena, epoch = r.arena_of(0), _planrun._epoch[0]
+    be.log.clear()
+    with pytest.raises(TilefishRuntimeError, match="capture that ran a plan or launched a module of tilefish on device 0 is still in progress"):
+        _planrun.clear_caches()
+    assert r.arena_of(0) is arena and _planrun._epoch[0] == epoch and not any(e[0] in ("synchronize", "destroy") for e in be.log)
+    assert be.watches == []  # (a stream torch made is asked by its handle)
+
+    be.capture_ident += 1  # that capture ended; the stream now captures another graph, which ran no plan
+    _planrun.clear_caches()
+    assert r.arena_of(0) is None and _planrun._epoch[0] == epoch + 1 and _cuda._open_captures == {}
+
+
+def test_clear_caches_refuses_while_the_graph_of_a_plan_captured_on_a_stream_torch_did_not_make_exists(monkeypatch):
+    """A stream torch did not make (an ``ExternalStream``) may be destroyed once its capture ends, and then its handle may name freed memory: it is
+    never asked again. The capture's graph is watched instead (once per capture): while it exists, clear_caches raises having released nothing; once
+    it is destroyed, clear_caches frees, without asking the stream."""
+    from tilefish import _cuda, _planrun
+
+    be = FakeBackend()
+    be.external.add(be.current)
+    monkeypatch.setattr(_planrun, "_torch_backend", [be])
+    r, _ = runner(None, backend=be)
+    r.prepare(0)
+    be.capture = True
+    r.run(Weights(64).args(), {})
+    r.run(Weights(64).args(), {})
+    assert [w.stream for w in be.watches] == [be.current]
+    arena = r.arena_of(0)
+    be.capture = False  # the capture ended
+    asked = []
+    monkeypatch.setattr(be, "capture_id", lambda stream: asked.append(stream))
+    with pytest.raises(TilefishRuntimeError, match="a stream torch did not make.*still exists"):
+        _planrun.clear_caches()
+    assert r.arena_of(0) is arena and asked == []
+
+    be.watches[0].alive = False  # the graph and its execs were destroyed
+    _planrun.clear_caches()
+    assert r.arena_of(0) is None and _cuda._open_captures == {} and asked == []
 
 
 def test_clear_caches_waits_for_a_run_in_progress_on_another_thread_and_a_run_after_it_rebuilds(monkeypatch):

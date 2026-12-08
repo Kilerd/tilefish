@@ -43,6 +43,12 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Phase 2: CUDA context & library queries
     m.add_function(wrap_pyfunction!(context::driver_available, m)?)?;
     m.add_function(wrap_pyfunction!(context::stream_is_capturing, m)?)?;
+    m.add_function(wrap_pyfunction!(context::exchange_stream_capture_mode, m)?)?;
+    m.add_function(wrap_pyfunction!(context::this_thread_is_capturing, m)?)?;
+    m.add_function(wrap_pyfunction!(context::bind_primary_context, m)?)?;
+    m.add_function(wrap_pyfunction!(context::synchronize_streams, m)?)?;
+    m.add_function(wrap_pyfunction!(context::drain_device, m)?)?;
+    m.add_function(wrap_pyfunction!(context::watch_graph, m)?)?;
     m.add_function(wrap_pyfunction!(context::device_info, m)?)?;
     m.add_function(wrap_pyfunction!(context::cublaslt_version, m)?)?;
     m.add_function(wrap_pyfunction!(context::cudnn_version, m)?)?;
@@ -52,6 +58,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Phase 1 + Phase 2 classes
     m.add_class::<context::NativeContext>()?;
     m.add_class::<context::NativeCudnnHandle>()?;
+    m.add_class::<context::NativeCublasLtHandle>()?;
+    m.add_class::<context::NativeGraphWatch>()?;
     m.add_class::<context::NativeZeroKernels>()?;
     m.add_class::<context::NativeGreenContext>()?;
     m.add_class::<manifest::NativeManifest>()?;
