@@ -201,3 +201,89 @@ def test_failed_first_call_does_not_bind_stream_ordered_arena():
     r(*w.args())
     assert arena.bound_stream == 202
     assert arena.bound_thread == threading.get_ident()
+
+
+def test_prepare_and_plan_runner_name_isolates_arenas_and_errors_hint_name_and_clear_caches(monkeypatch):
+    be = FakeBackend()
+    plan = tilefish.plan(pm.block)
+
+    # Invalid name= is refused on PlanRunner and prepare().
+    for bad in ("", 123, b"x", True):
+        with pytest.raises(TilefishRuntimeError, match="name= of an arena is a non-empty string"):
+            _planrun.PlanRunner(plan, FakeProvider(), be, ordering="stream", name=bad)  # type: ignore[arg-type]
+        with pytest.raises(TilefishRuntimeError, match="name= of an arena is a non-empty string"):
+            runtime.prepare(pm.block, ordering="stream", name=bad)  # type: ignore[arg-type]
+
+    # Passing both arena= and name= to PlanRunner is refused.
+    with pytest.raises(TilefishRuntimeError, match="cannot take both arena= and name="):
+        _planrun.PlanRunner(plan, FakeProvider(), be, arena=("k", _planrun._plan.carried_layout([plan._doc])), name="x")
+
+    # Separate names allocate independent stream-ordered arenas with independent stream bindings.
+    r_default = _planrun.PlanRunner(plan, FakeProvider(), be, ordering="stream")
+    r_lane_a = _planrun.PlanRunner(plan, FakeProvider(), be, ordering="stream", name="lane_a")
+    r_lane_a2 = _planrun.PlanRunner(plan, FakeProvider(), be, ordering="stream", name="lane_a")
+    r_lane_b = _planrun.PlanRunner(plan, FakeProvider(), be, ordering="stream", name="lane_b")
+    assert r_default.name is None and r_lane_a.name == "lane_a" and r_lane_b.name == "lane_b"
+    assert r_lane_a._arena_key == r_lane_a2._arena_key
+    assert len({r_default._arena_key, r_lane_a._arena_key, r_lane_b._arena_key}) == 3
+
+    for r in (r_default, r_lane_a, r_lane_b):
+        r.prepare(0)
+    assert r_lane_a.arena_of(0) is r_lane_a2.arena_of(0)
+    assert len({id(r.arena_of(0)) for r in (r_default, r_lane_a, r_lane_b)}) == 3
+
+    w = Weights(64)
+    be.current = 0
+    r_default(*w.args())
+    # Calling unnamed runner on a different stream fails with hints for name= and clear_caches().
+    be.current = 44
+    with pytest.raises(TilefishRuntimeError, match=r"prepare\(\.\.\., name=\.\.\.\).*clear_caches\(\)"):
+        r_default(*w.args())
+    # Named runner on stream 44 succeeds independently; another named runner on stream 55 succeeds too.
+    r_lane_a(*w.args())
+    be.current = 55
+    r_lane_b(*w.args())
+    assert r_default.arena_of(0).bound_stream == 0
+    assert r_lane_a.arena_of(0).bound_stream == 44
+    assert r_lane_b.arena_of(0).bound_stream == 55
+
+    # Thread-mismatch error also hints name= and clear_caches().
+    caught = []
+
+    def other():
+        try:
+            be.current = 44
+            r_lane_a(*w.args())
+        except BaseException as exc:  # noqa: BLE001
+            caught.append(exc)
+
+    t = threading.Thread(target=other)
+    t.start()
+    t.join()
+    assert len(caught) == 1 and isinstance(caught[0], TilefishRuntimeError)
+    assert "prepare(..., name=...)" in str(caught[0]) and "clear_caches()" in str(caught[0])
+
+    # name= is also allowed for ordering="event" (same rule as share_arena) and isolated from ordering="stream".
+    r_ev_default = _planrun.PlanRunner(plan, FakeProvider(), be, ordering="event")
+    r_ev_a = _planrun.PlanRunner(plan, FakeProvider(), be, ordering="event", name="lane_a")
+    r_ev_b = _planrun.PlanRunner(plan, FakeProvider(), be, ordering="event", name="lane_b")
+    for r in (r_ev_default, r_ev_a, r_ev_b):
+        r.prepare(0)
+    assert r_ev_default._arena_key == plan.layout_key
+    assert len({r_ev_default._arena_key, r_ev_a._arena_key, r_ev_b._arena_key, r_lane_a._arena_key}) == 4
+    assert len({id(r.arena_of(0)) for r in (r_ev_default, r_ev_a, r_ev_b, r_lane_a)}) == 4
+    assert r_ev_a.arena_of(0).event is not None and r_ev_b.arena_of(0).event is not None
+    assert r_ev_a.arena_of(0).event is not r_ev_b.arena_of(0).event
+
+    # Verify runtime.prepare(..., name=...) threads name= through to PlanRunner (with stubbed torch/runner).
+    stub_base = _planrun.PlanRunner(plan, FakeProvider(), be)
+    monkeypatch.setattr(_planrun, "_jit_runner", lambda *a, **kw: stub_base)
+    monkeypatch.setattr(runtime, "_torch", lambda: type("_T", (), {"cuda": type("_C", (), {"current_device": staticmethod(lambda: 0)})})())
+    p_def = runtime.prepare(pm.block, ordering="event")
+    assert p_def is stub_base  # default ordering="event", name=None returns cached base unchanged
+    p_ev_named = runtime.prepare(pm.block, ordering="event", name="ev_prep")
+    p_st_named = runtime.prepare(pm.block, ordering="stream", name="st_prep")
+    assert p_ev_named.name == "ev_prep" and p_ev_named.ordering == "event"
+    assert p_st_named.name == "st_prep" and p_st_named.ordering == "stream"
+    assert p_ev_named.arena_of(0) is not stub_base.arena_of(0)
+    assert p_st_named.arena_of(0) is not p_ev_named.arena_of(0)

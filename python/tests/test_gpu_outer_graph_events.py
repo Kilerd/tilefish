@@ -513,3 +513,67 @@ def test_stream_ordering_cross_plan_and_torch_pdl_edges(tmp_path):
         ("KERNEL", "EVENT_RECORD", def_port, def_port, def_type),
         ("EVENT_RECORD", "KERNEL", def_port, def_port, def_type),
     ]
+
+
+def test_prepare_named_arena_allows_second_stream_without_clear_caches(exported_block, weights):
+    """`prepare(..., ordering='stream', name=...)` creates an independent stream-ordered arena so a
+    graph already bound on the default stream can run and capture on another stream; the unnamed
+    runner's stream-mismatch error hints at `name=` and `clear_caches()`. `name=` also works with
+    `ordering='event'`."""
+    directory, p = exported_block
+    m = 64
+    w_tuple = tuple(weights[k] for k in pm.WEIGHT_NAMES)
+    x = pm.activations(m, seed=91)
+    n_t = torch.tensor(19, dtype=torch.int32, device="cuda")
+    ref = tilefish.run(pm.block, x, n_t, *w_tuple, mode="jit")
+    torch.cuda.synchronize()
+
+    runtime.clear_caches()
+
+    # 1. Bind the default unnamed ordering="stream" arena on the default stream.
+    r_default = runtime.prepare(pm.block, mode="replay", plan=directory, pin=p.digest, ordering="stream")
+    out_def = torch.empty_like(ref)
+    r_default(x, n_t, *w_tuple, outputs=out_def)
+    torch.cuda.synchronize()
+    assert same_bytes(out_def, ref)
+
+    # 2. Using the unnamed arena on another stream fails with actionable hints (name= and clear_caches()).
+    s_other = torch.cuda.Stream()
+    out_fail = torch.empty_like(ref)
+    with torch.cuda.stream(s_other):
+        with pytest.raises(TilefishRuntimeError, match=r"prepare\(\.\.\., name=\.\.\.\).*clear_caches\(\)"):
+            r_default(x, n_t, *w_tuple, outputs=out_fail)
+
+    # 3. Passing name= creates a distinct ordering="stream" arena that runs and captures cleanly on s_other.
+    r_named = runtime.prepare(pm.block, mode="replay", plan=directory, pin=p.digest, ordering="stream", name="graph_stream")
+    assert r_named.name == "graph_stream"
+    assert r_named.arena_of(0) is not r_default.arena_of(0)
+    out_named = torch.empty_like(ref)
+    with torch.cuda.stream(s_other):
+        r_named(x, n_t, *w_tuple, outputs=out_named)
+    s_other.synchronize()
+    assert same_bytes(out_named, ref)
+
+    g = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(g, stream=s_other):
+        r_named(x, n_t, *w_tuple, outputs=out_named)
+    counts = graph_node_counts(g)
+    assert counts.get("WAIT_EVENT", 0) == 0 and counts.get("EVENT_RECORD", 0) == 0
+    out_named.zero_()
+    with torch.cuda.stream(s_other):
+        g.replay()
+    s_other.synchronize()
+    assert same_bytes(out_named, ref)
+    del g
+
+    # 4. Same name reuses the same arena; ordering="event" also accepts name= and isolates from unnamed/stream.
+    r_named_again = runtime.prepare(pm.block, mode="replay", plan=directory, pin=p.digest, ordering="stream", name="graph_stream")
+    assert r_named_again.arena_of(0) is r_named.arena_of(0)
+    r_ev_def = runtime.prepare(pm.block, mode="replay", plan=directory, pin=p.digest, ordering="event")
+    r_ev_named = runtime.prepare(pm.block, mode="replay", plan=directory, pin=p.digest, ordering="event", name="graph_stream")
+    assert r_ev_named.arena_of(0) is not r_ev_def.arena_of(0)
+    assert r_ev_named.arena_of(0) is not r_named.arena_of(0)
+    out_ev = torch.empty_like(ref)
+    r_ev_named(x, n_t, *w_tuple, outputs=out_ev)
+    torch.cuda.synchronize()
+    assert same_bytes(out_ev, ref)

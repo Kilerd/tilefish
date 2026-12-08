@@ -2224,8 +2224,9 @@ def prepare_op(
 def prepare(op: GraphOp, **options: Any) -> Any:
     """Do ahead of time what a run of a graph's plan does for itself the first time (allocate its arena, build or load every binary, create the cuBLASLt
     handle), none of which can happen while a CUDA graph is being captured, and return the reusable callable :class:`~tilefish._planrun.PlanRunner`.
-    ``runner = prepare(graph, mode="jit" | "replay", plan=..., pin=..., device=..., buckets=..., ordering="event" | "stream")``, then call
-    ``runner(*args, outputs=...)``; see :func:`tilefish._planrun.prepare`."""
+    ``runner = prepare(graph, mode="jit" | "replay", plan=..., pin=..., device=..., buckets=..., ordering="event" | "stream", name=None)``, then call
+    ``runner(*args, outputs=...)``. ``name=`` (optional non-empty string) gives the plan a separate named arena (same semantics as :func:`share_arena`,
+    allowed for both ``ordering="event"`` and ``ordering="stream"``); see :func:`tilefish._planrun.prepare`."""
     from ._planrun import prepare as _prepare_plan
 
     return _prepare_plan(op, **options)
