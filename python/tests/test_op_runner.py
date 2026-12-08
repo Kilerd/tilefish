@@ -593,7 +593,187 @@ def test_op_runner_enforces_sm_partition_and_allocates_on_stream_cpu():
         runner(x, stream=-1)
     with pytest.raises(TilefishRuntimeError, match="CUDA stream or raw stream handle"):
         runner(x, stream="bad")
+    with pytest.raises(TilefishRuntimeError, match="CUDA stream or raw stream handle"):
+        runner(x, stream=True)
     assert len(launches) == n_before
+
+
+def test_op_runner_raw_stream_lazy_and_cached_cpu(monkeypatch):
+    """Raw int stream handles skip ExternalStream construction when outputs= is given (no scratch),
+    skip stream switching when stream matches current_stream, cache non-owning wrappers (bounded),
+    and preserve scratch capture behavior."""
+    import contextlib
+
+    from tilefish import _native_runtime
+
+    spec = compile_specs(scale)[0]
+    built = fake_build(spec)
+    target = runtime._target(scale)
+    extern = target.launch_extern()
+
+    launches: list[int] = []
+    alloc_streams: list[int] = []
+    ext_created: list[int] = []
+    default_created: list[int] = []
+    active_streams: list[int] = [0]
+    fast_switches: list[tuple[int, int, int]] = []
+    cur_device = [0]
+
+    class _FakeNK:
+        tensor_names = ["x", "y"]
+
+        def launch(self, stream_ptr, tensors, given_dict):
+            launches.append(stream_ptr)
+
+    class _FakeStream:
+        def __init__(self, ptr: int, device_index: int = 0) -> None:
+            self.cuda_stream = ptr
+            self.stream_id = ptr
+            self.device_index = device_index
+            self.device_type = 1
+            self.device = SimpleNamespace(type="cuda", index=device_index)
+
+    class _FakeExternalStream(_FakeStream):
+        def __init__(self, ptr: int, device=None) -> None:
+            ext_created.append(ptr)
+            super().__init__(ptr, device_index=getattr(device, "index", 0))
+
+    class _FakeC:
+        @staticmethod
+        def _cuda_getCurrentRawStream(idx):
+            return active_streams[-1]
+
+        @staticmethod
+        def _cuda_getCurrentStream(idx):
+            return (active_streams[-1], idx, 1)
+
+        @staticmethod
+        def _cuda_setStream(stream_id, device_index, device_type):
+            fast_switches.append((stream_id, device_index, device_type))
+            active_streams[-1] = stream_id
+
+        @staticmethod
+        def _cuda_getDevice():
+            return cur_device[0]
+
+    class _FakeCudaMod:
+        Stream = _FakeStream
+        ExternalStream = _FakeExternalStream
+
+        @staticmethod
+        def current_stream(idx=0):
+            return _FakeStream(active_streams[-1], idx)
+
+        @staticmethod
+        def default_stream(idx=0):
+            default_created.append(idx)
+            return _FakeStream(0, idx)
+
+        @staticmethod
+        @contextlib.contextmanager
+        def stream(s):
+            active_streams.append(int(s.cuda_stream))
+            try:
+                yield
+            finally:
+                active_streams.pop()
+
+    class _FakeTorch:
+        bfloat16 = "torch.bfloat16"
+        uint8 = "torch.uint8"
+        cuda = _FakeCudaMod
+        _C = _FakeC
+
+        @staticmethod
+        def device(kind, idx):
+            return SimpleNamespace(type=kind, index=idx)
+
+        @staticmethod
+        def empty(shape, *, dtype, device):
+            alloc_streams.append(active_streams[-1])
+            return _FakeCudaTensor(shape, dtype=dtype, device_index=device.index)
+
+    runner = runtime.OpRunner(
+        target=target,
+        extern=extern,
+        manifest_digest="a" * 64,
+        arch="sm_120",
+        device_index=0,
+        torch_mod=_FakeTorch,
+        entries=[(spec, built, _FakeNK())],
+    )
+    x = _FakeCudaTensor((64,), dtype="torch.bfloat16", storage_nbytes=128)
+    y = _FakeCudaTensor((64,), dtype="torch.bfloat16", storage_nbytes=128)
+
+    # 1. Pre-allocated outputs + raw int handle: 0 ExternalStream created, 0 stream switches.
+    for _ in range(5):
+        runner(x, outputs=y, stream=0xBEEF)
+    assert ext_created == [] and default_created == [] and fast_switches == []
+    assert launches == [0xBEEF] * 5
+
+    # 2. Auto-allocated outputs when raw int handle equals current stream (0): 0 ExternalStream, 0 switches.
+    runner(x, stream=0)
+    assert ext_created == [] and default_created == [] and fast_switches == []
+    assert alloc_streams == [0] and launches[-1] == 0
+
+    # 3. Auto-allocated outputs on non-current raw int handle: ExternalStream constructed once, cached on repeats.
+    for _ in range(4):
+        runner(x, stream=0xCAFE)
+    assert ext_created == [0xCAFE]
+    assert alloc_streams[-4:] == [0xCAFE] * 4
+    assert active_streams == [0]  # previous stream restored every time
+    assert len(fast_switches) == 8  # enter + restore per call
+
+    # 4. Stream is restored even if output allocation raises.
+    with pytest.raises(TilefishTypeError):
+        runner(42, stream=0xCAFE)
+    assert active_streams == [0]
+
+    # 5. Cross-device fallback uses torch.cuda.stream context manager without calling _cuda_setStream.
+    sw_before = len(fast_switches)
+    cur_device[0] = 1
+    runner(x, stream=0xCAFE)
+    assert len(fast_switches) == sw_before
+    assert alloc_streams[-1] == 0xCAFE and active_streams == [0]
+    cur_device[0] = 0
+
+    # 6. Bounded cache evicts oldest entries past _MAX_EXT_STREAM_CACHE.
+    for h in range(0x1000, 0x1000 + runtime._MAX_EXT_STREAM_CACHE + 20):
+        runner(x, stream=h)
+    assert len(runner._ext_streams) == runtime._MAX_EXT_STREAM_CACHE
+
+    # 7. Kernel with scratch lazily resolves and caches ExternalStream for _workspace_tensor.
+    scratch_seen: list[int] = []
+
+    class _FakeScratchNK:
+        tensor_names = ["x", "y", "global_scratch"]
+
+        def launch(self, stream_ptr, tensors, given_dict):
+            launches.append(stream_ptr)
+
+    monkeypatch.setattr(_native_runtime, "_scratch_bytes_for_kernel", lambda *a, **kw: 256)
+
+    def _fake_ws(torch_mod, dev_idx, kind, nbytes, *, launch_stream=None):
+        scratch_seen.append(int(launch_stream.cuda_stream) if launch_stream is not None else -1)
+        return _FakeCudaTensor((nbytes,), dtype="torch.uint8", device_index=dev_idx)
+
+    monkeypatch.setattr(_native_runtime, "_workspace_tensor", _fake_ws)
+    ext_created.clear()
+    srunner = runtime.OpRunner(
+        target=target,
+        extern=extern,
+        manifest_digest="a" * 64,
+        arch="sm_120",
+        device_index=0,
+        torch_mod=_FakeTorch,
+        entries=[(spec, built, _FakeScratchNK())],
+    )
+    for _ in range(3):
+        srunner(x, outputs=y, stream=0xD00D)
+    assert ext_created == [0xD00D]
+    assert scratch_seen == [0xD00D, 0xD00D, 0xD00D]
+    srunner(x, outputs=y)
+    assert scratch_seen[-1] == -1  # stream=None still passes launch_stream=None
 
 
 def test_workspace_tensor_caches_per_stream_and_per_thread_for_ptds():

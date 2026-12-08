@@ -1682,3 +1682,104 @@ def test_prepare_op_and_run_accept_plan_set_digest_gpu(tmp_path):
     runtime.clear_caches()
     with pytest.raises(TilefishManifestError):
         runtime.prepare_op(kp6.scale_add, manifest=ps_dir, pin=ps.digest)
+
+
+def test_op_runner_raw_stream_lazy_cached_and_handle_reuse_gpu(tmp_path, monkeypatch):
+    """Raw int stream handles avoid ExternalStream construction when outputs= is given (no scratch),
+    cache non-owning wrappers on allocation/scratch paths, and remain clean across stream destruction
+    and raw handle reuse (including CUDA graph capture)."""
+    from cuda.bindings import driver as drv
+    from tilefish import _cuda, _native_runtime
+
+    m_dir = tmp_path / "manifest_raw_stream"
+    m = runtime.export([k_add_scale, lk.desc_scale], m_dir)
+    runner = runtime.prepare_op(k_add_scale, manifest=m_dir, pin=m.digest)
+    srunner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+
+    x = torch.randn((256,), dtype=torch.float32, device="cuda")
+    y = torch.randn((256,), dtype=torch.float32, device="cuda")
+    out = torch.empty_like(x)
+    ref = (x + y) * 2.0
+
+    orig_ext = torch.cuda.ExternalStream
+    ext_calls: list[int] = []
+
+    def _counting_ext(ptr, *a, **kw):
+        ext_calls.append(int(ptr))
+        return orig_ext(ptr, *a, **kw)
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", _counting_ext)
+
+    s = torch.cuda.Stream()
+    raw = int(s.cuda_stream)
+
+    # 1. Pre-allocated outputs + raw int handle: zero ExternalStream allocations.
+    for _ in range(5):
+        runner(x, y, outputs=out, stream=raw)
+    s.synchronize()
+    assert torch.equal(out, ref)
+    assert ext_calls == []
+
+    # 2. Auto-allocated outputs on current stream (same raw handle): zero ExternalStream allocations.
+    with torch.cuda.stream(s):
+        out_same = runner(x, y, stream=raw)
+    s.synchronize()
+    assert torch.equal(out_same, ref)
+    assert ext_calls == []
+
+    # 3. Auto-allocated outputs on non-current raw handle: ExternalStream constructed once and cached.
+    prev_stream = int(torch.cuda.current_stream().cuda_stream)
+    for _ in range(5):
+        out_other = runner(x, y, stream=raw)
+    s.synchronize()
+    assert torch.equal(out_other, ref)
+    assert int(torch.cuda.current_stream().cuda_stream) == prev_stream
+    assert ext_calls == [raw]
+
+    # 4. Scratch kernel with raw int handle: ExternalStream constructed once and cached.
+    xs = torch.randn((64, 64), dtype=torch.float32, device="cuda")
+    ys = torch.empty_like(xs)
+    ext_calls.clear()
+    for _ in range(4):
+        srunner(xs, outputs=ys, stream=raw)
+    s.synchronize()
+    assert torch.equal(ys, xs * 2.0)
+    assert ext_calls == [raw]
+
+    # 5. Stream destruction and raw handle reuse (eager + CUDA graph capture) leave no stale state.
+    monkeypatch.setattr(torch.cuda, "ExternalStream", orig_ext)
+    seen_ptrs: set[int] = set()
+    reused_ptr: int | None = None
+    for _ in range(64):
+        err_s, raw_h = drv.cuStreamCreate(int(drv.CUstream_flags.CU_STREAM_NON_BLOCKING))
+        assert err_s == drv.CUresult.CUDA_SUCCESS
+        ptr = int(raw_h)
+        try:
+            out_a = runner(x, y, stream=ptr)
+            srunner(xs, outputs=ys, stream=ptr)
+            _cuda._check(drv.cuStreamSynchronize(raw_h), "cuStreamSynchronize")
+            assert torch.equal(out_a, ref)
+            assert torch.equal(ys, xs * 2.0)
+            if ptr in seen_ptrs and reused_ptr is None:
+                reused_ptr = ptr
+                # Verify capture on a reused raw handle still bypasses eager workspace cache.
+                ext_reused = torch.cuda.ExternalStream(ptr)
+                ys.fill_(float("nan"))
+                g = torch.cuda.CUDAGraph()
+                try:
+                    with torch.cuda.graph(g, stream=ext_reused):
+                        srunner(xs, outputs=ys, stream=ptr)
+                    ys.fill_(float("nan"))
+                    g.replay()
+                    _cuda._check(drv.cuStreamSynchronize(raw_h), "cuStreamSynchronize")
+                    assert torch.equal(ys, xs * 2.0)
+                finally:
+                    g.reset()
+                break
+            seen_ptrs.add(ptr)
+        finally:
+            _cuda._check(drv.cuStreamDestroy(raw_h), "cuStreamDestroy")
+    # Ensure cached non-owning wrappers never keep destroyed streams alive and cache stays bounded.
+    assert len(runner._ext_streams) <= runtime._MAX_EXT_STREAM_CACHE
+    assert len(srunner._ext_streams) <= runtime._MAX_EXT_STREAM_CACHE
+    _native_runtime.clear_caches()

@@ -1550,6 +1550,18 @@ def bind_weights(op: GraphOp, weights: Any, **options: Any) -> Any:
     return _bind_weights(op, weights, **options)
 
 
+_MAX_EXT_STREAM_CACHE = 64
+
+
+def _stream_triple(stream_obj: Any) -> "tuple[int, int, int] | None":
+    sid = getattr(stream_obj, "stream_id", None)
+    didx = getattr(stream_obj, "device_index", None)
+    dtype = getattr(stream_obj, "device_type", None)
+    if type(sid) is int and type(didx) is int and type(dtype) is int:
+        return (sid, didx, dtype)
+    return None
+
+
 class OpRunner:
     """Prepared, reusable single-operator replay handle returned by :func:`prepare_op`.
 
@@ -1589,7 +1601,20 @@ class OpRunner:
         self._cuda_mod = cuda_mod
         self._torch = torch_mod
         self._torch_device = torch_mod.device("cuda", device_index)
-        self._get_raw_stream = getattr(getattr(torch_mod, "_C", None), "_cuda_getCurrentRawStream", None)
+        torch_c = getattr(torch_mod, "_C", None)
+        self._get_raw_stream = getattr(torch_c, "_cuda_getCurrentRawStream", None)
+        self._get_cur_stream = getattr(torch_c, "_cuda_getCurrentStream", None)
+        self._set_stream = getattr(torch_c, "_cuda_setStream", None)
+        self._get_cur_device = getattr(torch_c, "_cuda_getDevice", None)
+        self._can_fast_switch = (
+            self._get_cur_stream is not None and self._set_stream is not None and self._get_cur_device is not None
+        )
+        dev_count_fn = getattr(getattr(torch_mod, "cuda", None), "device_count", None)
+        self._single_device = bool(dev_count_fn is not None and int(dev_count_fn()) == 1 and device_index == 0)
+        self._stream_cls = getattr(getattr(torch_mod, "cuda", None), "Stream", None)
+        self._default_stream_entry: "tuple[Any, tuple[int, int, int] | None] | None" = None
+        self._ext_streams: "dict[int, tuple[Any, tuple[int, int, int] | None]]" = {}
+        self._ext_stream_lock = threading.Lock()
         self._entries = tuple(entries)
         self._specs = tuple(spec for spec, _, _ in entries)
         self._buckets = tuple(dict(spec.buckets) for spec, _, _ in entries)
@@ -1746,18 +1771,37 @@ class OpRunner:
         part = "" if self._sm_partition is None else f" sm_partition={self._sm_partition}"
         return f"<OpRunner {self._name!r} arch={self._arch} device={self._device_index} buckets={len(self._entries)}{part}>"
 
+    def _get_stream_entry(self, stream_ptr: int) -> "tuple[Any, tuple[int, int, int] | None]":
+        if stream_ptr == 0:
+            entry = self._default_stream_entry
+            if entry is None:
+                obj = self._torch.cuda.default_stream(self._device_index)
+                entry = (obj, _stream_triple(obj))
+                self._default_stream_entry = entry
+            return entry
+        entry = self._ext_streams.get(stream_ptr)
+        if entry is not None:
+            return entry
+        # Non-owning ExternalStream wraps only (device, handle) with no mutable state or stream lifetime ownership.
+        obj = self._torch.cuda.ExternalStream(stream_ptr, device=self._torch_device)
+        entry = (obj, _stream_triple(obj))
+        with self._ext_stream_lock:
+            existing = self._ext_streams.get(stream_ptr)
+            if existing is not None:
+                return existing
+            if len(self._ext_streams) >= _MAX_EXT_STREAM_CACHE:
+                try:
+                    self._ext_streams.pop(next(iter(self._ext_streams)), None)
+                except (StopIteration, RuntimeError):
+                    pass
+            self._ext_streams[stream_ptr] = entry
+        return entry
+
     def _resolve_stream(self, stream: Any) -> "tuple[int, Any]":
-        torch = self._torch
         if isinstance(stream, int) and not isinstance(stream, bool):
             if stream < 0:
                 raise TilefishRuntimeError(f"stream= raw stream handle must be non-negative, got {stream!r}")
-            stream_ptr = stream
-            stream_obj = (
-                torch.cuda.default_stream(self._device_index)
-                if stream_ptr == 0
-                else torch.cuda.ExternalStream(stream_ptr, device=self._torch_device)
-            )
-            return stream_ptr, stream_obj
+            return stream, None
         if hasattr(stream, "cuda_stream"):
             sdev = getattr(stream, "device", None)
             if sdev is not None:
@@ -1767,17 +1811,38 @@ class OpRunner:
                         f"stream= belongs to CUDA device {sidx}, but this OpRunner is bound to device {self._device_index}"
                     )
             stream_ptr = int(stream.cuda_stream)
-            stream_cls = getattr(torch.cuda, "Stream", None)
-            if stream_cls is not None and isinstance(stream, stream_cls):
-                stream_obj = stream
-            else:
-                stream_obj = (
-                    torch.cuda.default_stream(self._device_index)
-                    if stream_ptr == 0
-                    else torch.cuda.ExternalStream(stream_ptr, device=self._torch_device)
-                )
+            if stream_ptr < 0:
+                raise TilefishRuntimeError(f"stream= raw stream handle must be non-negative, got {stream!r}")
+            stream_obj = stream if (self._stream_cls is not None and isinstance(stream, self._stream_cls)) else None
             return stream_ptr, stream_obj
         raise TilefishRuntimeError(f"stream= must be a CUDA stream or raw stream handle, got {stream!r}")
+
+    def _alloc_outputs_on_stream(
+        self,
+        in_tensors: "tuple[Any, ...]",
+        stream_ptr: int,
+        target_stream: Any,
+    ) -> "tuple[Any, ...]":
+        if self._get_raw_stream is None and stream_ptr == int(self._torch.cuda.current_stream(self._device_index).cuda_stream):
+            return self._alloc_outputs(in_tensors)
+        if target_stream is not None:
+            stream_obj = target_stream
+            triple = _stream_triple(target_stream) if self._can_fast_switch else None
+        else:
+            entry = self._ext_streams.get(stream_ptr) if stream_ptr != 0 else self._default_stream_entry
+            if entry is None:
+                entry = self._get_stream_entry(stream_ptr)
+            stream_obj, triple = entry
+        if triple is not None and self._can_fast_switch and (self._single_device or self._get_cur_device() == self._device_index):
+            set_stream = self._set_stream
+            prev = self._get_cur_stream(self._device_index)
+            set_stream(triple[0], triple[1], triple[2])
+            try:
+                return self._alloc_outputs(in_tensors)
+            finally:
+                set_stream(prev[0], prev[1], prev[2])
+        with self._torch.cuda.stream(stream_obj):
+            return self._alloc_outputs(in_tensors)
 
     def _bind_args(self, args: "tuple[Any, ...]", kwargs: "dict[str, Any]") -> "tuple[tuple[Any, ...], dict[str, int] | None, dict[str, Any]]":
         try:
@@ -1839,6 +1904,7 @@ class OpRunner:
         out_tensors: "tuple[Any, ...]",
         nk: Any,
         target_stream: Any = None,
+        stream_ptr: "int | None" = None,
     ) -> "tuple[Any, ...]":
         if self._direct_concat:
             return (*in_tensors, *out_tensors)
@@ -1854,8 +1920,14 @@ class OpRunner:
         dims = bind_outputs(self._name, self._extern_sig, {k: infos[k] for k in self._result_names}, dims)
         grid = eval_grid(spec, _grid_of(self._extern, spec), dims)
         need = _native_runtime._scratch_bytes_for_kernel(self._torch, built, grid, self._device_index)
+        launch_stream = target_stream
+        if launch_stream is None and stream_ptr is not None:
+            entry = self._ext_streams.get(stream_ptr) if stream_ptr != 0 else self._default_stream_entry
+            if entry is None:
+                entry = self._get_stream_entry(stream_ptr)
+            launch_stream = entry[0]
         scratch = _native_runtime._workspace_tensor(
-            self._torch, self._device_index, "kernel_scratch", need, launch_stream=target_stream
+            self._torch, self._device_index, "kernel_scratch", need, launch_stream=launch_stream
         )
         return tuple(
             in_tensors[idx] if src == 0 else (out_tensors[idx] if src == 1 else scratch)
@@ -1896,7 +1968,11 @@ class OpRunner:
     def __call__(self, *args: Any, outputs: Any = None, stream: Any = None, **kwargs: Any) -> Any:
         """Launch the prepared kernel on ``stream`` (default: the current CUDA stream of the bound device).
 
-        When ``outputs=None``, output tensors are allocated on ``stream`` so PyTorch's caching allocator tracks
+        ``stream`` accepts ``None`` (current stream), a ``torch.cuda.Stream`` / ``ExternalStream``, any object
+        with a ``.cuda_stream`` attribute, or a non-negative raw CUDA stream handle ``int``. Raw handles avoid
+        constructing a stream wrapper when no output or scratch allocation needs one, and otherwise reuse a
+        bounded per-runner cache of non-owning ``ExternalStream`` handles keyed by stream handle on the bound
+        device. When ``outputs=None``, output tensors are allocated on ``stream`` so PyTorch's caching allocator tracks
         their lifetime on the launching stream. Shared kernel scratch buffers are cached per device and per stream;
         concurrent multi-threaded use of the per-thread default stream ``0x2`` is unsafe (PyTorch's caching
         allocator treats every thread's ``0x2`` as one stream — use an explicit ``torch.cuda.Stream()`` per
@@ -1919,12 +1995,20 @@ class OpRunner:
 
         if stream is None:
             if self._get_raw_stream is not None:
-                stream_ptr = int(self._get_raw_stream(self._device_index))
+                stream_ptr = self._get_raw_stream(self._device_index)
             else:
                 stream_ptr = int(self._torch.cuda.current_stream(self._device_index).cuda_stream)
             target_stream = None
+            explicit_stream = False
+        elif type(stream) is int:
+            if stream < 0:
+                raise TilefishRuntimeError(f"stream= raw stream handle must be non-negative, got {stream!r}")
+            stream_ptr = stream
+            target_stream = None
+            explicit_stream = True
         else:
             stream_ptr, target_stream = self._resolve_stream(stream)
+            explicit_stream = True
 
         explicit_consts: "dict[str, Any] | None" = None
         if self._fast_pos_inputs and not kwargs and len(args) == self._n_in:
@@ -1964,11 +2048,12 @@ class OpRunner:
                 out_tensors = tuple(outputs)
         elif self._n_out == 0:
             out_tensors = ()
-        elif target_stream is not None:
-            with self._torch.cuda.stream(target_stream):
-                out_tensors = self._alloc_outputs(in_tensors)
-        else:
+        elif not explicit_stream:
             out_tensors = self._alloc_outputs(in_tensors)
+        elif self._get_raw_stream is not None and stream_ptr == self._get_raw_stream(self._device_index):
+            out_tensors = self._alloc_outputs(in_tensors)
+        else:
+            out_tensors = self._alloc_outputs_on_stream(in_tensors, stream_ptr, target_stream)
 
         # Select bucket NativeKernel.
         if self._single_nk is not None:
@@ -2005,7 +2090,13 @@ class OpRunner:
         if self._direct_concat:
             tensors: "tuple[Any, ...]" = (*in_tensors, *out_tensors)
         else:
-            tensors = self._assemble_tensors(in_tensors, out_tensors, nk, target_stream=target_stream)
+            tensors = self._assemble_tensors(
+                in_tensors,
+                out_tensors,
+                nk,
+                target_stream=target_stream,
+                stream_ptr=stream_ptr if explicit_stream else None,
+            )
 
         nk.launch(stream_ptr, tensors, given_dict)
 
