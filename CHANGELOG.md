@@ -5,6 +5,14 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
+## tilefish 0.0.25 (2026-12-08)
+
+Unified PyPI and crates.io bug-fix release (`0.0.25`), verified on **NVIDIA GeForce RTX 5090 (`sm_120`)** and **NVIDIA B300 (`sm_103`)**. Manifest schema 3, plan schema 1 (`tilefish.plan.v1`), and lock schema (`tilefish.lock.v3`, `COMPILER_RECIPE = 2`) are unchanged; specs, manifests, plan documents, digests, and lock files are byte-identical to 0.0.24.
+
+### Fixes
+
+- **Retain embedded zeroing kernel module until `clear_caches()`**: fixes a regression introduced in 0.0.24 (#40) where small plan memset steps (`<= 1 MiB`) executed through the embedded PTX zeroing kernel could have their underlying CUDA library unloaded as soon as a `PlanRunner` (for example from `tilefish.runtime.prepare(..., ordering="stream")`), a `SharedArena` (`tilefish.runtime.share_arena(...)`), or a replaced `trust_directory=True` runner was garbage-collected. Replaying an already-captured `torch.cuda.graph` afterward segfaulted (`SIGSEGV`). The Python runtime now retains the loaded zeroing kernel module per device alongside normal kernels until `tilefish.runtime.clear_caches()`, which synchronizes affected devices before unloading the module cleanly. Rust host (`crates/tilefish`) weak-cache semantics and `GreenContext::try_destroy` behavior are unchanged.
+
 ## tilefish 0.0.24 (2026-12-08)
 
 Unified PyPI and crates.io release (`0.0.24`), verified on **NVIDIA B300 (`sm_103`)** and **NVIDIA GeForce RTX 5090 (`sm_120`)**. Manifest schema 3, plan schema 1 (`tilefish.plan.v1`), and lock schema (`tilefish.lock.v3`, `COMPILER_RECIPE = 2`) are unchanged. With `launch_pdl=False` (the default), specs, manifests, declaration digests and lock files are byte-identical to 0.0.23. A Rust host that loads a manifest with a `launch_pdl: true` Triton entry needs crate `0.0.24`: crates `<= 0.0.23` reject `options.launch_pdl` as an unknown field.
