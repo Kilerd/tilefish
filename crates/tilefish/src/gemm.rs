@@ -97,6 +97,23 @@ struct SharedCublasLtHandle {
 static SHARED_HANDLES: LazyLock<Mutex<HashMap<usize, Weak<SharedCublasLtHandle>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// The cuBLASLt handle of a CUDA context: holding one keeps the handle the context's GEMMs share alive after the last of
+/// them is dropped. `cublasLtDestroy` waits for the whole device (`cudaDeviceSynchronize`), which fails while any stream of
+/// the context is being captured into a CUDA graph and invalidates that capture: a host that drops its GEMMs while
+/// another thread may be capturing holds one.
+#[derive(Debug, Clone)]
+pub struct CublasLtHandle {
+    _shared: Arc<SharedCublasLtHandle>,
+}
+
+impl CublasLtHandle {
+    /// The handle the GEMMs of `ctx` share, when one is alive (`None` otherwise: this never makes one).
+    pub fn existing(ctx: &Arc<CudaContext>) -> Option<Self> {
+        let handles = SHARED_HANDLES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        handles.get(&(ctx.cu_ctx() as usize)).and_then(Weak::upgrade).map(|shared| Self { _shared: shared })
+    }
+}
+
 fn shared_handle(ctx: &Arc<CudaContext>) -> Result<Arc<SharedCublasLtHandle>> {
     let key = ctx.cu_ctx() as usize;
     let mut handles = SHARED_HANDLES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

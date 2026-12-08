@@ -5,7 +5,9 @@ import contextlib
 import threading
 from types import SimpleNamespace
 
-from tilefish import _cuda, _native, _native_runtime, _planrun, runtime
+import pytest
+
+from tilefish import TilefishRuntimeError, _cuda, _native, _native_runtime, _planrun, _zero, runtime
 
 
 class FakeCuda:
@@ -87,6 +89,7 @@ def test_clear_caches_runs_with_the_threads_capture_mode_thread_local_and_restor
 
     monkeypatch.setattr(_native, "driver_available", lambda: True)
     monkeypatch.setattr(_native, "exchange_stream_capture_mode", exchange, raising=False)
+    monkeypatch.setattr(_native, "this_thread_is_capturing", lambda: False, raising=False)
     monkeypatch.setattr(_planrun, "_torch_backend", [])
     monkeypatch.setattr(_native_runtime, "_contexts", {})
     during: list[int] = []
@@ -96,3 +99,28 @@ def test_clear_caches_runs_with_the_threads_capture_mode_thread_local_and_restor
     assert seen and seen[0] == 1  # CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
     assert during == [1]
     assert mode[0] == 0
+
+
+def test_clear_caches_refuses_on_a_thread_that_is_capturing_and_releases_nothing(monkeypatch):
+    """On the thread that is capturing a CUDA graph itself, the waits and unloads would be refused by the driver (which ends that capture as
+    invalidated, as the device synchronization did before): ``clear_caches`` and ``unload_all`` raise before they wait for or release anything, and
+    give the thread its capture mode back."""
+    mode = [0]
+
+    def exchange(new):
+        old, mode[0] = mode[0], new
+        return old
+
+    def forbidden(*args):
+        raise AssertionError("nothing is waited for or released")
+
+    monkeypatch.setattr(_native, "driver_available", lambda: True)
+    monkeypatch.setattr(_native, "exchange_stream_capture_mode", exchange, raising=False)
+    monkeypatch.setattr(_native, "this_thread_is_capturing", lambda: True, raising=False)
+    monkeypatch.setattr(_planrun, "wait_for_arenas", forbidden)
+    monkeypatch.setattr(_native_runtime, "wait_for_workspaces", forbidden)
+    monkeypatch.setattr(_cuda, "_driver", forbidden)
+    for call in (runtime.clear_caches, _planrun.clear_caches, _native_runtime.clear_caches, _cuda.unload_all, _zero.unload_all):
+        with pytest.raises(TilefishRuntimeError, match="while this thread is capturing a CUDA graph"):
+            call()
+        assert mode[0] == 0

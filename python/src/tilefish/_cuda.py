@@ -203,7 +203,7 @@ class LoadedKernel:
                 "no CUDA context is current on this thread; touch the device with torch first (for example "
                 "torch.zeros(1, device='cuda'))"
             )
-        self.context = ctx  # what unload_all synchronizes before it unloads the module
+        self.context = ctx  # the context unload_all unloads the module from
         (device,) = _check(drv.cuCtxGetDevice(), "cuCtxGetDevice")
         if int(device) != device_index:
             raise TilefishRuntimeError(
@@ -534,35 +534,30 @@ def unload_all() -> None:
     """Unload every module this process loaded (for tests, and to give the memory back).
 
     A launch of a kernel may still be running on any stream when this is called (nothing in a launch waits for the device), and a module must not be
-    unloaded under a kernel that runs from it: so every context that has a loaded module is synchronized first (``cuCtxSynchronize``, with the context
-    made current for the call), and a failure to synchronize (a stream of it is being captured, the context is broken) raises before anything is
-    unloaded or forgotten. Nothing is imported or synchronized when no module is loaded.
+    unloaded under a kernel that runs from it: ``cuModuleUnload`` does not return before the launches of the module already queued have run, so nothing
+    is waited for here. Not the whole device in particular: ``cuCtxSynchronize`` fails while any stream of the context is being captured into a CUDA
+    graph (on any thread, in any capture mode) and invalidates that capture. The unloads run with the calling thread's capture mode ``THREAD_LOCAL``
+    (``_native_runtime.thread_local_capture_mode``): in the default ``GLOBAL`` mode an unload fails while another thread captures in ``global`` mode,
+    and invalidates that capture. A CUDA graph that captured a launch of an unloaded module cannot be replayed after this. The driver bindings are not
+    imported when no module is loaded.
     """
-    from . import _zero
+    from . import _native_runtime, _zero
 
-    with _lock:
-        loaded = list(_loaded.items())
-    if loaded:
-        drv = _driver()
-        contexts: "dict[int, Any]" = {}
-        for _, k in loaded:
-            contexts.setdefault(int(k.context), k.context)
-        for ctx in contexts.values():
-            _check(drv.cuCtxPushCurrent(ctx), "cuCtxPushCurrent")
-            try:
-                _check(drv.cuCtxSynchronize(), "cuCtxSynchronize")  # every launch from these modules, on every stream of the context, has finished
-            finally:
-                drv.cuCtxPopCurrent()
+    with _native_runtime.thread_local_capture_mode():
         with _lock:
-            for key, k in loaded:
-                if _loaded.get(key) is k:
-                    del _loaded[key]
-                _check(drv.cuCtxPushCurrent(k.context), "cuCtxPushCurrent")  # a module is unloaded from its own context
-                try:
-                    drv.cuModuleUnload(k.module)
-                finally:
-                    drv.cuCtxPopCurrent()
-    _zero.unload_all()
+            loaded = list(_loaded.items())
+        if loaded:
+            drv = _driver()
+            with _lock:
+                for key, k in loaded:
+                    if _loaded.get(key) is k:
+                        del _loaded[key]
+                    _check(drv.cuCtxPushCurrent(k.context), "cuCtxPushCurrent")  # a module is unloaded from its own context
+                    try:
+                        drv.cuModuleUnload(k.module)  # (waits for its launches still queued)
+                    finally:
+                        drv.cuCtxPopCurrent()
+        _zero.unload_all()
 
 
 # -- the events that order the runs of a launch plan on one arena (tilefish._planrun) ---------------------------------------------------

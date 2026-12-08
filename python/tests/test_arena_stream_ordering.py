@@ -9,7 +9,7 @@ Covers:
 5. Arena isolation: ``ordering='stream'`` and ``ordering='event'`` on the same plan do not collide in the arena registry.
 6. Multi-plan ``SharedArena(..., ordering='stream')`` shares one arena with zero events and enforces single-stream/thread
    across plans.
-7. ``clear_caches()`` synchronizes the device before freeing a bound stream-ordered arena.
+7. ``clear_caches()`` waits for the bound stream (not the device) before freeing a stream-ordered arena; a refused wait frees nothing.
 """
 
 import threading
@@ -169,7 +169,8 @@ def test_shared_arena_stream_ordering_across_multiple_plans():
     assert be.launches() == []
 
 
-def test_clear_caches_synchronizes_device_on_stream_ordered_arena(monkeypatch):
+def test_clear_caches_waits_for_the_bound_stream_of_a_stream_ordered_arena(monkeypatch):
+    """Only the stream the arena is bound to is waited for (a wait on the whole device breaks a CUDA graph another thread is capturing)."""
     be = FakeBackend()
     monkeypatch.setattr(_planrun, "_torch_backend", [be])
     r, _ = _make_runner(ordering="stream", backend=be)
@@ -179,8 +180,53 @@ def test_clear_caches_synchronizes_device_on_stream_ordered_arena(monkeypatch):
     be.log.clear()
 
     _planrun.clear_caches()
-    assert ("sync_device", 0) in be.log
+    assert [e for e in be.log if e[0].startswith("sync")] == [("sync_streams", 0, (55,))]
     assert r.arena_of(0) is None
+
+
+def test_clear_caches_releases_nothing_when_the_bound_stream_cannot_be_waited_for(monkeypatch):
+    """A refused wait (the bound stream is capturing) frees no arena and resets no runner; the next call, once it can wait, frees it."""
+    be = FakeBackend()
+    monkeypatch.setattr(_planrun, "_torch_backend", [be])
+    r, _ = _make_runner(ordering="stream", backend=be)
+    r.prepare(0)
+    be.current = 55
+    r(*Weights(64).args())
+    arena = r.arena_of(0)
+
+    capturing = [True]
+    wait = be.synchronize_streams
+
+    def refuse(index, streams):
+        if capturing[0]:
+            raise TilefishRuntimeError(f"stream {streams[0]:#x} of device {index} is capturing a CUDA graph")
+        return wait(index, streams)
+
+    monkeypatch.setattr(be, "synchronize_streams", refuse)
+    with pytest.raises(TilefishRuntimeError, match="capturing"):
+        _planrun.clear_caches()
+    assert r.arena_of(0) is arena and arena in be.arena_registry().values()
+
+    capturing[0] = False
+    _planrun.clear_caches()
+    assert r.arena_of(0) is None
+
+
+def test_clear_caches_keeps_the_arena_of_a_stream_that_no_longer_exists(monkeypatch):
+    """The work queued on a destroyed stream cannot be waited for: its arena is forgotten (a new one is made) but never freed."""
+    be = FakeBackend()
+    monkeypatch.setattr(_planrun, "_torch_backend", [be])
+    monkeypatch.setattr(_planrun, "_unreleasable", [])
+    r, _ = _make_runner(ordering="stream", backend=be)
+    r.prepare(0)
+    be.current = 55
+    r(*Weights(64).args())
+    arena = r.arena_of(0)
+    monkeypatch.setattr(be, "synchronize_streams", lambda index, streams: list(streams))
+
+    _planrun.clear_caches()
+    assert r.arena_of(0) is None and arena not in be.arena_registry().values()
+    assert _planrun._unreleasable == [arena]
 
 
 def test_failed_first_call_does_not_bind_stream_ordered_arena():

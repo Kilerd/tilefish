@@ -329,7 +329,7 @@ pub use conv::{
 pub use cudarc;
 pub use error::{Error, PreconditionKind, Result};
 pub use ffi::{driver_available, preload_cuda_lib};
-pub use gemm::{Gemm, cublaslt_version};
+pub use gemm::{CublasLtHandle, Gemm, cublaslt_version};
 pub use green_ctx::GreenContext;
 pub use kernel::{Arch, CUstream, CudaContext, CudaStream, Kernel};
 pub use launch_plan::{

@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use pyo3::prelude::*;
 use tilefish::cudarc::driver::sys::{self, CUcontext, CUstream};
 use tilefish::cudarc::driver::{CudaContext, CudaStream, DriverError, result};
-use tilefish::{Arch, CudnnHandle, Error, GreenContext, ZeroKernels};
+use tilefish::{Arch, CublasLtHandle, CudnnHandle, Error, GreenContext, ZeroKernels};
 
 use crate::error::{runtime_err, to_py_err};
 
@@ -167,10 +167,11 @@ impl Drop for ScopedPrimaryCtx {
 
 /// Query whether a raw `CUstream` handle is currently capturing a CUDA graph.
 ///
-/// The legacy default stream (`0`) cannot capture in CUDA and returns `false` without a driver call.
-/// When `device` is given and the calling thread has no current `CUcontext` (`CUDA_ERROR_INVALID_CONTEXT`),
-/// temporarily binds that device's active primary context, retries `cuStreamIsCapturing`, and restores the
-/// previous thread context without touching any stream.
+/// The legacy default stream (`0`) cannot capture in CUDA and returns `false` without a driver call, and so
+/// does any stream before the driver is initialized in this process (`CUDA_ERROR_NOT_INITIALIZED`: no stream
+/// exists yet). When `device` is given and the calling thread has no current `CUcontext`
+/// (`CUDA_ERROR_INVALID_CONTEXT`), temporarily binds that device's active primary context, retries
+/// `cuStreamIsCapturing`, and restores the previous thread context without touching any stream.
 #[pyfunction]
 #[pyo3(signature = (stream_ptr, device=None))]
 pub(crate) fn stream_is_capturing(py: Python<'_>, stream_ptr: usize, device: Option<i32>) -> PyResult<bool> {
@@ -182,6 +183,7 @@ pub(crate) fn stream_is_capturing(py: Python<'_>, stream_ptr: usize, device: Opt
     // SAFETY: caller provides a live CUstream handle; `status` is a valid out-pointer.
     match unsafe { sys::cuStreamIsCapturing(stream_ptr as CUstream, &mut status) } {
         sys::CUresult::CUDA_SUCCESS => Ok(status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE),
+        sys::CUresult::CUDA_ERROR_NOT_INITIALIZED => Ok(false),
         sys::CUresult::CUDA_ERROR_INVALID_CONTEXT => {
             let Some(dev_idx) = device else {
                 return Err(driver_err(py, "cuStreamIsCapturing", DriverError(sys::CUresult::CUDA_ERROR_INVALID_CONTEXT)));
@@ -196,6 +198,206 @@ pub(crate) fn stream_is_capturing(py: Python<'_>, stream_ptr: usize, device: Opt
             Ok(status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
         }
         other => Err(driver_err(py, "cuStreamIsCapturing", DriverError(other))),
+    }
+}
+
+/// Set the calling thread's stream-capture interaction mode (`cuThreadExchangeStreamCaptureMode`: `0` global, `1`
+/// thread-local, `2` relaxed) and return the mode it had, or `None` (nothing set) when no CUDA driver is available or
+/// the driver is not initialized in this process (no stream can be capturing then).
+#[pyfunction]
+pub(crate) fn exchange_stream_capture_mode(py: Python<'_>, mode: u32) -> PyResult<Option<u32>> {
+    if !driver_available() {
+        return Ok(None);
+    }
+    let mut value = match mode {
+        0 => sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_GLOBAL,
+        1 => sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+        2 => sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
+        _ => return Err(runtime_err(py, format!("there is no stream-capture mode {mode}"))),
+    };
+    // SAFETY: `value` is a valid in/out pointer.
+    match unsafe { sys::cuThreadExchangeStreamCaptureMode(&mut value) } {
+        sys::CUresult::CUDA_SUCCESS => Ok(Some(value as u32)),
+        sys::CUresult::CUDA_ERROR_NOT_INITIALIZED => Ok(None),
+        other => Err(driver_err(py, "cuThreadExchangeStreamCaptureMode", DriverError(other))),
+    }
+}
+
+/// Whether the calling thread is capturing a CUDA graph in the `global` or `thread_local` mode: asked with a host query
+/// of a new event (`cuEventQuery`, with the thread's mode `THREAD_LOCAL`), which the driver refuses then, and which
+/// ends that capture as invalidated. Another thread's capture does not make the query fail. A capture of this thread in
+/// the `relaxed` mode is not seen. `false` without a CUDA driver, before the driver is initialized, and on a thread with
+/// no current context.
+#[pyfunction]
+pub(crate) fn this_thread_is_capturing(py: Python<'_>) -> PyResult<bool> {
+    if !driver_available() {
+        return Ok(false);
+    }
+    let mut current: CUcontext = std::ptr::null_mut();
+    // SAFETY: `current` is a valid out-pointer.
+    match unsafe { sys::cuCtxGetCurrent(&mut current) } {
+        sys::CUresult::CUDA_SUCCESS if !current.is_null() => {}
+        sys::CUresult::CUDA_SUCCESS | sys::CUresult::CUDA_ERROR_NOT_INITIALIZED => return Ok(false),
+        other => return Err(driver_err(py, "cuCtxGetCurrent", DriverError(other))),
+    }
+    let mut mode = sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
+    // SAFETY: `mode` is a valid in/out pointer.
+    unsafe { sys::cuThreadExchangeStreamCaptureMode(&mut mode) }
+        .result()
+        .map_err(|e| driver_err(py, "cuThreadExchangeStreamCaptureMode", e))?;
+    let mut event: sys::CUevent = std::ptr::null_mut();
+    // SAFETY: `event` is a valid out-pointer; a context is current.
+    let created = unsafe { sys::cuEventCreate(&mut event, sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) };
+    let queried = if created == sys::CUresult::CUDA_SUCCESS {
+        // SAFETY: `event` was just created (never recorded: complete) and is destroyed right after.
+        let queried = unsafe { sys::cuEventQuery(event) };
+        // SAFETY: as above.
+        let _ = unsafe { sys::cuEventDestroy_v2(event) };
+        queried
+    } else {
+        created
+    };
+    // SAFETY: gives the thread back the mode it had.
+    let _ = unsafe { sys::cuThreadExchangeStreamCaptureMode(&mut mode) };
+    match queried {
+        sys::CUresult::CUDA_SUCCESS => Ok(false),
+        sys::CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED | sys::CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED => {
+            Ok(true)
+        }
+        other => {
+            let call = if created == sys::CUresult::CUDA_SUCCESS { "cuEventQuery" } else { "cuEventCreate" };
+            Err(driver_err(py, call, DriverError(other)))
+        }
+    }
+}
+
+/// Make the primary context of `device` current on the calling thread when no context is (what the CUDA runtime does
+/// at a thread's first call), without touching any stream: `true` when a context is current after the call, `false`
+/// (nothing done) when the device's primary context is not active.
+#[pyfunction]
+pub(crate) fn bind_primary_context(py: Python<'_>, device: i32) -> PyResult<bool> {
+    require_driver(py)?;
+    result::init().map_err(|e| driver_err(py, "cuInit", e))?;
+    let mut current: CUcontext = std::ptr::null_mut();
+    // SAFETY: `current` is a valid out-pointer; driver is initialized.
+    unsafe { sys::cuCtxGetCurrent(&mut current) }.result().map_err(|e| driver_err(py, "cuCtxGetCurrent", e))?;
+    if !current.is_null() {
+        return Ok(true);
+    }
+    let dev = result::device::get(device).map_err(|e| driver_err(py, "cuDeviceGet", e))?;
+    let (mut flags, mut active) = (0u32, 0i32);
+    // SAFETY: valid out-pointers for an existing device.
+    unsafe { sys::cuDevicePrimaryCtxGetState(dev, &mut flags, &mut active) }
+        .result()
+        .map_err(|e| driver_err(py, "cuDevicePrimaryCtxGetState", e))?;
+    if active == 0 {
+        return Ok(false);
+    }
+    // SAFETY: the primary context is active; the retain is given back right after, the context staying alive with the
+    // retain that made it active (the CUDA runtime's), as when the runtime binds it to a thread.
+    let pctx =
+        unsafe { result::primary_ctx::retain(dev) }.map_err(|e| driver_err(py, "cuDevicePrimaryCtxRetain", e))?;
+    // SAFETY: `pctx` is a live context.
+    let set = unsafe { result::ctx::set_current(pctx) };
+    // SAFETY: balances the retain above.
+    let _ = unsafe { result::primary_ctx::release(dev) };
+    set.map_err(|e| driver_err(py, "cuCtxSetCurrent", e))?;
+    Ok(true)
+}
+
+/// What [`synchronize_streams`] met.
+enum StreamsWait {
+    /// Every stream was waited for but these, whose stream was destroyed with work still queued.
+    Done(Vec<usize>),
+    /// This stream is capturing a CUDA graph.
+    Capturing(usize),
+    /// A blocking stream of the context is capturing, so the legacy stream cannot be waited for.
+    BlockingCapture,
+    Failed(&'static str, DriverError),
+}
+
+const CAPTURE_NONE: sys::CUstreamCaptureStatus = sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+
+/// The legacy default stream's handle (`CU_STREAM_LEGACY`).
+const LEGACY_STREAM: usize = 0x1;
+
+fn wait_streams(streams: &[usize]) -> StreamsWait {
+    let mut waited = Vec::new();
+    let mut gone = Vec::new();
+    let mut legacy = false;
+    for &stream in streams {
+        if stream <= 0x2 {
+            legacy = true; // the legacy stream itself, or a per-thread default stream (of whichever thread)
+            continue;
+        }
+        let mut status = CAPTURE_NONE;
+        // SAFETY: `status` is a valid out-pointer; `stream` is a live handle, or one destroyed with work still queued (the
+        // driver keeps it until that work is done, and answers that it is no longer a stream).
+        match unsafe { sys::cuStreamIsCapturing(stream as CUstream, &mut status) } {
+            sys::CUresult::CUDA_SUCCESS if status == CAPTURE_NONE => waited.push(stream),
+            sys::CUresult::CUDA_SUCCESS => return StreamsWait::Capturing(stream),
+            sys::CUresult::CUDA_ERROR_INVALID_CONTEXT
+            | sys::CUresult::CUDA_ERROR_INVALID_HANDLE
+            | sys::CUresult::CUDA_ERROR_CONTEXT_IS_DESTROYED => gone.push(stream),
+            other => return StreamsWait::Failed("cuStreamIsCapturing", DriverError(other)),
+        }
+    }
+    if legacy {
+        let mut status = CAPTURE_NONE;
+        // SAFETY: as above; asking the legacy stream fails (and only fails) while a blocking stream is capturing.
+        match unsafe { sys::cuStreamIsCapturing(LEGACY_STREAM as CUstream, &mut status) } {
+            sys::CUresult::CUDA_SUCCESS => {}
+            sys::CUresult::CUDA_ERROR_STREAM_CAPTURE_IMPLICIT => return StreamsWait::BlockingCapture,
+            other => return StreamsWait::Failed("cuStreamIsCapturing", DriverError(other)),
+        }
+        waited.push(LEGACY_STREAM);
+    }
+    for stream in waited {
+        // SAFETY: a stream the driver knows (or the legacy stream of the current context), not capturing.
+        if let Err(e) = unsafe { result::stream::synchronize(stream as CUstream) } {
+            return StreamsWait::Failed("cuStreamSynchronize", e);
+        }
+    }
+    StreamsWait::Done(gone)
+}
+
+/// Wait on the host for the work queued on each of `streams` (raw `CUstream` handles of device `device`, whose primary
+/// context is made current for the calls), without waiting for the whole device: `cuCtxSynchronize` fails while any
+/// stream of the context is capturing a CUDA graph, on any thread and in any capture mode, and invalidates that capture.
+///
+/// Refused (`TilefishRuntimeError`, nothing waited for) when one of `streams` is capturing. The legacy and per-thread
+/// default streams (`0`, `1`, `2`) are waited for through the legacy stream, whose `cuStreamSynchronize` waits for every
+/// thread's per-thread default stream and every blocking stream of the context; that is refused while a blocking
+/// stream of the context is capturing. A handle must name a live stream, or one destroyed while work was still queued
+/// on it (which the driver keeps until that work is done): those are returned, not waited for. A handle whose stream
+/// was destroyed and released must not be given (the driver would read freed memory). Nothing is waited for when the
+/// device's primary context is not active (nothing ran on it). The GIL is released while the host waits.
+#[pyfunction]
+pub(crate) fn synchronize_streams(py: Python<'_>, device: i32, streams: Vec<usize>) -> PyResult<Vec<usize>> {
+    if streams.is_empty() {
+        return Ok(Vec::new());
+    }
+    require_driver(py)?;
+    let Some(_guard) = ScopedPrimaryCtx::enter_if_active(py, device)? else {
+        return Ok(Vec::new());
+    };
+    match py.allow_threads(|| wait_streams(&streams)) {
+        StreamsWait::Done(gone) => Ok(gone),
+        StreamsWait::Capturing(stream) => Err(runtime_err(
+            py,
+            format!(
+                "stream {stream:#x} of device {device} is capturing a CUDA graph, and what was queued on it cannot be waited for during the \
+                 capture (a wait would break it): nothing was released; call it again after the capture ends"
+            ),
+        )),
+        StreamsWait::BlockingCapture => Err(runtime_err(
+            py,
+            format!(
+                "a blocking stream of device {device} is capturing a CUDA graph, and the legacy or per-thread default streams cannot be waited \
+                 for during that capture (a wait would break it): nothing was released; call it again after the capture ends"
+            ),
+        )),
+        StreamsWait::Failed(call, e) => Err(driver_err(py, call, e)),
     }
 }
 
@@ -356,6 +558,14 @@ impl NativeContext {
         Ok(NativeCudnnHandle { _handle: handle, _ctx: Arc::clone(&self.inner) })
     }
 
+    /// The cuBLASLt handle the GEMMs of this context share, when one is alive (`None` otherwise: this never makes one).
+    /// Holding it keeps the handle alive after the last GEMM is dropped: `cublasLtDestroy` waits for the whole device,
+    /// which breaks a CUDA graph that another thread is capturing.
+    fn cublaslt_handle(&self) -> Option<NativeCublasLtHandle> {
+        CublasLtHandle::existing(&self.inner.ctx)
+            .map(|handle| NativeCublasLtHandle { _handle: handle, _ctx: Arc::clone(&self.inner) })
+    }
+
     /// Eagerly load (or reuse) and retain the embedded zeroing kernels for this context.
     ///
     /// Intended for primary contexts only (such as `_native_runtime.load_zero_kernels`): retaining
@@ -380,6 +590,13 @@ impl NativeContext {
 #[pyclass(name = "NativeCudnnHandle", module = "tilefish._native", frozen)]
 pub(crate) struct NativeCudnnHandle {
     _handle: CudnnHandle,
+    _ctx: Arc<Ctx>,
+}
+
+/// Keeps a context's shared cuBLASLt handle alive (`NativeContext.cublaslt_handle`).
+#[pyclass(name = "NativeCublasLtHandle", module = "tilefish._native", frozen)]
+pub(crate) struct NativeCublasLtHandle {
+    _handle: CublasLtHandle,
     _ctx: Arc<Ctx>,
 }
 

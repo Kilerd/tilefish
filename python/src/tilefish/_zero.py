@@ -369,8 +369,18 @@ def _unload_rust_deferred() -> None:
 
 
 def unload_all() -> None:
-    """Synchronize every live device context that loaded zeroing kernels and unload all cached and deferred
-    zeroing libraries/modules (outside any active CUDA graph capture)."""
+    """Unload all cached and deferred zeroing libraries/modules (outside any active CUDA graph capture on this thread).
+
+    Nothing is waited for: ``cuLibraryUnload`` / ``cuModuleUnload`` do not return before the zeroing launches already queued from what they unload have
+    run, and ``cuCtxSynchronize`` would fail while any stream of the context is being captured into a CUDA graph (on any thread, in any capture mode) and
+    invalidate that capture. The unloads run with the calling thread's capture mode ``THREAD_LOCAL`` (``_native_runtime.thread_local_capture_mode``)."""
+    from . import _native_runtime
+
+    with _native_runtime.thread_local_capture_mode():
+        _unload_all()
+
+
+def _unload_all() -> None:
     rust_deferred = _rust_deferred_count()
     with _lock:
         entries = list(_ctx_funcs.items())
@@ -384,30 +394,23 @@ def unload_all() -> None:
             return
     cuda_mod = _get_cuda_mod()
     drv = cuda_mod._driver()
-    # Synchronize the current context if one is active, plus the primary context of every device that loaded a library.
-    # Never push raw CUcontext handles recorded for temporary contexts (such as green contexts that may have already been
-    # destroyed via cuGreenCtxDestroy, which drains its streams before freeing the context pointer).
-    synced_ptrs: "set[int]" = set()
+    # A module is unloaded only from a context known to be alive: the current one, or the primary context of a device that loaded a library. Never
+    # push raw CUcontext handles recorded for temporary contexts (such as green contexts that may have already been destroyed via cuGreenCtxDestroy,
+    # which drains its streams before freeing the context pointer).
+    live_ptrs: "set[int]" = set()
     res_cur = drv.cuCtxGetCurrent()
     cur_err = res_cur[0] if isinstance(res_cur, tuple) else res_cur
     if cur_err == drv.CUresult.CUDA_SUCCESS:
         cur_ctx = res_cur[1]
         if int(cur_ctx):
-            cuda_mod._check(drv.cuCtxSynchronize(), "cuCtxSynchronize")
-            synced_ptrs.add(int(cur_ctx))
+            live_ptrs.add(int(cur_ctx))
 
     dev_ordinals: "set[int]" = {dev for dev, _ in libs}
     for dev_ord in sorted(dev_ordinals):
         (dev,) = cuda_mod._check(drv.cuDeviceGet(dev_ord), "cuDeviceGet")
         (pctx,) = cuda_mod._check(drv.cuDevicePrimaryCtxRetain(dev), "cuDevicePrimaryCtxRetain")
         try:
-            if int(pctx) not in synced_ptrs:
-                cuda_mod._check(drv.cuCtxPushCurrent(pctx), "cuCtxPushCurrent")
-                try:
-                    cuda_mod._check(drv.cuCtxSynchronize(), "cuCtxSynchronize")
-                finally:
-                    drv.cuCtxPopCurrent()
-                synced_ptrs.add(int(pctx))
+            live_ptrs.add(int(pctx))
         finally:
             drv.cuDevicePrimaryCtxRelease(dev)
 
@@ -416,7 +419,7 @@ def unload_all() -> None:
             if _ctx_funcs.get(key) is not None and _ctx_funcs[key][0] == ctx:
                 del _ctx_funcs[key]
                 _ctx_fast.pop(key, None)
-            if mod is not None and int(ctx) in synced_ptrs:
+            if mod is not None and int(ctx) in live_ptrs:
                 cuda_mod._check(drv.cuCtxPushCurrent(ctx), "cuCtxPushCurrent")
                 try:
                     drv.cuModuleUnload(mod)
@@ -433,7 +436,7 @@ def unload_all() -> None:
         for lib in deferred_libs:
             drv.cuLibraryUnload(lib)
         for ctx, mod in deferred_mods:
-            if int(ctx) in synced_ptrs:
+            if int(ctx) in live_ptrs:
                 cuda_mod._check(drv.cuCtxPushCurrent(ctx), "cuCtxPushCurrent")
                 try:
                     drv.cuModuleUnload(mod)

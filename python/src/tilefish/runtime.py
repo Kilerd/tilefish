@@ -170,19 +170,34 @@ def clear_caches() -> None:
 
     Nothing is freed under work that may still run: no run, capture or replay of a launch plan is in progress on any thread while this frees and unloads (it
     waits for the ones in progress, and the ones that start meanwhile wait for it, then build and load again), the arenas of launch plans are freed after the
-    last run on each is done (its order event), and the modules after every context that has one is synchronized (a launch of a kernel may still be running on
-    any stream). Call it outside a CUDA graph capture, and only when no graph captured from a plan with ``torch.cuda.graph`` will be replayed again (it holds
-    the address of the arena); a :class:`~tilefish._planrun.CapturedPlan` refuses to replay after it."""
+    last run on each is done (its order event, or the stream it is bound to), a cached workspace goes back to torch's pool of the stream it is used on (as
+    when the LRU evicts one; those of the per-thread default stream after the work of every thread's), and a module's unload does not return before its
+    launches already queued have run.
+
+    It never waits for a whole device (``cuCtxSynchronize`` / ``torch.cuda.synchronize`` fail while any stream of the context is being captured into a CUDA
+    graph, on any thread and in any capture mode, and invalidate that capture), and it runs with the calling thread's capture mode ``THREAD_LOCAL``, so a
+    capture in progress on another thread stays valid. Every wait comes before the first release: when something cannot be waited for during a capture
+    (the stream an ``ordering="stream"`` arena is bound to is capturing; a per-thread default stream while a blocking stream of its device is capturing),
+    or a ``torch.cuda.graph`` capture in progress ran a plan, it raises :class:`~tilefish.errors.TilefishRuntimeError` having released nothing; call it
+    again after that capture ends. Call it outside a CUDA graph capture on this thread (on a thread capturing in the ``global`` or ``thread_local`` mode
+    it raises, and the driver ends that capture as invalidated), and only when no graph that captured a launch of tilefish will be replayed again (a
+    graph captured from a plan with ``torch.cuda.graph`` holds the address of the arena, and any captured launch the module it runs from); a
+    :class:`~tilefish._planrun.CapturedPlan` refuses to replay after it. The stream an ``ordering="stream"`` arena is bound to, and a stream a plan was
+    captured on, are asked by their handle: do not destroy one before calling it."""
     from . import _native_runtime, _planrun
 
-    with _planrun.exclusive():
+    with _planrun.exclusive(), _native_runtime.thread_local_capture_mode():
+        arenas = _planrun.wait_for_arenas()
+        workspaces = _native_runtime.wait_for_workspaces()
+        # Nothing was released above: a wait that cannot be made raised with every cache as it was.
         with _lock:
             _builds.clear()
             _manifests.clear()
             _pins.clear()
             _cute_digests.clear()
-        _planrun.clear_caches()  # the runners of launch plans, and the arenas they hold
-        _native_runtime.clear_caches()  # cached Rust NativeContext / NativeKernel / NativeGemm / NativeConv handles
+        _planrun.release_caches(arenas)  # the runners of launch plans, and the arenas they hold
+        _native_runtime.release_caches(workspaces)  # cached Rust NativeContext / NativeKernel / NativeGemm / NativeConv handles
+        del arenas, workspaces
         _cuda.unload_all()  # nothing to do (and no driver imported) when no module was loaded
 
 

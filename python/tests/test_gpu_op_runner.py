@@ -678,7 +678,8 @@ def test_prepare_op_and_run_scratch_two_step_cross_stream_isolation(tmp_path, ap
 
 
 def test_prepare_op_ptds_per_thread_scratch_and_clear_caches_sync(tmp_path):
-    """Per-thread default stream (0x2) isolates scratch per thread, and `clear_caches()` syncs before freeing."""
+    """Per-thread default stream (0x2) isolates scratch per thread; `clear_caches()` waits for every thread's 0x2 before freeing those (torch pools
+    them under one stream), and frees the scratch of another stream without waiting: torch hands it out again only on that stream, after its work."""
     import threading
 
     from tilefish import _native_runtime
@@ -713,16 +714,45 @@ def test_prepare_op_ptds_per_thread_scratch_and_clear_caches_sync(tmp_path):
     assert tids[0] != tids[1] and ptrs[0] != ptrs[1]
     assert torch.equal(y1, x1 * 2.0) and torch.equal(y2, x2 * 2.0)
 
-    # `clear_caches()` must synchronize devices with cached workspaces before releasing buffers.
+    # `clear_caches()` waits for the work queued on any thread's 0x2 before it releases the scratch of 0x2.
+    queued: dict = {}
+    is_queued, cleared = threading.Event(), threading.Event()
+
+    def _queue_ptds():
+        ptds = torch.cuda.ExternalStream(2)
+        with torch.cuda.stream(ptds):
+            torch.cuda._sleep(500_000_000)
+            queued["y"] = runner(x1, stream=2)
+            queued["ev"] = torch.cuda.Event()
+            queued["ev"].record(ptds)
+        is_queued.set()
+        cleared.wait(60)
+
+    t = threading.Thread(target=_queue_ptds)
+    t.start()
+    assert is_queued.wait(60)
+    assert not queued["ev"].query()
+    _native_runtime.clear_caches()
+    assert queued["ev"].query(), "clear_caches() returned before the work queued on a per-thread default stream ran"
+    cleared.set()
+    t.join()
+    assert _native_runtime._workspaces == {}
+    assert torch.equal(queued["y"], x1 * 2.0)
+
+    # The scratch of another stream is released without a wait: the block goes back to that stream's pool, and what reuses it is queued after.
     s = torch.cuda.Stream()
     with torch.cuda.stream(s):
         torch.cuda._sleep(500_000_000)
-    ev = torch.cuda.Event()
     y3 = runner(x1, stream=s)
-    ev.record(s)
+    scratch = _native_runtime._workspaces[(0, "kernel_scratch", int(s.cuda_stream))]
+    nbytes = scratch.numel()
+    del scratch
     _native_runtime.clear_caches()
-    assert ev.query(), "clear_caches() returned before synchronizing the stream using cached workspaces"
     assert _native_runtime._workspaces == {}
+    with torch.cuda.stream(s):
+        reused = torch.empty(nbytes, dtype=torch.uint8, device="cuda")  # (the freed block, when torch picks it: written after the kernel ran)
+        reused.fill_(0xFF)
+    s.synchronize()
     assert torch.equal(y3, x1 * 2.0)
 
 

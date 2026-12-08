@@ -567,43 +567,43 @@ def test_zero_ptx_jit_fallback_caches_per_context_and_propagates_non_jit_errors(
             assert fake_err.unloaded_libs == 2
             assert not _zero._deferred_unload_libs
 
-        # 7. Rust-only deferred handles (Python caches empty): unload_all must still synchronize the
-        #    current context before calling _unload_rust_deferred(), so calling unload_all during a
-        #    CUDA graph capture raises TilefishRuntimeError without silently dropping/leaking Rust handles.
+        # 7. Rust-only deferred handles (Python caches empty): unload_all unloads them without synchronizing any
+        #    context (cuCtxSynchronize fails while any stream of the context is being captured, on any thread, and
+        #    invalidates that capture; the unload itself waits for the zeroing launches still queued), with the
+        #    calling thread's capture mode THREAD_LOCAL, so a capture on another thread stays valid.
         reset_zero_state()
         fake_rs = FakeDriver(fail_at="none", fail_code=FakeCUresult.CUDA_SUCCESS)
-        fake_rs.sync_err = FakeCUresult.CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED
         rust_pending = [1]
-        rust_unload_calls = [0]
+        rust_unload_modes: list[int] = []
+        mode = [0]
+
+        def exchange(new):
+            old, mode[0] = mode[0], new
+            return old
+
+        monkeypatch.setattr(_native, "driver_available", lambda: True)
+        monkeypatch.setattr(_native, "exchange_stream_capture_mode", exchange, raising=False)
+        monkeypatch.setattr(_native, "this_thread_is_capturing", lambda: False, raising=False)
         monkeypatch.setattr(_cuda, "_driver", lambda: fake_rs)
         monkeypatch.setattr(_zero, "_rust_deferred_count", lambda: rust_pending[0])
 
         def fake_unload_rust():
-            rust_unload_calls[0] += 1
+            rust_unload_modes.append(mode[0])
             rust_pending[0] = 0
 
         monkeypatch.setattr(_zero, "_unload_rust_deferred", fake_unload_rust)
-        with pytest.raises(TilefishRuntimeError, match="cuCtxSynchronize"):
-            _zero.unload_all()
-        assert fake_rs.sync_calls == 1
-        assert rust_unload_calls[0] == 0, "must not unload Rust deferred handles when cuCtxSynchronize fails"
-        assert rust_pending[0] == 1
-
-        # Once capture ends (sync succeeds), unload_all drains the Rust deferred handles cleanly.
-        fake_rs.sync_err = FakeCUresult.CUDA_SUCCESS
         _zero.unload_all()
-        assert fake_rs.sync_calls == 2
-        assert rust_unload_calls[0] == 1
-        assert rust_pending[0] == 0
+        assert fake_rs.sync_calls == 0
+        assert rust_unload_modes == [1]  # CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
+        assert rust_pending[0] == 0 and mode[0] == 0
     finally:
         reset_zero_state()
 
 
-def test_native_runtime_load_zero_kernels_retains_and_clear_caches_synchronizes_before_drop(monkeypatch):
-    """_native_runtime.load_zero_kernels caches per device (skipping None fallback), and clear_caches()
-    synchronizes cached devices before dropping zeroing kernel handles (leaving them intact if sync raises)."""
-    import sys
-
+def test_native_runtime_load_zero_kernels_retains_and_clear_caches_drops_them_before_contexts(monkeypatch):
+    """_native_runtime.load_zero_kernels caches per device (skipping None fallback), and clear_caches() drops the
+    zeroing kernel handles before the contexts, without synchronizing a device (the unload of a module waits for
+    its launches still queued; a device sync would break a capture on another thread)."""
     from tilefish import _native_runtime
 
     events: list[str] = []
@@ -639,18 +639,8 @@ def test_native_runtime_load_zero_kernels_retains_and_clear_caches_synchronizes_
         _native_runtime._contexts[dev] = ctx
         return ctx
 
-    # Ensure torch CUDA sync branch is not taken so we deterministically exercise ctx.synchronize().
-    class FakeTorchCuda:
-        @staticmethod
-        def is_initialized() -> bool:
-            return False
-
-    class FakeTorchMod:
-        cuda = FakeTorchCuda
-
     _native_runtime.clear_caches()
     monkeypatch.setattr(_native_runtime, "context_for", fake_context_for)
-    monkeypatch.setitem(sys.modules, "torch", FakeTorchMod)
 
     try:
         # 1. None (PTX JIT fallback) is not stored in _zero_kernels.
@@ -667,22 +657,14 @@ def test_native_runtime_load_zero_kernels_retains_and_clear_caches_synchronizes_
         assert _native_runtime.load_zero_kernels(0) is h1
         assert ctx_box[0].load_calls == 2
 
-        # 3. If synchronize fails (e.g., active capture), clear_caches must not clear or drop the handle.
+        # 3. clear_caches drops the handles before the contexts, and synchronizes nothing.
         del h1
-        ctx_box[0].fail_sync = True
-        with pytest.raises(RuntimeError, match="capture active"):
-            _native_runtime.clear_caches()
-        assert 0 in _native_runtime._zero_kernels
-        assert events == ["sync_ctx"]
-
-        # 4. Once synchronize succeeds, device is synchronized before handles drop, and handles drop before contexts.
-        events.clear()
-        ctx_box[0].fail_sync = False
+        ctx_box[0].fail_sync = True  # (a device sync would raise, as it fails during a capture)
         ctx_box.clear()
         _native_runtime.clear_caches()
         assert not _native_runtime._zero_kernels
         assert not _native_runtime._contexts
-        assert events == ["sync_ctx", "drop_zero", "drop_ctx"]
+        assert events == ["drop_zero", "drop_ctx"]
     finally:
         if ctx_box:
             ctx_box[0].fail_sync = False

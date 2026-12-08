@@ -13,6 +13,7 @@ Handles:
 from __future__ import annotations
 
 from collections import OrderedDict
+import contextlib
 import glob
 import importlib.util
 import math
@@ -20,7 +21,7 @@ import os
 import re
 import sys
 import threading
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from . import _native
 from .errors import TilefishRuntimeError
@@ -67,45 +68,108 @@ _convs: "dict[tuple[Any, ...], Any]" = {}
 _zero_kernels: "dict[int, Any]" = {}
 _workspaces: "OrderedDict[tuple[Any, ...], Any]" = OrderedDict()
 _workspace_mru_key: Any = None
+# device -> the cuBLASLt handle its GEMMs share, held for the life of the process once clear_caches saw one (see keep_cublaslt_handles)
+_cublaslt_handles: "dict[int, Any]" = {}
+
+_THREAD_LOCAL_CAPTURE_MODE = 1  # CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
+
+
+@contextlib.contextmanager
+def thread_local_capture_mode() -> Iterator[None]:
+    """Run the block with the calling thread's stream-capture interaction mode set to ``THREAD_LOCAL`` (``cuThreadExchangeStreamCaptureMode``), and
+    give the thread its mode back after; refused (:class:`~tilefish.errors.TilefishRuntimeError`, the block not run) while the calling thread itself
+    is capturing a CUDA graph in the ``global`` or ``thread_local`` mode (``_native.this_thread_is_capturing``: the driver then ends that capture as
+    invalidated, as it does for the waits and unloads the block would make).
+
+    In the default ``GLOBAL`` mode, the calls the driver deems unsafe during a capture (a host wait on a stream or an event, the load or unload of a
+    module or library, a free) fail while *another* thread captures a CUDA graph in ``global`` mode, and invalidate that capture; in ``THREAD_LOCAL``
+    mode only this thread's own captures restrict them. ``clear_caches`` and ``unload_all`` wait and release under it. Does nothing without a CUDA
+    driver, or before the driver is initialized in this process (no stream can be capturing then)."""
+    previous = _native.exchange_stream_capture_mode(_THREAD_LOCAL_CAPTURE_MODE) if _native.driver_available() else None
+    try:
+        if previous is not None and _native.this_thread_is_capturing():
+            raise TilefishRuntimeError(
+                "the caches are not released while this thread is capturing a CUDA graph (nothing was released; the CUDA driver ends that capture as "
+                "invalidated): call it outside the capture"
+            )
+        yield
+    finally:
+        if previous is not None:
+            _native.exchange_stream_capture_mode(previous)
+
+
+def synchronize_streams(device_index: int, streams: "Sequence[int]") -> "list[int]":
+    """Wait on the host for the work queued on each of ``streams`` (raw handles of device ``device_index``; the per-thread default stream ``2`` stands
+    for every thread's), without waiting for the whole device; refused (:class:`~tilefish.errors.TilefishRuntimeError`, nothing waited for) while one
+    of them, or for ``0``/``2`` a blocking stream of the device, is capturing a CUDA graph (``_native.synchronize_streams``). A handle names a live
+    stream, or one destroyed while work was still queued on it: those are returned, not waited for (a stream destroyed and released since must not be
+    given). Nothing to wait for without a CUDA driver."""
+    if not streams or not _native.driver_available():
+        return []
+    return [int(s) for s in _native.synchronize_streams(int(device_index), [int(s) for s in streams])]
+
+
+def keep_cublaslt_handles() -> None:
+    """Hold, for the life of the process, the cuBLASLt handle that the GEMMs of each cached context share when one is alive: dropping the last GEMM
+    of a context would otherwise destroy it, and ``cublasLtDestroy`` waits for the whole device, which fails while any stream of the context is being
+    captured (on any thread, in any capture mode) and invalidates that capture. The handle is a few bytes of host state; it is made once per
+    context, by the first GEMM loaded in it."""
+    with _lock:
+        pending = [(dev, ctx) for dev, ctx in _contexts.items() if dev not in _cublaslt_handles]
+    for dev, ctx in pending:
+        existing = getattr(ctx, "cublaslt_handle", None)
+        handle = existing() if existing is not None else None
+        if handle is not None:
+            with _lock:
+                _cublaslt_handles.setdefault(dev, handle)
+
+
+def wait_for_workspaces() -> "list[tuple[tuple[Any, ...], Any]]":
+    """The cached workspaces, once they can be released (for :func:`release_caches`; ``tilefish.runtime.clear_caches`` waits for everything first, so
+    that a refusal releases nothing).
+
+    A workspace of a stream is allocated on that stream and used only on it, and PyTorch's caching allocator hands a freed block out again only to an
+    allocation on the same stream, which runs after the work queued on it before: as when the LRU evicts one, nothing is waited for, and the stream's
+    handle is not used (the stream may have been destroyed since). Every thread's per-thread default stream (``0x2``) is one stream to the allocator,
+    so the workspaces of ``0x2`` are released after the work of every thread's ``0x2``, waited for through the legacy stream: refused
+    (:class:`~tilefish.errors.TilefishRuntimeError`, nothing waited for) while a blocking stream of the device is capturing a CUDA graph."""
+    with _lock:
+        ws_items = list(_workspaces.items())
+    for dev in sorted({key[0] for key, _ in ws_items if isinstance(key[0], int) and isinstance(key[2], tuple)}):
+        synchronize_streams(dev, [2])
+    return ws_items
 
 
 def clear_caches() -> None:
-    """Synchronize devices with cached workspaces or zeroing kernels, then release all cached native handles and workspaces."""
+    """Release every cached native handle and workspace, never waiting for a whole device.
+
+    ``cuCtxSynchronize`` (``torch.cuda.synchronize``) fails while any stream of the context is being captured into a CUDA graph, on any thread and in
+    any capture mode, and invalidates that capture. The workspaces need no wait but those of the per-thread default stream (:func:`wait_for_workspaces`:
+    refused, nothing released, while a blocking stream of the device is capturing). The modules of the kernels and the zeroing kernels are not waited
+    for: their unload (``cuModuleUnload`` / ``cuLibraryUnload``, when the last handle drops) does not return before the launches of the module already
+    queued have run. The cuBLASLt handle a context's GEMMs share is kept (:func:`keep_cublaslt_handles`). It all runs with the calling thread's capture
+    mode ``THREAD_LOCAL`` (:func:`thread_local_capture_mode`), so that no call made here breaks another thread's capture."""
+    with thread_local_capture_mode():
+        release_caches(wait_for_workspaces())
+
+
+def release_caches(ws_items: "list[tuple[tuple[Any, ...], Any]]") -> None:
+    """The second half of :func:`clear_caches`, after :func:`wait_for_workspaces` gave ``ws_items``: called with the calling thread's capture mode
+    ``THREAD_LOCAL``."""
     global _workspace_mru_key
-    with _lock:
-        ws_items = list(_workspaces.items())
-        zk_items = list(_zero_kernels.items())
-        ctx_by_dev = dict(_contexts)
-        sync_devices = sorted(
-            {key[0] for key, _ in ws_items if isinstance(key[0], int)}
-            | {dev for dev, _ in zk_items if isinstance(dev, int)}
-        )
-    if sync_devices:
-        torch = sys.modules.get("torch")
-        if torch is not None and torch.cuda.is_initialized():
-            ndev = int(torch.cuda.device_count())
-            for dev in sync_devices:
-                if 0 <= dev < ndev:
-                    torch.cuda.synchronize(dev)
-        else:
-            for dev in sync_devices:
-                ctx = ctx_by_dev.get(dev)
-                if ctx is not None and hasattr(ctx, "synchronize"):
-                    ctx.synchronize()
+    keep_cublaslt_handles()
     with _lock:
         dropped_handles: "list[Any]" = [
             *list(_kernels.values()),
             *list(_gemms.values()),
             *list(_convs.values()),
+            *list(_zero_kernels.values()),
         ]
         _kernels.clear()
         _gemms.clear()
         _convs.clear()
-        for key, val in zk_items:
-            if _zero_kernels.get(key) is val:
-                del _zero_kernels[key]
-                dropped_handles.append(val)
-        for key, val in ws_items:
+        _zero_kernels.clear()
+        for key, val in ws_items:  # (a workspace of 0x2 cached after the wait stays: what uses it was not waited for)
             if _workspaces.get(key) is val:
                 del _workspaces[key]
                 dropped_handles.append(val)
@@ -114,10 +178,7 @@ def clear_caches() -> None:
         dropped_contexts = list(_contexts.values())
         _contexts.clear()
     # Clear snapshot and loop references first so handles drop before contexts.
-    zk_items.clear()
     ws_items.clear()
-    ctx_by_dev.clear()
-    ctx = None
     key = None
     val = None
     del dropped_handles
