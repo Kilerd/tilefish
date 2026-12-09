@@ -12,6 +12,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
 drv = pytest.importorskip("cuda.bindings.driver")
 
+import conv_kernels as ck  # noqa: E402
 import launch_kernels as lk  # noqa: E402
 import plan_model as pm  # noqa: E402
 from gpu_util import randn  # noqa: E402
@@ -30,7 +31,12 @@ def built(tmp_path_factory):
     d = tmp_path_factory.mktemp("stream_identity")
     scratch = runtime.export(lk.desc_scale, d / "scratch")
     gemm = runtime.export(pm.gemm_o, d / "gemm")
-    yield {"scratch": (d / "scratch", scratch.digest), "gemm": (d / "gemm", gemm.digest)}
+    conv = runtime.export(ck.conv_k7_dil, d / "conv")
+    yield {
+        "scratch": (d / "scratch", scratch.digest),
+        "gemm": (d / "gemm", gemm.digest),
+        "conv": (d / "conv", conv.digest),
+    }
     runtime.clear_caches()
 
 
@@ -56,17 +62,24 @@ def stream_with_handle(handle: int) -> "int | None":
     return None
 
 
+def _reset_workspace_cache() -> None:
+    """Clear the cached workspaces and reset the MRU key together."""
+    with _native_runtime._lock:
+        _native_runtime._workspaces.clear()
+        _native_runtime._workspace_mru_key = None
+
+
 def workspaces(kind: str) -> dict:
     """The cached workspaces of ``kind``, by identity of the tensor."""
     return {id(t): t for k, t in _native_runtime._workspaces.items() if k[1] == kind}
 
 
-@pytest.mark.parametrize("api", ["runner_int", "runner_external", "run", "gemm"])
+@pytest.mark.parametrize("api", ["runner_int", "runner_external", "run", "gemm", "conv"])
 def test_a_stream_given_a_destroyed_streams_handle_does_not_get_its_workspace(built, api):
     """A raw stream runs four launches behind a second of work, and is destroyed with them queued; the next stream made gets its handle, and its four
     launches start when that work ends, at the same time as the queued ones. Its launches get a workspace of their own (not the one the destroyed
     stream's queued launches use), and every result is right. ``api``: an ``OpRunner`` given ``stream=<int>``, the same runner on an
-    ``ExternalStream``, ``tilefish.run(mode="replay")`` (a kernel's scratch), and a pinned cuBLASLt GEMM (its workspace)."""
+    ``ExternalStream``, ``tilefish.run(mode="replay")`` (a kernel's scratch), a pinned cuBLASLt GEMM, and a pinned cuDNN convolution."""
     runtime.clear_caches()
     if api == "gemm":
         d, pin = built["gemm"]
@@ -80,6 +93,18 @@ def test_a_stream_given_a_destroyed_streams_handle_does_not_get_its_workspace(bu
         def launch(inp, raw, stream):
             with torch.cuda.stream(stream):
                 return tilefish.run(pm.gemm_o, inp, w, mode="replay", manifest=d, pin=pin)
+
+    elif api == "conv":
+        d, pin = built["conv"]
+        kind = "conv"
+        x, w = ck.operands(ck.conv_k7_dil, {"T": 64}, seed=1)
+        x2, _ = ck.operands(ck.conv_k7_dil, {"T": 64}, seed=3)
+        ref = tilefish.run(ck.conv_k7_dil, x, w, mode="replay", manifest=d, pin=pin)
+        ref2 = tilefish.run(ck.conv_k7_dil, x2, w, mode="replay", manifest=d, pin=pin)
+
+        def launch(inp, raw, stream):
+            with torch.cuda.stream(stream):
+                return tilefish.run(ck.conv_k7_dil, inp, w, mode="replay", manifest=d, pin=pin)
 
     else:
         d, pin = built["scratch"]
@@ -100,9 +125,9 @@ def test_a_stream_given_a_destroyed_streams_handle_does_not_get_its_workspace(bu
                 return tilefish.run(lk.desc_scale, inp, mode="replay", manifest=d, pin=pin, outputs=out)
 
     warm = torch.cuda.Stream()
-    for _ in range(4):  # (the driver does not always hand the handle out again soon enough: then once more, from an empty cache)
+    for attempt in range(4):  # (the driver does not always hand the handle out again soon enough: then once more, from an empty cache)
         torch.cuda.synchronize()
-        _native_runtime._workspaces.clear()
+        _reset_workspace_cache()
         launch(x, int(warm.cuda_stream), warm)  # (what a first call does once, outside the timed part)
         torch.cuda.synchronize()
         before = workspaces(kind)  # (the warm-up run's own)
@@ -111,7 +136,7 @@ def test_a_stream_given_a_destroyed_streams_handle_does_not_get_its_workspace(bu
         opened = torch.cuda.Event()
         done = torch.cuda.Event()
         with torch.cuda.stream(s_old):
-            torch.cuda._sleep(int(2e9))
+            torch.cuda._sleep(int(2e9) * (attempt + 1))
             opened.record(s_old)
         outs = [launch(x, old, s_old) for _ in range(4)]
         done.record(s_old)
@@ -120,18 +145,18 @@ def test_a_stream_given_a_destroyed_streams_handle_does_not_get_its_workspace(bu
         drv.cuStreamDestroy(drv.CUstream(old))
         new = stream_with_handle(old)
         if new is not None and not done.query():
-            break
+            s_new = torch.cuda.ExternalStream(new)
+            s_new.wait_event(opened)  # (its launches start when the work the queued ones wait for ends)
+            outs_new = [launch(x2, new, s_new) for _ in range(4)]
+            if not done.query():
+                used_by_new = {k: t for k, t in workspaces(kind).items() if k not in used_by_old and k not in before}
+                break
         torch.cuda.synchronize()
         if new is not None:
             drv.cuStreamDestroy(drv.CUstream(new))
     else:
         pytest.skip("the driver did not hand out the handle of the destroyed stream again while its launches were queued")
 
-    s_new = torch.cuda.ExternalStream(new)
-    s_new.wait_event(opened)  # (its launches start when the work the queued ones wait for ends)
-    outs_new = [launch(x2, new, s_new) for _ in range(4)]
-    assert not done.query(), "the destroyed stream's launches ran before the new stream's were enqueued"
-    used_by_new = {k: t for k, t in workspaces(kind).items() if k not in used_by_old and k not in before}
     torch.cuda.synchronize()
     drv.cuStreamDestroy(drv.CUstream(new))
 
