@@ -13,12 +13,46 @@ use crate::error::{runtime_err, to_py_err};
 
 static DRIVER: OnceLock<bool> = OnceLock::new();
 
+/// Minimum CUDA driver version that provides `cuStreamGetId` (CUDA 12.0: `major * 1000 + minor * 10`).
+const STREAM_ID_MIN_DRIVER: i32 = 12000;
+
+static DRIVER_VERSION: OnceLock<i32> = OnceLock::new();
+
 pub(crate) fn require_driver(py: Python<'_>) -> PyResult<()> {
     if *DRIVER.get_or_init(tilefish::driver_available) {
         Ok(())
     } else {
         Err(runtime_err(py, "no NVIDIA CUDA driver is available on this machine"))
     }
+}
+
+fn check_driver_version(version: i32, min_version: i32, symbol: &str) -> Result<(), Error> {
+    if version < min_version {
+        return Err(Error::Unsupported(format!(
+            "the CUDA driver of this machine is {}.{}, but {symbol} needs {}.{} or newer: update the driver",
+            version / 1000,
+            (version % 1000) / 10,
+            min_version / 1000,
+            (min_version % 1000) / 10,
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse drivers older than CUDA 12.0 before calling `cuStreamGetId` (cudarc panics when a
+/// dynamically loaded driver symbol is absent). Cached after the first successful query so the
+/// hot path makes zero driver calls.
+fn require_stream_id_driver(py: Python<'_>) -> PyResult<()> {
+    let version = if let Some(&v) = DRIVER_VERSION.get() {
+        v
+    } else {
+        let mut v = 0i32;
+        // SAFETY: `v` is a valid out-pointer; `require_driver` confirmed `libcuda` is loaded, and
+        // `cuDriverGetVersion` exists in every CUDA driver (callable before `cuInit`).
+        unsafe { sys::cuDriverGetVersion(&mut v) }.result().map_err(|e| driver_err(py, "cuDriverGetVersion", e))?;
+        *DRIVER_VERSION.get_or_init(|| v)
+    };
+    check_driver_version(version, STREAM_ID_MIN_DRIVER, "cuStreamGetId").map_err(|e| to_py_err(py, e))
 }
 
 fn driver_err(py: Python<'_>, call: &'static str, source: DriverError) -> PyErr {
@@ -142,12 +176,10 @@ impl ScopedPrimaryCtx {
         }
         let mut previous: CUcontext = std::ptr::null_mut();
         // SAFETY: `previous` is a valid out-pointer; driver is initialized.
-        unsafe { sys::cuCtxGetCurrent(&mut previous) }
-            .result()
-            .map_err(|e| driver_err(py, "cuCtxGetCurrent", e))?;
+        unsafe { sys::cuCtxGetCurrent(&mut previous) }.result().map_err(|e| driver_err(py, "cuCtxGetCurrent", e))?;
         // SAFETY: primary context is active; balanced by `primary_ctx::release` on drop (or error below).
-        let pctx = unsafe { result::primary_ctx::retain(dev) }
-            .map_err(|e| driver_err(py, "cuDevicePrimaryCtxRetain", e))?;
+        let pctx =
+            unsafe { result::primary_ctx::retain(dev) }.map_err(|e| driver_err(py, "cuDevicePrimaryCtxRetain", e))?;
         // SAFETY: `pctx` is a live retained context; restored to `previous` on drop.
         if let Err(e) = unsafe { result::ctx::set_current(pctx) } {
             // SAFETY: balances `primary_ctx::retain` above.
@@ -188,7 +220,11 @@ pub(crate) fn stream_is_capturing(py: Python<'_>, stream_ptr: usize, device: Opt
         sys::CUresult::CUDA_ERROR_NOT_INITIALIZED => Ok(false),
         sys::CUresult::CUDA_ERROR_INVALID_CONTEXT => {
             let Some(dev_idx) = device else {
-                return Err(driver_err(py, "cuStreamIsCapturing", DriverError(sys::CUresult::CUDA_ERROR_INVALID_CONTEXT)));
+                return Err(driver_err(
+                    py,
+                    "cuStreamIsCapturing",
+                    DriverError(sys::CUresult::CUDA_ERROR_INVALID_CONTEXT),
+                ));
             };
             let Some(_guard) = ScopedPrimaryCtx::enter_if_active(py, dev_idx)? else {
                 return Ok(false);
@@ -206,13 +242,16 @@ pub(crate) fn stream_is_capturing(py: Python<'_>, stream_ptr: usize, device: Opt
 /// The id of the stream a raw `CUstream` handle names (`cuStreamGetId`, CUDA 12.0 and later: unique among the streams
 /// of the process and never given to another one, unlike the handle, which the driver hands to the next stream it makes
 /// as soon as the stream it named is destroyed, even with work still queued on it). The legacy and per-thread default
-/// streams (`0`/`0x1`, `0x2`) answer for the calling thread's current context. When `device` is given and the calling
-/// thread has no current `CUcontext` (`CUDA_ERROR_INVALID_CONTEXT`), that device's active primary context is made
-/// current for the query alone, as [`stream_is_capturing`] does. The handle must name a live stream.
+/// streams (`0`/`0x1`, `0x2`) answer for the calling thread's current context; note that querying the legacy default
+/// stream (`0`/`0x1`) while a blocking stream is capturing a CUDA graph returns `CUDA_ERROR_STREAM_CAPTURE_IMPLICIT`
+/// and invalidates that capture. When `device` is given and the calling thread has no current `CUcontext`
+/// (`CUDA_ERROR_INVALID_CONTEXT`), that device's active primary context is made current for the query alone, as
+/// [`stream_is_capturing`] does. The handle must name a live stream.
 #[pyfunction]
 #[pyo3(signature = (stream_ptr, device=None))]
 pub(crate) fn stream_id(py: Python<'_>, stream_ptr: usize, device: Option<i32>) -> PyResult<u64> {
     require_driver(py)?;
+    require_stream_id_driver(py)?;
     let mut id: std::ffi::c_ulonglong = 0;
     // SAFETY: caller provides a live CUstream handle; `id` is a valid out-pointer.
     match unsafe { sys::cuStreamGetId(stream_ptr as CUstream, &mut id) } {
@@ -225,7 +264,7 @@ pub(crate) fn stream_id(py: Python<'_>, stream_ptr: usize, device: Option<i32>) 
             let Some(_guard) = ScopedPrimaryCtx::enter_if_active(py, dev_idx)? else {
                 return Err(invalid());
             };
-            // SAFETY: `dev_idx`'s primary context is current on this thread; `id` is a valid out-pointer.
+            // SAFETY: caller provides a live CUstream handle; `dev_idx`'s primary context is current on this thread; `id` is a valid out-pointer.
             unsafe { sys::cuStreamGetId(stream_ptr as CUstream, &mut id) }
                 .result()
                 .map_err(|e| driver_err(py, "cuStreamGetId", e))?;
