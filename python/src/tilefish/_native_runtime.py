@@ -334,11 +334,26 @@ def context_for(device_index: int) -> Any:
     return ctx
 
 
-def _workspace_stream_key(stream_id: int) -> "int | tuple[int, int]":
-    """Cache key for per-stream workspaces (``0x2`` is keyed with thread id, though concurrent multi-threaded
-    use of ``0x2`` remains unsafe under PyTorch's caching allocator; use explicit ``torch.cuda.Stream()``).
+def _workspace_stream_key(torch: Any, stream: Any, handle: int, device_index: int) -> "int | tuple[int, int]":
+    """The stream part of a cached workspace's key: what tells ``stream`` (raw handle ``handle``) apart from every other stream, for as long as the
+    entry lives.
+
+    - The legacy default stream (``0``, and ``CU_STREAM_LEGACY``) and torch's own streams (its pools': an odd ``stream_id``; torch never destroys
+      one): the handle, with no driver call.
+    - The per-thread default stream (``0x2``): ``(2, thread id)``, though concurrent multi-threaded use of ``0x2`` remains unsafe under PyTorch's
+      caching allocator, which pools every thread's ``0x2`` under that one handle (use explicit ``torch.cuda.Stream()``).
+    - Any other stream (a ``torch.cuda.ExternalStream``, a raw handle given as ``stream=``): its owner may destroy it while work is still queued on
+      it, and the driver then hands its handle to the next stream it makes, so a key by handle would give that stream the workspace the destroyed
+      stream's queued launches still use. It is told apart by its id (``cuStreamGetId``: unique among the streams of the process and never reused;
+      every CUDA version tilefish supports has it, and a failing query raises), as ``-1 - id``, which no handle equals.
+
+    The stand-ins for torch of CPU tests (no ``torch._C``) keep the handle.
     """
-    return (2, threading.get_ident()) if stream_id == 2 else stream_id
+    if handle == 2:
+        return (2, threading.get_ident())
+    if handle <= 1 or int(getattr(stream, "stream_id", 0)) & 1 or getattr(torch, "_C", None) is None:
+        return handle
+    return -1 - int(_native.stream_id(handle, device_index))
 
 
 def _evict_workspace_lru_locked(device_index: int, kind: str) -> "list[Any]":
@@ -395,7 +410,9 @@ def _workspace_tensor(
     """Per-stream 256-byte-aligned `uint8` CUDA workspace of at least ``max(nbytes, 1)`` bytes.
 
     In eager execution, each CUDA stream caches and grows its own buffer; same-stream FIFO ordering keeps
-    reuse, growth, and LRU eviction safe without cross-stream synchronization. Each ``(device, kind)``
+    reuse, growth, and LRU eviction safe without cross-stream synchronization. A stream torch did not make is
+    told apart by its id, not its handle (:func:`_workspace_stream_key`): a stream that gets the handle of one
+    destroyed with launches still queued does not get that stream's buffer. Each ``(device, kind)``
     retains at most :data:`_MAX_WORKSPACES_PER_KIND` (8) most-recently-used stream entries, dropping
     references to older entries so PyTorch's caching allocator can reclaim their device memory on each
     stream's FIFO timeline. Per-thread default stream ``0x2`` entries do not participate in LRU eviction
@@ -424,7 +441,7 @@ def _workspace_tensor(
                     return torch.empty(want, dtype=torch.uint8, device=f"cuda:{device_index}")
             return torch.empty(want, dtype=torch.uint8, device=f"cuda:{device_index}")
         is_ptds = eff_stream_id == 2
-        key = (device_index, kind, (2, threading.get_ident()) if is_ptds else eff_stream_id)
+        key = (device_index, kind, _workspace_stream_key(torch, eff_stream, eff_stream_id, device_index))
         with _lock:
             buf = _workspaces.get(key)
             if buf is not None and not is_ptds and _workspace_mru_key != key:

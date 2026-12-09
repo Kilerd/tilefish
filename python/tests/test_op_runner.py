@@ -1173,6 +1173,47 @@ def test_workspace_tensor_lru_eviction_and_ptds_exemption(monkeypatch):
         assert _native_runtime._workspaces == {}
 
 
+def test_workspace_stream_key_tells_a_stream_torch_did_not_make_apart_by_its_id(monkeypatch):
+    """The stream part of a workspace key: the handle for the legacy default stream (``0``, ``CU_STREAM_LEGACY``) and torch's own streams (odd
+    ``stream_id``), with no driver call; ``(2, thread id)`` for the per-thread default stream; ``-1 - cuStreamGetId`` for any other stream, so two
+    streams the driver gave one handle in turn get different keys, neither equal to a handle; the handle for a torch stand-in without ``torch._C``."""
+    import threading
+
+    from tilefish import _native_runtime
+
+    ids: dict[int, int] = {}
+    asked: list[tuple[int, int]] = []
+
+    def stream_id(handle, device=None):
+        asked.append((handle, device))
+        return ids[handle]
+
+    monkeypatch.setattr(_native_runtime, "_native", SimpleNamespace(stream_id=stream_id))
+    real_torch = SimpleNamespace(_C=object())
+    key = _native_runtime._workspace_stream_key
+
+    def stream(handle, stream_id=0):
+        return SimpleNamespace(cuda_stream=handle, stream_id=stream_id)
+
+    assert key(real_torch, stream(0), 0, 0) == 0
+    assert key(real_torch, stream(1), 1, 0) == 1
+    assert key(real_torch, stream(2), 2, 0) == (2, threading.get_ident())
+    torch_own = 0x7F0000001000
+    assert key(real_torch, stream(torch_own, stream_id=(5 << 5) | 3), torch_own, 0) == torch_own
+    assert key(real_torch, stream(torch_own, stream_id=(5 << 5) | 1), torch_own, 0) == torch_own
+    assert asked == []
+
+    raw = 0x7F0000002000
+    ids[raw] = 7
+    first = key(real_torch, stream(raw), raw, 1)
+    ids[raw] = 9  # (that stream destroyed, the driver gave its handle to a new one)
+    second = key(real_torch, stream(raw, stream_id=raw), raw, 1)  # (torch gives an ExternalStream its handle as stream_id: even)
+    assert (first, second) == (-8, -10)
+    assert asked == [(raw, 1), (raw, 1)]
+    assert key(SimpleNamespace(), stream(raw), raw, 0) == raw
+    assert len(asked) == 2
+
+
 def test_op_runner_ext_stream_cache_lru_and_threads_cpu():
     """OpRunner's 64-entry raw-stream ExternalStream cache uses LRU eviction (not FIFO) and is thread-safe."""
     import contextlib

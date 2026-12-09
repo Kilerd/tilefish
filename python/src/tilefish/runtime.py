@@ -2097,10 +2097,13 @@ class OpRunner:
         with a ``.cuda_stream`` attribute, or a non-negative raw CUDA stream handle ``int``. Raw handles avoid
         constructing a stream wrapper when no output or scratch allocation needs one, and otherwise reuse a
         bounded per-runner LRU cache of non-owning ``ExternalStream`` handles keyed by stream handle on the bound
-        device. When ``outputs=None``, output tensors are allocated on ``stream`` so PyTorch's caching allocator tracks
-        their lifetime on the launching stream. Shared workspace buffers are cached per device, per kind, and per stream
-        (each ``(device, kind)`` keeps at most the 8 most recently used streams by LRU; per-thread default stream ``0x2``
-        entries are not evicted by LRU and are released by ``clear_caches()``);
+        device (a non-owning wrapper of a handle is the same for whichever stream the handle names). When
+        ``outputs=None``, output tensors are allocated on ``stream`` so PyTorch's caching allocator tracks their lifetime
+        on the launching stream. Shared workspace buffers are cached per device, per kind, and per stream; a stream torch
+        did not make (a raw handle, an ``ExternalStream``) is told apart by its id (``cuStreamGetId``), not its handle,
+        which the driver hands to a new stream as soon as the stream it named is destroyed, even with launches still
+        queued on it (each ``(device, kind)`` keeps at most the 8 most recently used streams by LRU; per-thread
+        default stream ``0x2`` entries are not evicted by LRU and are released by ``clear_caches()``);
         concurrent multi-threaded use of the per-thread default stream ``0x2`` is unsafe (PyTorch's caching
         allocator treats every thread's ``0x2`` as one stream — use an explicit ``torch.cuda.Stream()`` per
         thread). While the launching stream is capturing a CUDA graph (``torch.cuda.graph`` /

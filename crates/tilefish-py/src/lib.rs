@@ -43,6 +43,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Phase 2: CUDA context & library queries
     m.add_function(wrap_pyfunction!(context::driver_available, m)?)?;
     m.add_function(wrap_pyfunction!(context::stream_is_capturing, m)?)?;
+    m.add_function(wrap_pyfunction!(context::stream_id, m)?)?;
     m.add_function(wrap_pyfunction!(context::exchange_stream_capture_mode, m)?)?;
     m.add_function(wrap_pyfunction!(context::this_thread_is_capturing, m)?)?;
     m.add_function(wrap_pyfunction!(context::bind_primary_context, m)?)?;
