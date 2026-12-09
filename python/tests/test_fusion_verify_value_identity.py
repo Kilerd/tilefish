@@ -225,3 +225,52 @@ def test_ops_indexing_store_and_options_reject_value_without_calling_value_eq():
 
     assert len(ctx.nodes) == nodes_before
 
+
+def test_ops_invalid_non_value_arguments_preserve_error_messages():
+    """Non-Value invalid arguments to indexing, store, and option checks preserve their original error messages."""
+    M, N = Dim("MNV"), Dim("NNV")
+    ctx = TraceContext("ops_non_value_checks", "kernel")
+    x = ctx.new_value(Tensor[M, N, f32], name="x", access="in", is_param=True)
+    out = ctx.new_value(Tensor[M, N, f32], name="out", access="inout", is_param=True)
+    idx = ctx.new_value(Tensor[M, i32], name="idx", access="in", is_param=True)
+    nodes_before = len(ctx.nodes)
+
+    # Indexing: non-full slices, multiple ellipses, and non-integer indices.
+    for bad_slice in (slice(0, None), slice(None, 1), slice(None, None, 1)):
+        with pytest.raises(TilefishTypeError, match=r"indexing %x: only integers, ':' and '\.\.\.' are indices"):
+            _ = x[bad_slice]
+    with pytest.raises(TilefishTypeError, match=r"indexing: at most one \.\.\. is allowed"):
+        _ = x[..., ...]
+    for bad_idx in (True, "0", 1.5):
+        with pytest.raises(TilefishTypeError, match=r"indexing %x: an index must be a python int, ':' or '\.\.\.', got"):
+            _ = x[bad_idx]
+
+    # Store: non-full slices and non-slice indices.
+    for bad_key in (slice(0, None), slice(None, 1), slice(None, None, 1), 0):
+        with pytest.raises(TilefishTypeError, match=r"store into 'out': only whole-tensor assignment"):
+            out[bad_key] = x
+
+    # Option checks: non-DType scalars/strings and out-of-set values.
+    for bad_dt in ("i32", 32, True, f32):
+        with pytest.raises(TilefishTypeError, match=r"iota: dtype must be i32 or i64, got"):
+            tilefish.iota(x, dtype=bad_dt)
+        with pytest.raises(TilefishTypeError, match=r"argmax: dtype must be i32 or i64, got"):
+            x.argmax(-1, dtype=bad_dt)
+    for bad_nan in ("invalid", 123, True):
+        with pytest.raises(TilefishTypeError, match=r"to: nan must be 'canonical' or 'preserve', got"):
+            x.to(bf16, nan=bad_nan)
+    for bad_round in ("invalid", 123, True):
+        with pytest.raises(TilefishTypeError, match=r"to: rounding must be one of \['rn', 'rz', 'rd', 'ru'\], got"):
+            x.to(i32, rounding=bad_round)
+    for bad_oob in ("invalid", 123, True):
+        with pytest.raises(TilefishTypeError, match=r"gather_rows: oob must be 'zero' or 'clamp', got"):
+            tilefish.gather_rows(x, idx, oob=bad_oob)
+
+    # Identity lookup helper still raises ValueError when the target is absent.
+    other = ctx.new_value(Tensor[M, N, f32], name="other")
+    with pytest.raises(ValueError, match="is not in sequence"):
+        _fusion._index_by_identity([x, out], other)
+
+    assert len(ctx.nodes) == nodes_before
+
+

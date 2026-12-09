@@ -3,6 +3,8 @@
 No ``from __future__ import annotations`` here: tilefish evaluates annotations at declaration.
 """
 
+import gc
+
 import pytest
 
 pytestmark = pytest.mark.gpu
@@ -16,6 +18,16 @@ from gpu_util import same_bytes  # noqa: E402
 
 import tilefish  # noqa: E402
 from tilefish import DevScalar, Dim, Tensor, _fusion, bf16, f32, i32, runtime  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_gpu_state():
+    """Explicitly release tilefish caches and PyTorch cached VRAM after each test instead of relying on file order."""
+    yield
+    runtime.clear_caches()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def test_gpu_verify_hooked_and_out_of_order_value_identity(tmp_path):

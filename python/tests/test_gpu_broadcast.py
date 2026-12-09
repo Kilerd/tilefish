@@ -5,6 +5,8 @@
 reference; ``jit``, ``replay`` and ``reference`` agree, alone and in a plan.
 """
 
+import gc
+
 import pytest
 
 pytestmark = pytest.mark.gpu
@@ -21,6 +23,20 @@ from tilefish import Dim, InOut, Tensor, bf16, runtime  # noqa: E402
 
 BF16 = torch.bfloat16
 CUDA = "cuda"
+
+
+@pytest.fixture(autouse=True)
+def _clean_cuda_memory():
+    """Reclaim cached native handles and PyTorch VRAM before and after multi-GiB broadcast tests."""
+    runtime.clear_caches()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    yield
+    runtime.clear_caches()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def patterns():

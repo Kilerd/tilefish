@@ -46,6 +46,15 @@ if not torch.cuda.is_available():
     pytest.skip("no CUDA device available", allow_module_level=True)
 
 
+def _reset_workspace_cache() -> None:
+    """Clear `_native_runtime._workspaces` and reset `_workspace_mru_key` together."""
+    from tilefish import _native_runtime
+
+    with _native_runtime._lock:
+        _native_runtime._workspaces.clear()
+        _native_runtime._workspace_mru_key = None
+
+
 # -- test kernels --------------------------------------------------------------------------------------------
 
 N_DYN = Dim("N", divisible_by=16)
@@ -547,7 +556,7 @@ def test_prepare_op_scratch_growth_on_target_stream_does_not_reuse_busy_current_
     # Warm both streams so neither launch triggers a synchronizing cudaMalloc, then drop cached scratch.
     runner(x_med, outputs=y_pre, stream=s2)
     s2.synchronize()
-    _native_runtime._workspaces.clear()
+    _reset_workspace_cache()
 
     with torch.cuda.stream(s1):
         tmp = torch.ones(1024, dtype=torch.float32, device="cuda")  # 4096 bytes, matching x_med scratch block size
@@ -651,7 +660,7 @@ def test_prepare_op_and_run_scratch_two_step_cross_stream_isolation(tmp_path, ap
     s_right.synchronize()
     _launch(y1, s_left)
     s_left.synchronize()
-    _native_runtime._workspaces.clear()
+    _reset_workspace_cache()
 
     with torch.cuda.stream(s_left):
         tmp = torch.ones(1024, dtype=torch.float32, device="cuda")
@@ -1009,7 +1018,7 @@ def test_cuda_graph_scratch_pooled_stream_alias_isolated(tmp_path, api):
     y64 = torch.empty_like(x64)
 
     # Part A (eager-before-capture UAF): warm on aliased -> bare capture -> grow on aliased -> victims -> replay.
-    _native_runtime._workspaces.clear()
+    _reset_workspace_cache()
     _launch_desc_scale(api, runner, m_dir, m.digest, x64, y64, stream=aliased)
     torch.cuda.synchronize()
     p_ptr = _native_runtime._workspaces[(0, "kernel_scratch", int(aliased.cuda_stream))].data_ptr()
@@ -1038,7 +1047,7 @@ def test_cuda_graph_scratch_pooled_stream_alias_isolated(tmp_path, api):
     ok_a = bool(torch.equal(y64, x64 * 2.0))
 
     # Part B (capture-before-eager pool isolation): cold bare capture must not write to _workspaces or share with aliased eager.
-    _native_runtime._workspaces.clear()
+    _reset_workspace_cache()
     y64_b = torch.empty_like(x64)
     g2 = torch.cuda.CUDAGraph(keep_graph=True)
     try:
@@ -1149,7 +1158,7 @@ def test_cuda_graph_scratch_multistream_raw_stream_and_lib_workspaces(tmp_path):
     yb = torch.empty_like(xb)
 
     for api in ("runner", "run"):
-        _native_runtime._workspaces.clear()
+        _reset_workspace_cache()
         g_fork = torch.cuda.CUDAGraph(keep_graph=True)
         try:
             with torch.cuda.graph(g_fork, stream=s_main):
@@ -1185,7 +1194,7 @@ def test_cuda_graph_scratch_multistream_raw_stream_and_lib_workspaces(tmp_path):
             )
 
     # 2. Raw int stream handle passed to OpRunner (both cur_stream == s and cur_stream != s).
-    _native_runtime._workspaces.clear()
+    _reset_workspace_cache()
     x64 = torch.randn((64, 64), dtype=torch.float32, device="cuda")
     y64 = torch.empty_like(x64)
     runner(x64, outputs=y64, stream=s_main)
@@ -1256,7 +1265,7 @@ def test_cuda_graph_scratch_multistream_raw_stream_and_lib_workspaces(tmp_path):
         ref_g_big = tilefish.run(g_big, a_g, b_g, mode="replay", manifest=d_g2, pin=mg2.digest)
         ref_g_small = tilefish.run(g_small, a_g, b_g, mode="replay", manifest=d_g1, pin=mg1.digest)
     torch.cuda.synchronize()
-    _native_runtime._workspaces.clear()
+    _reset_workspace_cache()
 
     with torch.cuda.stream(s_main):
         tilefish.run(g_small, a_g, b_g, mode="replay", manifest=d_g1, pin=mg1.digest)
@@ -1286,7 +1295,7 @@ def test_cuda_graph_scratch_multistream_raw_stream_and_lib_workspaces(tmp_path):
         gg_big.replay()
         torch.cuda.synchronize()
 
-        _native_runtime._workspaces.clear()
+        _reset_workspace_cache()
         with torch.cuda.graph(gg_cold):
             out_g_cold = tilefish.run(g_small, a_g, b_g, mode="replay", manifest=d_g1, pin=mg1.digest)
         torch.cuda.synchronize()
@@ -1337,7 +1346,7 @@ def test_cuda_graph_scratch_multistream_raw_stream_and_lib_workspaces(tmp_path):
         ref_c_big = tilefish.run(c_big, x_c, w_c, mode="replay", manifest=d_c2, pin=mc2.digest)
         ref_c_small = tilefish.run(c_small, x_c, w_c, mode="replay", manifest=d_c1, pin=mc1.digest)
     torch.cuda.synchronize()
-    _native_runtime._workspaces.clear()
+    _reset_workspace_cache()
 
     with torch.cuda.stream(s_main):
         tilefish.run(c_small, x_c, w_c, mode="replay", manifest=d_c1, pin=mc1.digest)
@@ -1367,7 +1376,7 @@ def test_cuda_graph_scratch_multistream_raw_stream_and_lib_workspaces(tmp_path):
         gc_big.replay()
         torch.cuda.synchronize()
 
-        _native_runtime._workspaces.clear()
+        _reset_workspace_cache()
         with torch.cuda.graph(gc_cold):
             out_c_cold = tilefish.run(c_small, x_c, w_c, mode="replay", manifest=d_c1, pin=mc1.digest)
         torch.cuda.synchronize()
@@ -1512,7 +1521,7 @@ def test_cuda_graph_scratch_ptds_fresh_thread_and_blocking_capture(tmp_path):
         assert "exc" not in t1_res and t1_res.get("replay_ok") is True, f"mode={mode}: T1 capture failed: {t1_res}"
 
     # 3. Direct CUDA graph capture on 0x2 (ExternalStream(2)) bypasses the eager 0x2 cache and allocates from the graph pool.
-    _native_runtime._workspaces.clear()
+    _reset_workspace_cache()
     ptds = torch.cuda.ExternalStream(2)
     y_ptds = torch.full_like(x, float("nan"))
     runner(x, outputs=y_ptds, stream=ptds)
@@ -1967,7 +1976,7 @@ def test_workspace_lru_bounds_entries_and_memory_and_reuses_evicted_streams(tmp_
     assert len([k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch")]) == 8
 
     # 2. CUDA graph capture on both a cold 9th stream and a cached stream leaves a full 8-entry cache untouched.
-    _native_runtime._workspaces.clear()
+    _reset_workspace_cache()
     for i in range(8):
         runner(x, outputs=y, stream=streams[i])
     torch.cuda.synchronize()
@@ -2012,7 +2021,7 @@ def test_workspace_lru_bounds_entries_and_memory_and_reuses_evicted_streams(tmp_
     ref_g = tilefish.run(g_lru, a_g, b_g, mode="replay", manifest=d_lib, pin=m_lib.digest)
     ref_c = tilefish.run(c_lru, x_c, w_c, mode="replay", manifest=d_lib, pin=m_lib.digest)
     torch.cuda.synchronize()
-    _native_runtime._workspaces.clear()
+    _reset_workspace_cache()
     gc.collect()
     torch.cuda.empty_cache()
     alloc_before = torch.cuda.memory_allocated()
@@ -2078,21 +2087,26 @@ def test_workspace_lru_concurrent_streams_and_ptds_eviction_safety(tmp_path):
     for s in streams:
         runner(xs[0], outputs=tmp_y, stream=s)
     torch.cuda.synchronize()
-    _native_runtime._workspaces.clear()
 
-    wave1 = [torch.full_like(xs[i], float("nan")) for i in range(16)]
-    wave2 = [torch.full_like(xs[i], float("nan")) for i in range(16)]
-    with torch.cuda.stream(gate_stream):
-        torch.cuda._sleep(1_200_000_000)
-        gate = torch.cuda.Event()
-        gate.record(gate_stream)
-    for s in streams:
-        s.wait_event(gate)
-    for i in range(16):
-        runner(xs[i], outputs=wave1[i], stream=streams[i])
-    for i in range(16):
-        runner(xs[(i + 1) % 16], outputs=wave2[i], stream=streams[i])
-    assert not gate.query(), "gated launches drained before eviction churn completed"
+    for attempt in range(3):
+        _reset_workspace_cache()
+        wave1 = [torch.full_like(xs[i], float("nan")) for i in range(16)]
+        wave2 = [torch.full_like(xs[i], float("nan")) for i in range(16)]
+        with torch.cuda.stream(gate_stream):
+            torch.cuda._sleep(1_200_000_000 * (2**attempt))
+            gate = torch.cuda.Event()
+            gate.record(gate_stream)
+        for s in streams:
+            s.wait_event(gate)
+        for i in range(16):
+            runner(xs[i], outputs=wave1[i], stream=streams[i])
+        for i in range(16):
+            runner(xs[(i + 1) % 16], outputs=wave2[i], stream=streams[i])
+        if not gate.query():
+            break
+        torch.cuda.synchronize()
+    else:
+        pytest.fail("gated launches drained before eviction churn completed across 3 attempts")
     torch.cuda.synchronize()
     assert sum(not bool(torch.equal(wave1[i], refs[i])) for i in range(16)) == 0
     assert sum(not bool(torch.equal(wave2[i], refs[(i + 1) % 16])) for i in range(16)) == 0
@@ -2134,7 +2148,7 @@ def test_workspace_lru_concurrent_streams_and_ptds_eviction_safety(tmp_path):
 
     # 3. 0x2 safety: Thread A queues slow work on 0x2 while Thread B churns 16 normal streams and 10 other threads
     #    concurrently allocate and launch on 0x2. Thread A's 0x2 cache entry must never be evicted and outputs must be exact.
-    _native_runtime._workspaces.clear()
+    _reset_workspace_cache()
     with torch.cuda.stream(torch.cuda.ExternalStream(2)):
         seed = torch.empty(16 << 20, dtype=torch.uint8, device="cuda")
     torch.cuda.synchronize()
@@ -2230,6 +2244,64 @@ def test_workspace_lru_concurrent_streams_and_ptds_eviction_safety(tmp_path):
     assert ptds_count >= len(set(ptds_tids) | {int(a_state["tid"])})
     assert ptds_other_errors == [], f"other 0x2 threads failed: {ptds_other_errors}"
     assert sum(not bool(torch.equal(t, refs[0])) for t in ya) == 0
+    _native_runtime.clear_caches()
+
+
+def test_workspace_lru_legacy_stream_zero_eviction_safety(tmp_path):
+    """Legacy default stream 0 participates in the 8-stream LRU cap, stays exact when evicted while work is queued,
+    and produces exact outputs when re-used after eviction."""
+    from tilefish import _native_runtime
+
+    m_dir = tmp_path / "manifest_ws_lru_legacy0"
+    m = runtime.export(lk.desc_scale, m_dir)
+    _native_runtime.clear_caches()
+    runner = runtime.prepare_op(lk.desc_scale, manifest=m_dir, pin=m.digest)
+
+    streams = _distinct_cuda_streams(8)
+    rows = 64 * 256
+    x0 = torch.randn((rows, 64), dtype=torch.float32, device="cuda") + 1.0
+    x1 = torch.randn((rows, 64), dtype=torch.float32, device="cuda") + 2.0
+    ref0, ref1 = x0 * 2.0, x1 * 2.0
+
+    # Warm allocator on stream 0 and the 8 non-blocking streams so gated launches do not block on cudaMalloc.
+    tmp_y = torch.empty_like(x0)
+    runner(x0, outputs=tmp_y, stream=0)
+    for s in streams:
+        runner(x1, outputs=tmp_y, stream=s)
+    torch.cuda.synchronize()
+
+    legacy_key = (0, "kernel_scratch", 0)
+    for attempt in range(3):
+        _reset_workspace_cache()
+        y0 = torch.full_like(x0, float("nan"))
+        ys = [torch.full_like(x1, float("nan")) for _ in range(8)]
+        done0 = torch.cuda.Event()
+        with torch.cuda.stream(torch.cuda.default_stream()):
+            torch.cuda._sleep(800_000_000 * (2**attempt))
+            runner(x0, outputs=y0, stream=0)
+            done0.record(torch.cuda.default_stream())
+        assert legacy_key in _native_runtime._workspaces
+        for i, s in enumerate(streams):
+            runner(x1, outputs=ys[i], stream=s)
+        if not done0.query():
+            break
+        torch.cuda.synchronize()
+    else:
+        pytest.fail("legacy stream 0 finished before 8 non-blocking streams evicted its workspace")
+
+    assert legacy_key not in _native_runtime._workspaces
+    assert len([k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch")]) == 8
+    torch.cuda.synchronize()
+    assert torch.equal(y0, ref0)
+    assert all(torch.equal(t, ref1) for t in ys)
+
+    # Re-running on legacy stream 0 after eviction produces exact output and keeps the 8-stream cap.
+    y0_again = torch.full_like(x0, float("nan"))
+    runner(x0, outputs=y0_again, stream=0)
+    torch.cuda.synchronize()
+    assert torch.equal(y0_again, ref0)
+    assert legacy_key in _native_runtime._workspaces
+    assert len([k for k in _native_runtime._workspaces if k[:2] == (0, "kernel_scratch")]) == 8
     _native_runtime.clear_caches()
 
 

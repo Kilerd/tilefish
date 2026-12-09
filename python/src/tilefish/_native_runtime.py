@@ -413,13 +413,18 @@ def _workspace_tensor(
     reuse, growth, and LRU eviction safe without cross-stream synchronization. A stream torch did not make is
     told apart by its id, not its handle (:func:`_workspace_stream_key`): a stream that gets the handle of one
     destroyed with launches still queued does not get that stream's buffer. Each ``(device, kind)``
-    retains at most :data:`_MAX_WORKSPACES_PER_KIND` (8) most-recently-used stream entries, dropping
-    references to older entries so PyTorch's caching allocator can reclaim their device memory on each
-    stream's FIFO timeline. Per-thread default stream ``0x2`` entries do not participate in LRU eviction
-    (they remain until :func:`clear_caches`) because PyTorch's caching allocator pools all threads' ``0x2``
-    allocations under one stream handle, so evicting one thread's ``0x2`` entry could hand its memory to
-    another thread while earlier ``0x2`` work is still in flight. Concurrent multi-threaded use of ``0x2``
-    remains unsafe regardless (callers should give each thread an explicit ``torch.cuda.Stream()``).
+    retains at most :data:`_MAX_WORKSPACES_PER_KIND` (8) most-recently-used non-``0x2`` stream entries,
+    dropping references to older entries so PyTorch's caching allocator can reclaim their device memory on each
+    stream's FIFO timeline. This cap bounds *allocated* memory: evicted buffers return to PyTorch's caching
+    allocator (remaining counted in ``torch.cuda.memory_reserved()``), where they are reclaimed automatically
+    under in-process memory pressure or released via ``torch.cuda.empty_cache()``; when multiple processes
+    share a GPU, call ``torch.cuda.empty_cache()`` or bound the number of streams. Per-thread default stream
+    ``0x2`` entries are tracked outside the 8-stream LRU cap and do not participate in LRU eviction (a ``0x2``
+    entry is only replaced when it grows or released by :func:`clear_caches`) because PyTorch's caching
+    allocator pools all threads' ``0x2`` allocations under one stream handle, so evicting one thread's ``0x2``
+    entry could hand its memory to another thread while earlier ``0x2`` work is still in flight. Concurrent
+    multi-threaded use of ``0x2`` remains unsafe regardless (callers should give each thread an explicit
+    ``torch.cuda.Stream()``).
 
     While the launching stream is capturing a CUDA graph (``torch.cuda.graph`` / ``torch.cuda.CUDAGraph``),
     the per-stream cache is neither read nor written: a fresh tensor is allocated on that stream from the
