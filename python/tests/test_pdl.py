@@ -148,6 +148,64 @@ def test_by_arch_impl_supports_mixed_launch_pdl(tmp_path):
     assert p_103.launch_pdl is True and p_80.launch_pdl is False
 
 
+def test_by_arch_mixed_launch_pdl_export_and_fallback_sm80_refusal(tmp_path, monkeypatch):
+    compiler = fake_compile.install(monkeypatch)
+    triton = fake_compile.fake_triton.triton
+
+    @triton.jit
+    def scale_pdl_k(x, y, n):
+        pass
+
+    @triton.jit
+    def scale_plain_k(x, y, n):
+        pass
+
+    # fallback with launch_pdl=True targeting sm_80 is refused before invoking the compiler
+    @tilefish.extern(
+        by_arch={"sm_103": tilefish.impl(triton=scale_pdl_k, num_warps=4, launch_pdl=True)},
+        fallback=tilefish.impl(triton=scale_pdl_k, num_warps=4, launch_pdl=True),
+        grid=lambda N: (tilefish.cdiv(N, 256),),
+    )
+    def fallback_pdl(x: Tensor[N, f32], y: Out[Tensor[N, f32]], n: N): ...
+
+    (bad_spec_80,) = compile_specs(fallback_pdl, arch="sm_80")
+    with pytest.raises(TilefishBuildError, match="sm_90"):
+        build(bad_spec_80, arch="sm_80", fn=scale_pdl_k, cache=False)
+    assert compiler.count == 0
+
+    @tilefish.extern(
+        by_arch={"sm_103": tilefish.impl(triton=scale_pdl_k, num_warps=4, launch_pdl=True)},
+        fallback=tilefish.impl(triton=scale_plain_k, num_warps=4, launch_pdl=False),
+        grid=lambda N: (tilefish.cdiv(N, 256),),
+    )
+    def mixed_export(x: Tensor[N, f32], y: Out[Tensor[N, f32]], n: N): ...
+
+    (spec_103,) = compile_specs(mixed_export, arch="sm_103")
+    (spec_80,) = compile_specs(mixed_export, arch="sm_80")
+
+    built_103 = build(spec_103, arch="sm_103", fn=scale_pdl_k, cache=False)
+    built_80 = build(spec_80, arch="sm_80", fn=scale_plain_k, cache=False)
+    assert compiler.count == 2
+    assert built_103.launch.launch_pdl is True and built_103.options["launch_pdl"] is True
+    assert built_80.launch.launch_pdl is False and "launch_pdl" not in built_80.options
+
+    out_dir = tmp_path / "m_by_arch"
+    out_dir.mkdir()
+    write_manifest([built_103, built_80], out_dir / "manifest.json", cubins=True)
+    doc = json.loads((out_dir / "manifest.json").read_text())
+    entries_by_arch = {e["arch"]: e for e in doc["kernels"]}
+    assert entries_by_arch["sm_103"]["launch"]["launch_pdl"] is True
+    assert entries_by_arch["sm_103"]["options"]["launch_pdl"] is True
+    assert entries_by_arch["sm_80"]["launch"]["launch_pdl"] is False
+    assert "launch_pdl" not in entries_by_arch["sm_80"]["options"]
+
+    loaded = Manifest.load(out_dir)
+    bk_103 = loaded.built_kernel(spec_103, "sm_103", pinned=True)
+    bk_80 = loaded.built_kernel(spec_80, "sm_80", pinned=True)
+    assert bk_103.launch.launch_pdl is True and bk_103.options["launch_pdl"] is True
+    assert bk_80.launch.launch_pdl is False and "launch_pdl" not in bk_80.options
+
+
 def test_declaration_and_spec_refusals(monkeypatch):
     def fake_host(): ...
 
@@ -495,6 +553,59 @@ def test_cute_capture_launch_detects_pdl_from_sentinel_graph_edge(monkeypatch, e
     assert cap.grid == (4, 1, 1) and cap.block == (128, 1, 1) and cap.shared == 64
     assert cap.pdl is want_pdl
     assert cap.cooperative is False
+
+
+@pytest.mark.parametrize(
+    "nodes, node_types, match",
+    [
+        # 0 user kernels (only the sentinel node)
+        ([0xA001], {0xA001: 0}, r"enqueues 0 operations \(0 kernel launches\)"),
+        # 2 user kernels (sentinel + 2 user kernel nodes)
+        ([0xA001, 0xA002, 0xA003], {0xA001: 0, 0xA002: 0, 0xA003: 0}, r"enqueues 2 operations \(2 kernel launches\)"),
+        # non-kernel node alone (sentinel + 1 memcpy node)
+        ([0xA001, 0xA004], {0xA001: 0, 0xA004: 1}, r"enqueues 1 operations \(0 kernel launches\)"),
+        # user kernel plus a non-kernel node (sentinel + 1 user kernel + 1 memcpy node)
+        ([0xA001, 0xA002, 0xA004], {0xA001: 0, 0xA002: 0, 0xA004: 1}, r"enqueues 2 operations \(1 kernel launches\)"),
+    ],
+)
+def test_cute_capture_launch_refuses_bad_node_counts_and_destroys_graph(monkeypatch, nodes, node_types, match):
+    """Capture graphs with 0 kernels, 2 kernels, or non-kernel nodes raise ``TilefishBuildError`` and destroy the graph."""
+    graph_handle = 0x9002
+    destroyed = []
+
+    class CUresult:
+        CUDA_SUCCESS = 0
+
+    class CUstreamCaptureMode:
+        CU_STREAM_CAPTURE_MODE_RELAXED = 2
+
+    class CUgraphNodeType:
+        CU_GRAPH_NODE_TYPE_KERNEL = 0
+        CU_GRAPH_NODE_TYPE_MEMCPY = 1
+
+    drv = types.SimpleNamespace(
+        CUresult=CUresult,
+        CUstreamCaptureMode=CUstreamCaptureMode,
+        CUgraphNodeType=CUgraphNodeType,
+        CUstream=lambda s: s,
+        cuCtxGetCurrent=lambda: (0, 0xC001),
+        cuModuleLoadData=lambda ptx: (0, 0x5001),
+        cuModuleGetFunction=lambda mod, name: (0, 0x1111),
+        cuModuleUnload=lambda mod: (0,),
+        cuStreamBeginCapture=lambda s, m: (0,),
+        cuLaunchKernel=lambda func, *rest: (0,),
+        cuStreamEndCapture=lambda s: (0, graph_handle),
+        cuGraphGetNodes=lambda g, c: (0, list(nodes), len(nodes)) if c else (0, [], len(nodes)),
+        cuGraphNodeGetType=lambda n: (0, node_types[n]),
+        cuGraphDestroy=lambda g: (destroyed.append(g), (0,))[1],
+    )
+    monkeypatch.setattr(_cute, "_driver", lambda: drv)
+    monkeypatch.setattr(_cuda, "_driver", lambda: drv)
+    monkeypatch.setattr(_cute, "_sentinels", {})
+
+    with pytest.raises(TilefishBuildError, match=match):
+        _cute.capture_launch(lambda: None, stream=0x1234, stem="cute_op")
+    assert destroyed == [graph_handle]
 
 
 def test_launch_pdl_and_global_scratch_are_mutually_exclusive(tmp_path, monkeypatch):

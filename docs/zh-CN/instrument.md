@@ -203,6 +203,7 @@ Triton 3.5.1 带有 Proton 的 kernel 内插桩（`triton.profiler.language.ente
 * **`noinline` jit 函数中的 probe** 会被拒绝（它要记录到 kernel 入口函数的寄存器中）。
 * **预构建 PTX 或 cubin 的 extern 以及 library op**（cuBLASLt、cuDNN）不插桩：这类 plan 步骤不记录任何内容。
 * **容量**：一个 warp 保留它的前 `capacity` 条记录；summary 会说明丢弃了多少条。
+* **Programmatic dependent launch（PDL）**：插桩变体会在 warp 入口注入 `@begin`（以及 warp 0 中的两条 `@calib` 记录），在任意 `gdc_wait()` 之前写入 profile scratch 槽位的 probe 缓冲区。默认单次启动（每次分配新缓冲区并同步读回）与插桩 plan（每个步骤拥有独立的 probe 切片）均不受影响；仅当调用方传入 `tilefish.Probes(buffer=t)` 在同一条 stream 上连续两次 PDL 启动之间复用同一缓冲区且中间未同步收集时，前后两次启动的 probe 记录可能互相覆盖（不影响用户输出张量）。
 
 ## 8. 如何测试
 
