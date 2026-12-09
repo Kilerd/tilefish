@@ -5,6 +5,20 @@ Versions are the Python package `tilefish` on PyPI and the Rust crate `tilefish`
 plan is `tilefish.plan.v1` in both releases below; `docs/en/manifest-schema-3.md` and `docs/en/plan-schema-1.md` specify every field, and
 each section names the release that added it.
 
+## tilefish 0.0.28 (2026-12-10)
+
+Unified PyPI and crates.io bug-fix release (`0.0.28`), verified on **NVIDIA GeForce RTX 5090 (`sm_120`)**. Manifest schema 3, plan schema 1 (`tilefish.plan.v1`), and lock schema (`tilefish.lock.v3`, `COMPILER_RECIPE = 2`) are unchanged; specs, manifests, plan documents, digests, and lock files for existing graphs are byte-identical to 0.0.27.
+
+### Fixes
+
+- **Bound per-stream workspace cache and `OpRunner` stream wrapper cache with LRU (#50)**: per-stream CUDA workspaces in `_native_runtime._workspaces` are now capped at the 8 most recently used stream entries per `(device, kind)` (`kernel_scratch`, `gemm`, `conv`), dropping references to evicted tensors outside the cache lock so PyTorch's caching allocator can reclaim them on each stream's timeline. Per-thread default stream (`0x2`) entries remain exempt from LRU eviction until `clear_caches()` for cross-thread safety under PyTorch's caching allocator, and CUDA graph capture continues to bypass the cache without reading, mutating, or evicting entries. `OpRunner`'s 64-entry raw-stream `ExternalStream` wrapper cache also switches from FIFO to LRU eviction.
+- **Keep another thread's CUDA graph capture valid during `clear_caches()` and `unload_all()` (#51)**: `clear_caches()` and `unload_all()` no longer call whole-device/context synchronization (`torch.cuda.synchronize` / `cuCtxSynchronize`), which previously failed and invalidated concurrent CUDA graph captures on other threads. Both now run under `THREAD_LOCAL` capture mode, refuse up front (releasing nothing) when the calling thread is capturing or when an in-progress plan or JIT-module capture on another thread is still active, complete all per-arena/stream waits and external-stream device drains before releasing resources, release workspaces without waiting (except `0x2`), unload modules outside cache locks, keep the per-context cuBLASLt handle alive (with `CublasLtHandle::existing` exposed in the Rust crate), and bind new threads to the primary context without querying the legacy stream.
+- **Identify non-PyTorch streams by CUDA stream ID in the workspace cache (#52)**: when a raw CUDA stream is destroyed while launches are still queued on it, the driver can hand its handle to a newly created stream. Keying non-PyTorch streams (raw `stream=<int>` and `ExternalStream`) by `cuStreamGetId` instead of raw handle prevents a new stream from reusing an in-flight workspace belonging to a destroyed stream, while keeping zero-driver-call handle keying for the legacy default stream (`0`/`0x1`) and PyTorch pool streams.
+
+### Maintenance & Documentation
+
+- **Runtime follow-ups, known limitations, and test hardening (#54)**: gate `cuStreamGetId` behind a cached CUDA driver `>= 12.0` check returning `TilefishRuntimeError` on older drivers, clarify workspace LRU memory bounds and document single-op replay / `0x2` known limitations in `docs/en/guide/build.md` and `docs/zh-CN/guide/build.md`, and harden CPU/GPU regression tests for workspace LRU, stream identity, and value-identity verification.
+
 ## tilefish 0.0.27 (2026-12-08)
 
 Unified PyPI and crates.io release (`0.0.27`), verified on **NVIDIA GeForce RTX 5090 (`sm_120`)**. Manifest schema 3, plan schema 1 (`tilefish.plan.v1`), and lock schema (`tilefish.lock.v3`, `COMPILER_RECIPE = 2`) are unchanged; specs, manifests, plan documents, digests, and lock files for existing graphs are byte-identical to 0.0.26.
