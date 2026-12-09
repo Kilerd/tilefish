@@ -43,7 +43,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
-from .errors import TilefishBuildError, TilefishDeclarationError
+from .errors import TilefishBuildError, TilefishDeclarationError, TilefishRuntimeError
 
 if TYPE_CHECKING:
     from ._build import BuiltKernel
@@ -538,6 +538,22 @@ def _check(result: Any, what: str) -> Any:
     return check(result, what)
 
 
+def _check_build(result: Any, what: str, stem: str) -> Any:
+    """Like :func:`_check`, but translates CUDA driver errors into :class:`~tilefish.errors.TilefishBuildError`."""
+    try:
+        return _check(result, what)
+    except TilefishRuntimeError as e:
+        raise TilefishBuildError(f"'{stem}': {e}") from e
+
+
+def _cu_error_code(result: Any) -> int:
+    err = result[0] if isinstance(result, tuple) else result
+    try:
+        return int(err)
+    except (TypeError, ValueError):
+        return -1
+
+
 def _node_attribute(drv: Any, node: Any, name: str) -> Any:
     attr = getattr(drv.CUlaunchAttributeID, name, None)
     if attr is None:
@@ -549,37 +565,62 @@ def _node_attribute(drv: Any, node: Any, name: str) -> Any:
 _SENTINEL_NAME = "_tf_pdl_sentinel"
 _SENTINEL_PTX = b".version 7.0\n.target sm_70\n.address_size 64\n.visible .entry _tf_pdl_sentinel() { ret; }\n\0"
 _sentinel_lock = threading.Lock()
-_sentinels: "dict[int, tuple[Any, Any]]" = {}
+_sentinels: "dict[tuple[int, int | None], tuple[Any, Any]]" = {}
 
 
-def _sentinel_function(drv: Any) -> Any:
+def _sentinel_function(drv: Any, stem: str) -> Any:
     """A 1-thread empty kernel loaded once per CUDA context and enqueued ahead of a CuTe host launch during stream capture.
 
     CUDA represents ``CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`` during stream capture as a ``CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC``
     edge from the predecessor kernel node (``cuGraphKernelNodeGetAttribute`` returns ``CUDA_ERROR_INVALID_VALUE`` for it), so capturing a sentinel
     predecessor lets tilefish detect ``use_pdl=True`` reliably via ``cuGraphGetEdges_v2``.
+
+    The cache key pairs ``int(ctx)`` with ``cuCtxGetId(ctx)`` (when available) so destroying and recreating a context at the same pointer address
+    never returns a stale handle. Loading happens inside ``_sentinel_lock`` before stream capture begins to eliminate racing ``cuModuleUnload`` calls.
     """
-    (ctx,) = _check(drv.cuCtxGetCurrent(), "cuCtxGetCurrent")
-    key = int(ctx)
-    if not key:
-        raise TilefishBuildError("no CUDA context is current when capturing a CuTe DSL launch")
+    from . import _native_runtime
+    from ._zero import PTX_JIT_FALLBACK_CODES
+
+    (ctx,) = _check_build(drv.cuCtxGetCurrent(), "cuCtxGetCurrent", stem)
+    ctx_ptr = int(ctx)
+    if not ctx_ptr:
+        raise TilefishBuildError(f"'{stem}': no CUDA context is current when capturing a CuTe DSL launch")
+    get_id = getattr(drv, "cuCtxGetId", None)
+    if get_id is not None:
+        (ctx_id,) = _check_build(get_id(ctx), "cuCtxGetId", stem)
+        key: "tuple[int, int | None]" = (ctx_ptr, int(ctx_id))
+    else:
+        key = (ctx_ptr, None)
     with _sentinel_lock:
         found = _sentinels.get(key)
         if found is not None:
             return found[1]
-    (module,) = _check(drv.cuModuleLoadData(_SENTINEL_PTX), "cuModuleLoadData(_tf_pdl_sentinel)")
-    try:
-        (func,) = _check(drv.cuModuleGetFunction(module, _SENTINEL_NAME.encode("utf-8")), "cuModuleGetFunction(_tf_pdl_sentinel)")
-    except BaseException:
-        drv.cuModuleUnload(module)
-        raise
-    with _sentinel_lock:
-        existing = _sentinels.get(key)
-        if existing is not None:
-            drv.cuModuleUnload(module)
-            return existing[1]
+        load_res = drv.cuModuleLoadData(_SENTINEL_PTX)
+        code = _cu_error_code(load_res)
+        if code in PTX_JIT_FALLBACK_CODES:
+            err = load_res[0] if isinstance(load_res, tuple) else load_res
+            err_name = getattr(err, "name", str(err))
+            raise TilefishBuildError(
+                f"'{stem}': cannot load the CuTe PDL probe sentinel because PTX JIT is unavailable "
+                f"(cuModuleLoadData returned {err_name}, code {code}); enable PTX JIT (unset CUDA_DISABLE_PTX_JIT) "
+                "when building CuTe DSL kernels on sm_90+ with PDL detection"
+            )
+        (module,) = _check_build(load_res, "cuModuleLoadData(_tf_pdl_sentinel)", stem)
+        try:
+            (func,) = _check_build(
+                drv.cuModuleGetFunction(module, _SENTINEL_NAME.encode("utf-8")),
+                "cuModuleGetFunction(_tf_pdl_sentinel)",
+                stem,
+            )
+        except BaseException:
+            try:
+                with _native_runtime.thread_local_capture_mode():
+                    drv.cuModuleUnload(module)
+            except Exception:  # noqa: BLE001 - never mask the original load failure
+                pass
+            raise
         _sentinels[key] = (module, func)
-    return func
+        return func
 
 
 def _edge_is_pdl(drv: Any, graph: Any, src_node: Any, dst_node: Any, stem: str) -> bool:
@@ -596,7 +637,7 @@ def _edge_is_pdl(drv: Any, graph: Any, src_node: Any, dst_node: Any, stem: str) 
             f"'{stem}': the installed cuda-python binding has neither cuGraphGetEdges_v2 nor cuGraphGetEdges, "
             "so programmatic dependent launch cannot be inspected on the captured CuTe launch"
         )
-    res0 = _check(get_edges(graph, 0), what)
+    res0 = _check_build(get_edges(graph, 0), what, stem)
     if len(res0) != 4:  # older 3-element (froms, tos, count) binding without edgeData
         raise TilefishBuildError(
             f"'{stem}': {what} did not return edge dependency data (got {len(res0)} values), "
@@ -605,7 +646,7 @@ def _edge_is_pdl(drv: Any, graph: Any, src_node: Any, dst_node: Any, stem: str) 
     _, _, _, edge_count = res0
     if not edge_count:
         return False
-    froms, tos, edge_data, edge_count = _check(get_edges(graph, edge_count), what)
+    froms, tos, edge_data, edge_count = _check_build(get_edges(graph, edge_count), what, stem)
     prog_type = int(drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC)
     src_id, dst_id = int(src_node), int(dst_node)
     for f, t, data in zip(list(froms)[:edge_count], list(tos)[:edge_count], list(edge_data)[:edge_count]):
@@ -614,42 +655,89 @@ def _edge_is_pdl(drv: Any, graph: Any, src_node: Any, dst_node: Any, stem: str) 
     return False
 
 
-def capture_launch(run: Callable[[], Any], stream: int, stem: str) -> Capture:
+def capture_launch(
+    run: Callable[[], Any],
+    stream: int,
+    stem: str,
+    *,
+    probe_pdl: bool = True,
+    host_ref: "str | None" = None,
+) -> Capture:
     """Run ``run()`` (a call of the compiled host function on ``stream``) while the stream is captured into a CUDA graph, so that the kernel is not
-    launched, and read the one kernel node of the graph (with a preceding sentinel kernel so PDL is detected via ``cuGraphGetEdges_v2``)."""
+    launched, and read the one kernel node of the graph.
+
+    When ``probe_pdl`` is true, a 1-thread sentinel kernel is loaded before capture begins and enqueued ahead of ``run()`` so PDL is detected via
+    ``cuGraphGetEdges_v2``. Pass ``probe_pdl=False`` on ``<sm_90`` devices or explicit non-PDL paths to skip sentinel loading (and PTX JIT) entirely.
+    """
     import ctypes
 
     drv = _driver()
     s = drv.CUstream(stream)
-    sentinel = _sentinel_function(drv)
-    _check(drv.cuStreamBeginCapture(s, drv.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_RELAXED), "cuStreamBeginCapture")
+    sentinel = _sentinel_function(drv, stem) if probe_pdl else None
+    _check_build(drv.cuStreamBeginCapture(s, drv.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_RELAXED), "cuStreamBeginCapture", stem)
+    graph: Any = None
     try:
-        _check(drv.cuLaunchKernel(sentinel, 1, 1, 1, 1, 1, 1, 0, s, 0, 0), "cuLaunchKernel(_tf_pdl_sentinel)")
-        run()
-    finally:
-        (graph,) = _check(drv.cuStreamEndCapture(s), "cuStreamEndCapture")
-    try:
-        _, count = _check(drv.cuGraphGetNodes(graph, 0), "cuGraphGetNodes")
-        nodes, count = _check(drv.cuGraphGetNodes(graph, count), "cuGraphGetNodes")
+        try:
+            if sentinel is not None:
+                _check_build(drv.cuLaunchKernel(sentinel, 1, 1, 1, 1, 1, 1, 0, s, 0, 0), "cuLaunchKernel(_tf_pdl_sentinel)", stem)
+            try:
+                run()
+            except TilefishBuildError:
+                raise
+            except Exception as e:  # noqa: BLE001 - whatever the compiled host function raises
+                ref = f" {host_ref}" if host_ref else ""
+                raise TilefishBuildError(
+                    f"'{stem}': the compiled host function{ref} could not be called: {type(e).__name__}: {e}"
+                ) from e
+        except BaseException:
+            try:
+                end_res = drv.cuStreamEndCapture(s)
+            except BaseException:
+                end_res = None
+            if (
+                isinstance(end_res, tuple)
+                and len(end_res) >= 2
+                and end_res[0] == drv.CUresult.CUDA_SUCCESS
+                and end_res[1] is not None
+                and int(end_res[1])
+            ):
+                graph = end_res[1]
+            raise
+
+        (graph,) = _check_build(drv.cuStreamEndCapture(s), "cuStreamEndCapture", stem)
+        _, count = _check_build(drv.cuGraphGetNodes(graph, 0), "cuGraphGetNodes", stem)
+        nodes, count = _check_build(drv.cuGraphGetNodes(graph, count), "cuGraphGetNodes", stem)
         nodes = list(nodes)[:count]
-        kernels = [n for n in nodes if _check(drv.cuGraphNodeGetType(n), "cuGraphNodeGetType")[0] == drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL]
-        if len(nodes) != 2 or len(kernels) != 2:
+        kernels = [
+            n
+            for n in nodes
+            if _check_build(drv.cuGraphNodeGetType(n), "cuGraphNodeGetType", stem)[0] == drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+        ]
+        expected = 2 if sentinel is not None else 1
+        if len(nodes) != expected or len(kernels) != expected:
+            offset = 1 if sentinel is not None else 0
             raise TilefishBuildError(
-                f"'{stem}': the host function enqueues {max(0, len(nodes) - 1)} operations ({max(0, len(kernels) - 1)} kernel launches): tilefish takes "
-                "a host function that launches one kernel and does nothing else on the stream"
+                f"'{stem}': the host function enqueues {max(0, len(nodes) - offset)} operations ({max(0, len(kernels) - offset)} kernel launches): "
+                "tilefish takes a host function that launches one kernel and does nothing else on the stream"
             )
-        node_params = [(n, _check(drv.cuGraphKernelNodeGetParams(n), "cuGraphKernelNodeGetParams")[0]) for n in kernels]
-        sentinel_id = int(sentinel)
-        sentinel_nodes = [n for n, p in node_params if int(p.func) == sentinel_id]
-        user_nodes = [(n, p) for n, p in node_params if int(p.func) != sentinel_id]
-        if len(sentinel_nodes) != 1 or len(user_nodes) != 1:
-            raise TilefishBuildError(
-                f"'{stem}': expected one sentinel node and one kernel launch in captured graph, found {len(user_nodes)} kernel launches"
-            )
-        sentinel_node = sentinel_nodes[0]
-        node, p = user_nodes[0]
+        if sentinel is not None:
+            node_params = [(n, _check_build(drv.cuGraphKernelNodeGetParams(n), "cuGraphKernelNodeGetParams", stem)[0]) for n in kernels]
+            sentinel_id = int(sentinel)
+            sentinel_nodes = [n for n, p in node_params if int(p.func) == sentinel_id]
+            user_nodes = [(n, p) for n, p in node_params if int(p.func) != sentinel_id]
+            if len(sentinel_nodes) != 1 or len(user_nodes) != 1:
+                raise TilefishBuildError(
+                    f"'{stem}': expected one sentinel node and one kernel launch in captured graph, found {len(user_nodes)} kernel launches"
+                )
+            sentinel_node = sentinel_nodes[0]
+            node, p = user_nodes[0]
+        else:
+            sentinel_node = None
+            node = kernels[0]
+            (p,) = _check_build(drv.cuGraphKernelNodeGetParams(node), "cuGraphKernelNodeGetParams", stem)
+
         func = p.func
-        (name,) = _check(drv.cuFuncGetName(func), "cuFuncGetName")
+        (name,) = _check_build(drv.cuFuncGetName(func), "cuFuncGetName", stem)
         name = name.decode() if isinstance(name, bytes) else str(name)
         sizes: "list[int]" = []
         while True:
@@ -661,7 +749,7 @@ def capture_launch(run: Callable[[], Any], stream: int, stem: str) -> Capture:
         params = tuple(ctypes.string_at(slots[j], sizes[j]) for j in range(len(sizes)))
         cluster = _node_attribute(drv, node, "CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION")
         policy = _node_attribute(drv, node, "CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE")
-        pdl = _edge_is_pdl(drv, graph, sentinel_node, node, stem)
+        pdl = _edge_is_pdl(drv, graph, sentinel_node, node, stem) if sentinel_node is not None else False
         coop = _node_attribute(drv, node, "CU_LAUNCH_ATTRIBUTE_COOPERATIVE")
         return Capture(
             name=name,
@@ -675,7 +763,8 @@ def capture_launch(run: Callable[[], Any], stream: int, stem: str) -> Capture:
             cooperative=bool(int(coop.cooperative)) if coop is not None else False,
         )
     finally:
-        drv.cuGraphDestroy(graph)
+        if graph is not None and int(graph):
+            drv.cuGraphDestroy(graph)
 
 
 def _tensors_of(spec: "CompileSpec", device: Any) -> "list[Any]":
@@ -772,6 +861,7 @@ def build_cute(spec: "CompileSpec", target: CuteTarget, *, arch: "int | str", de
     # the launches: CAPTURES calls of the compiled host function on a captured stream, each with tensors at addresses of their own
     sets = [tensors] + [_tensors_of(spec, tensors[0].device if tensors else torch.device("cuda", index)) for _ in range(CAPTURES - 1)]
     captures = []
+    probe_pdl = cap >= MIN_PDL_ARCH
     with torch.cuda.device(index):
         import cuda.bindings.driver as cuda_driver
 
@@ -781,12 +871,7 @@ def build_cute(spec: "CompileSpec", target: CuteTarget, *, arch: "int | str", de
             def call(args: "list[Any]" = args) -> None:
                 compiled(*_runtime_args(compiled, [*args, cuda_driver.CUstream(stream.cuda_stream)]))
 
-            try:
-                captures.append(capture_launch(call, stream.cuda_stream, spec.stem))
-            except TilefishBuildError:
-                raise
-            except Exception as e:  # noqa: BLE001 - whatever the host function raises
-                raise TilefishBuildError(f"'{spec.stem}': the compiled host function {target.ref} could not be called: {type(e).__name__}: {e}") from e
+            captures.append(capture_launch(call, stream.cuda_stream, spec.stem, probe_pdl=probe_pdl, host_ref=target.ref))
     addresses = [{a.name: int(t.data_ptr()) for a, t in zip(spec.args, ts)} for ts in sets]
     grid, block, shared, cluster, pdl = launch_of(captures, symbol, spec.stem)
     if pdl and cap < MIN_PDL_ARCH:

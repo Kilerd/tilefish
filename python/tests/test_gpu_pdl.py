@@ -14,6 +14,8 @@ No ``from __future__ import annotations`` here: tilefish evaluates annotations a
 import importlib
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 
 import pytest
@@ -501,6 +503,167 @@ def test_cute_dsl_pdl_detection_edges_and_replay(tmp_path, monkeypatch):
         assert edges_on == [(1, 0, 1)]
     finally:
         sys.modules.pop("cute_pdl_fixture", None)
+
+
+def test_cute_pdl_sentinel_survives_context_recreation():
+    """Destroying and recreating a CUDA context gives a new ``cuCtxGetId`` and loads a live sentinel handle."""
+    from tilefish import _cute
+
+    # Ensure primary context is initialized first so CUDA device 0 is ready.
+    _ = torch.zeros(1, device="cuda")
+    (orig_ctx,) = _check(drv.cuCtxGetCurrent(), "cuCtxGetCurrent")
+    (dev,) = _check(drv.cuDeviceGet(0), "cuDeviceGet")
+
+    def _create_ctx():
+        # cuda-python 13 uses cuCtxCreate(CUctxCreateParams(), flags, dev); 12.x uses cuCtxCreate(flags, dev).
+        params_cls = getattr(drv, "CUctxCreateParams", None)
+        if params_cls is not None:
+            try:
+                return _check(drv.cuCtxCreate(params_cls(), 0, dev), "cuCtxCreate")[0]
+            except TypeError:
+                pass
+        return _check(drv.cuCtxCreate(0, dev), "cuCtxCreate")[0]
+
+    ctx1 = _create_ctx()
+    ctx2 = None
+    stream2 = None
+    try:
+        (id1,) = _check(drv.cuCtxGetId(ctx1), "cuCtxGetId")
+        fn1 = _cute._sentinel_function(drv, "ctx_recreate_1")
+        assert (int(ctx1), int(id1)) in _cute._sentinels
+        _check(drv.cuCtxPopCurrent(), "cuCtxPopCurrent")
+        _check(drv.cuCtxDestroy(ctx1), "cuCtxDestroy")
+        ctx1 = None
+
+        ctx2 = _create_ctx()
+        (id2,) = _check(drv.cuCtxGetId(ctx2), "cuCtxGetId")
+        assert int(id2) != int(id1)
+        fn2 = _cute._sentinel_function(drv, "ctx_recreate_2")
+        assert (int(ctx2), int(id2)) in _cute._sentinels
+        assert int(fn2) != 0
+
+        # Prove the sentinel handle for ctx2 is live by capturing a 1-node launch on a stream in ctx2.
+        (stream2,) = _check(drv.cuStreamCreate(0), "cuStreamCreate")
+        _check(drv.cuStreamBeginCapture(stream2, drv.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_RELAXED), "cuStreamBeginCapture")
+        _check(drv.cuLaunchKernel(fn2, 1, 1, 1, 1, 1, 1, 0, stream2, 0, 0), "cuLaunchKernel(_tf_pdl_sentinel)")
+        (graph,) = _check(drv.cuStreamEndCapture(stream2), "cuStreamEndCapture")
+        try:
+            _, count = _check(drv.cuGraphGetNodes(graph, 0), "cuGraphGetNodes")
+            assert count == 1
+        finally:
+            drv.cuGraphDestroy(graph)
+        # Keep fn1 referenced to verify it was cached distinctly from fn2.
+        assert int(fn1) != 0
+    finally:
+        if stream2 is not None:
+            drv.cuStreamDestroy(stream2)
+        if ctx2 is not None:
+            drv.cuCtxPopCurrent()
+            drv.cuCtxDestroy(ctx2)
+        if ctx1 is not None:
+            drv.cuCtxPopCurrent()
+            drv.cuCtxDestroy(ctx1)
+        _check(drv.cuCtxSetCurrent(orig_ctx), "cuCtxSetCurrent")
+
+
+def test_cute_capture_launch_exception_destroys_graph_on_gpu(monkeypatch):
+    """When ``run()`` raises during stream capture on a real GPU, the returned graph is destroyed once and capture ends cleanly."""
+    from tilefish import _cute
+
+    destroyed = []
+    real_drv = drv
+
+    class _DrvProxy:
+        def __getattr__(self, name):
+            return getattr(real_drv, name)
+
+        def cuGraphDestroy(self, graph):
+            res = real_drv.cuGraphDestroy(graph)
+            destroyed.append((int(graph), res[0]))
+            return res
+
+    proxy = _DrvProxy()
+    monkeypatch.setattr(_cute, "_driver", lambda: proxy)
+
+    stream = torch.cuda.Stream()
+    s = real_drv.CUstream(stream.cuda_stream)
+
+    # 1. Normal host exception during valid capture: graph destroyed once, stream left idle, clear error.
+    def boom():
+        raise RuntimeError("gpu host boom")
+
+    with pytest.raises(TilefishBuildError, match=r"could not be called: RuntimeError: gpu host boom"):
+        _cute.capture_launch(boom, stream.cuda_stream, "gpu_exc_op", host_ref="test:boom")
+
+    assert len(destroyed) == 1
+    assert destroyed[0][0] != 0 and destroyed[0][1] == real_drv.CUresult.CUDA_SUCCESS
+    (cap_status,) = _check(real_drv.cuStreamIsCapturing(s), "cuStreamIsCapturing")
+    assert cap_status == real_drv.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_NONE
+
+    # 2. Host function invalidates capture then raises: no cuGraphDestroy, original error preserved, stream left idle.
+    destroyed.clear()
+
+    def invalidate_and_boom():
+        # Calling cuStreamSynchronize on the capturing stream invalidates its capture in RELAXED mode.
+        real_drv.cuStreamSynchronize(s)
+        raise RuntimeError("after invalidate")
+
+    with pytest.raises(TilefishBuildError, match=r"could not be called: RuntimeError: after invalidate"):
+        _cute.capture_launch(invalidate_and_boom, stream.cuda_stream, "gpu_inv_op", host_ref="test:invalidate")
+
+    assert destroyed == []
+    (cap_status,) = _check(real_drv.cuStreamIsCapturing(s), "cuStreamIsCapturing")
+    assert cap_status == real_drv.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_NONE
+
+
+def test_cute_pdl_disable_ptx_jit_subprocess(tmp_path):
+    """Under ``CUDA_DISABLE_PTX_JIT=1`` on ``sm_90+``, sentinel probing raises a clear ``TilefishBuildError`` while ``probe_pdl=False`` succeeds."""
+    if importlib.util.find_spec("cutlass") is None:
+        pytest.skip("nvidia-cutlass-dsl not installed")
+
+    mod_path = tmp_path / "cute_nojit_fixture.py"
+    mod_path.write_text(CUTE_PDL_MODULE)
+
+    script = f"""
+import sys
+sys.path.insert(0, {str(tmp_path)!r})
+import cuda.bindings.driver as cuda_driver
+import torch
+import tilefish
+from tilefish import Out, Tensor, TilefishBuildError, f32, runtime, _cute
+from tilefish.aot import compile_specs
+import cute_nojit_fixture as mod
+
+@tilefish.extern(cute=mod.launch_no_pdl)
+def cute_off(x: Tensor[1024, f32], y: Out[Tensor[1024, f32]]): ...
+
+# 1. Default sm_90+ build requires PTX sentinel -> clear actionable TilefishBuildError (not host-call error)
+try:
+    runtime.export([cute_off], {str(tmp_path / "out_fail")!r})
+except TilefishBuildError as e:
+    msg = str(e)
+    assert "PTX JIT" in msg and "CUDA_DISABLE_PTX_JIT" in msg, f"unexpected error: {{msg}}"
+    assert "could not be called" not in msg, f"mislabeled error: {{msg}}"
+else:
+    raise AssertionError("expected TilefishBuildError under CUDA_DISABLE_PTX_JIT=1 on sm_90+")
+
+# 2. Explicit non-PDL capture path (probe_pdl=False) skips sentinel loading and succeeds with 0 PTX JIT
+(spec,) = compile_specs(cute_off)
+compiled, tensors, stream = _cute.compile_kernel(spec, cute_off.binary, torch.cuda.current_device())
+args = _cute._host_args(cute_off.binary, tensors, spec.stem)
+def call():
+    compiled(*_cute._runtime_args(compiled, [*args, cuda_driver.CUstream(stream.cuda_stream)]))
+cap = _cute.capture_launch(call, stream.cuda_stream, spec.stem, probe_pdl=False, host_ref=cute_off.binary.ref)
+assert cap.pdl is False
+assert cap.grid == (8, 1, 1) and cap.block == (128, 1, 1)
+print("NOJIT_OK")
+"""
+    env = dict(os.environ)
+    env["CUDA_DISABLE_PTX_JIT"] = "1"
+    env["CUDA_CACHE_DISABLE"] = "1"
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "NOJIT_OK" in proc.stdout
 
 
 # -- PDL + global scratch (device-side TMA descriptors) refused; non-PDL control stays clean ---------------------------------------------
