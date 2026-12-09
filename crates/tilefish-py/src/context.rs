@@ -203,6 +203,38 @@ pub(crate) fn stream_is_capturing(py: Python<'_>, stream_ptr: usize, device: Opt
     }
 }
 
+/// The id of the stream a raw `CUstream` handle names (`cuStreamGetId`, CUDA 12.0 and later: unique among the streams
+/// of the process and never given to another one, unlike the handle, which the driver hands to the next stream it makes
+/// as soon as the stream it named is destroyed, even with work still queued on it). The legacy and per-thread default
+/// streams (`0`/`0x1`, `0x2`) answer for the calling thread's current context. When `device` is given and the calling
+/// thread has no current `CUcontext` (`CUDA_ERROR_INVALID_CONTEXT`), that device's active primary context is made
+/// current for the query alone, as [`stream_is_capturing`] does. The handle must name a live stream.
+#[pyfunction]
+#[pyo3(signature = (stream_ptr, device=None))]
+pub(crate) fn stream_id(py: Python<'_>, stream_ptr: usize, device: Option<i32>) -> PyResult<u64> {
+    require_driver(py)?;
+    let mut id: std::ffi::c_ulonglong = 0;
+    // SAFETY: caller provides a live CUstream handle; `id` is a valid out-pointer.
+    match unsafe { sys::cuStreamGetId(stream_ptr as CUstream, &mut id) } {
+        sys::CUresult::CUDA_SUCCESS => Ok(id),
+        sys::CUresult::CUDA_ERROR_INVALID_CONTEXT => {
+            let invalid = || driver_err(py, "cuStreamGetId", DriverError(sys::CUresult::CUDA_ERROR_INVALID_CONTEXT));
+            let Some(dev_idx) = device else {
+                return Err(invalid());
+            };
+            let Some(_guard) = ScopedPrimaryCtx::enter_if_active(py, dev_idx)? else {
+                return Err(invalid());
+            };
+            // SAFETY: `dev_idx`'s primary context is current on this thread; `id` is a valid out-pointer.
+            unsafe { sys::cuStreamGetId(stream_ptr as CUstream, &mut id) }
+                .result()
+                .map_err(|e| driver_err(py, "cuStreamGetId", e))?;
+            Ok(id)
+        }
+        other => Err(driver_err(py, "cuStreamGetId", DriverError(other))),
+    }
+}
+
 /// Set the calling thread's stream-capture interaction mode (`cuThreadExchangeStreamCaptureMode`: `0` global, `1`
 /// thread-local, `2` relaxed) and return the mode it had, or `None` (nothing set) when no CUDA driver is available or
 /// the driver is not initialized in this process (no stream can be capturing then).
