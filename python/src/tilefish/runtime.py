@@ -2102,8 +2102,12 @@ class OpRunner:
         on the launching stream. Shared workspace buffers are cached per device, per kind, and per stream; a stream torch
         did not make (a raw handle, an ``ExternalStream``) is told apart by its id (``cuStreamGetId``), not its handle,
         which the driver hands to a new stream as soon as the stream it named is destroyed, even with launches still
-        queued on it (each ``(device, kind)`` keeps at most the 8 most recently used streams by LRU; per-thread
-        default stream ``0x2`` entries are not evicted by LRU and are released by ``clear_caches()``);
+        queued on it (each ``(device, kind)`` keeps at most the 8 most recently used non-``0x2`` streams by LRU,
+        bounding *allocated* workspace memory; evicted buffers return to PyTorch's caching allocator in
+        ``memory_reserved()``, reclaimed under in-process memory pressure or via ``torch.cuda.empty_cache()`` —
+        when multiple processes share a GPU, call ``empty_cache()`` or bound stream count; per-thread default
+        stream ``0x2`` entries are tracked outside the 8-stream cap, not evicted by LRU, and only replaced on
+        growth or released by ``clear_caches()``);
         concurrent multi-threaded use of the per-thread default stream ``0x2`` is unsafe (PyTorch's caching
         allocator treats every thread's ``0x2`` as one stream — use an explicit ``torch.cuda.Stream()`` per
         thread). While the launching stream is capturing a CUDA graph (``torch.cuda.graph`` /
