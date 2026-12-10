@@ -34,6 +34,10 @@ jobs:
         run: cargo clippy -p tilefish-py --features extension-module --lib -- -D warnings
       - name: Test tilefish and tilefish-capi
         run: cargo test -p tilefish -p tilefish-capi --quiet
+      - name: Compile gpu-gate targets (no-run)
+        env:
+          TILEFISH_GATE_GENERATED: ${{ github.workspace }}/crates/tilefish/tests/fixtures/generated.rs
+        run: cargo test -p tilefish -p tilefish-capi --features gpu-gate --no-run
 
   python:
     runs-on: ubuntu-latest

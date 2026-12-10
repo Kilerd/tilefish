@@ -1082,4 +1082,64 @@ mod tests {
         assert!(!is_per_thread(0x1 as sys::CUstream));
         assert!(!is_per_thread(0x7f00_dead_beef_usize as sys::CUstream));
     }
+
+    #[test]
+    // Reading fields of bindgen's C union `CUlaunchAttributeValue` requires `unsafe`.
+    #[allow(unsafe_code)]
+    fn launch_attributes_covers_all_cluster_and_pdl_combinations() {
+        use sys::CUclusterSchedulingPolicy::CU_CLUSTER_SCHEDULING_POLICY_SPREAD;
+        use sys::CUlaunchAttributeID::{
+            CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE,
+            CU_LAUNCH_ATTRIBUTE_IGNORE, CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+        };
+
+        let assert_ignored = |attr: &sys::CUlaunchAttribute| {
+            assert_eq!(attr.id, CU_LAUNCH_ATTRIBUTE_IGNORE);
+            assert_eq!(attr.pad, [0; 4]);
+            // SAFETY: unused slots are initialized with `CUlaunchAttributeValue { pad: [0; 64] }`.
+            assert_eq!(unsafe { attr.value.pad }, [0; 64]);
+        };
+
+        // 1. (None, false): 0 attributes; all 3 slots remain IGNORE and zero-initialized.
+        let (attrs, num_attrs) = launch_attributes(None, false);
+        assert_eq!(num_attrs, 0);
+        for slot in &attrs {
+            assert_ignored(slot);
+        }
+
+        // 2. (None, true): 1 attribute (PSS = 1); trailing slots remain IGNORE.
+        let (attrs, num_attrs) = launch_attributes(None, true);
+        assert_eq!(num_attrs, 1);
+        assert_eq!(attrs[0].id, CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION);
+        // SAFETY: `attrs[0]` was written with `programmaticStreamSerializationAllowed` active.
+        assert_eq!(unsafe { attrs[0].value.programmaticStreamSerializationAllowed }, 1);
+        assert_ignored(&attrs[1]);
+        assert_ignored(&attrs[2]);
+
+        // 3. (Some([2, 1, 1]), false): 2 attributes (CLUSTER_DIMENSION, SPREAD); trailing slot remains IGNORE.
+        let (attrs, num_attrs) = launch_attributes(Some([2, 1, 1]), false);
+        assert_eq!(num_attrs, 2);
+        assert_eq!(attrs[0].id, CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION);
+        // SAFETY: `attrs[0]` was written with `clusterDim` active.
+        let dim = unsafe { attrs[0].value.clusterDim };
+        assert_eq!([dim.x, dim.y, dim.z], [2, 1, 1]);
+        assert_eq!(attrs[1].id, CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE);
+        // SAFETY: `attrs[1]` was written with `clusterSchedulingPolicyPreference` active.
+        assert_eq!(unsafe { attrs[1].value.clusterSchedulingPolicyPreference }, CU_CLUSTER_SCHEDULING_POLICY_SPREAD);
+        assert_ignored(&attrs[2]);
+
+        // 4. (Some([4, 2, 1]), true): 3 attributes in order (CLUSTER_DIMENSION, SPREAD, PSS = 1).
+        let (attrs, num_attrs) = launch_attributes(Some([4, 2, 1]), true);
+        assert_eq!(num_attrs, 3);
+        assert_eq!(attrs[0].id, CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION);
+        // SAFETY: `attrs[0]` was written with `clusterDim` active.
+        let dim = unsafe { attrs[0].value.clusterDim };
+        assert_eq!([dim.x, dim.y, dim.z], [4, 2, 1]);
+        assert_eq!(attrs[1].id, CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE);
+        // SAFETY: `attrs[1]` was written with `clusterSchedulingPolicyPreference` active.
+        assert_eq!(unsafe { attrs[1].value.clusterSchedulingPolicyPreference }, CU_CLUSTER_SCHEDULING_POLICY_SPREAD);
+        assert_eq!(attrs[2].id, CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION);
+        // SAFETY: `attrs[2]` was written with `programmaticStreamSerializationAllowed` active.
+        assert_eq!(unsafe { attrs[2].value.programmaticStreamSerializationAllowed }, 1);
+    }
 }

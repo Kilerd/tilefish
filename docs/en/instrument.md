@@ -277,6 +277,11 @@ replayed 50 times (`test_gpu_instrument.py::test_what_the_probes_cost`, `-s` pri
 * **A probe in a `noinline` jit function** is refused (it records into registers of the kernel's entry).
 * **Prebuilt PTX or cubin externs and library ops** (cuBLASLt, cuDNN) are not instrumented: a plan step of one records nothing.
 * **Capacity**: a warp keeps its first `capacity` records; the summary says how many were dropped.
+* **Programmatic dependent launch (PDL)**: an instrumented variant injects `@begin` at warp entry (and two `@calib` records in warp 0), writing to the
+  probe buffer in the profile scratch slot before any `gdc_wait()`. Default single launches (which allocate a fresh buffer and synchronize on readback)
+  and instrumented plans (where each step has its own probe slice) are unaffected. Only reusing the same caller buffer (`tilefish.Probes(buffer=t)`)
+  across back-to-back PDL launches on the same stream without synchronizing and collecting in between can let the two launches overwrite each other's
+  probe records (user output tensors are unaffected).
 
 ## 8. How it is tested
 

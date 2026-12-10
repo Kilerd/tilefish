@@ -29,7 +29,14 @@ orders the free behind a kernel that may have run.) A CUDA graph is captured
 with `launch_raw` (or `launch`) and regions: the graph holds the addresses and
 nothing that keeps the memory alive, so it must not be replayed after the memory
 is gone, and a launch of slices on a capturing stream is an error, not a graph,
-whatever the cudarc context. The loaded function's parameter sizes are compared
+whatever the cudarc context. For programmatic dependent launch (`launch_pdl=True`),
+passing `CudaSlice` arguments (`from_cuda`) on the eager single-operator path
+makes cudarc 0.19.10 insert `cuStreamWaitEvent` on each slice's write event
+before the launch, so the downstream PDL kernel waits for the upstream kernel to
+finish (results are correct, with no overlap benefit); to realize PDL overlap
+from Rust, launch over `unsafe DevicePtr::from_raw` regions (eager or in a
+region-backed CUDA graph capture) or run/capture a plan (`PlanRun::launch` /
+`PlanRun::capture`). The loaded function's parameter sizes are compared
 with the ABI of the manifest (`cuFuncGetParamInfo`, as Python's `replay` does), and
 a cubin whose ELF header names another architecture than its entry is refused.
 `cudarc` panics when there is no NVIDIA driver, so `tilefish::driver_available()`

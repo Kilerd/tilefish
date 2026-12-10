@@ -205,7 +205,13 @@ by every safe launch: its one handle names another stream in every thread, so
 a launch on it cannot be ordered against other threads' uses of a slice; use
 `ctx.new_stream()` or `ctx.default_stream()`. `unsafe` is needed in exactly two places: vouching for a raw device
 region, which is also how CUDA graphs are captured (with `launch_raw`), and
-launching on a raw `CUstream`. See the crate docs for the exact contracts.
+launching on a raw `CUstream`. Likewise, for programmatic dependent launch
+(`launch_pdl=True`), eager single-operator launches over `CudaSlice`
+(`from_cuda`) insert cudarc 0.19.10's `cuStreamWaitEvent` on each slice's write
+event, serializing the downstream kernel behind the upstream one (correct
+results, no overlap); use `unsafe DevicePtr::from_raw` regions (eager or
+region-backed CUDA graph capture) or `PlanRun::launch` / `PlanRun::capture` to
+get PDL overlap. See the crate docs for the exact contracts.
 
 **In a workspace that uses cudarc itself.** The crate needs cudarc 0.19.10 or a
 later 0.19 release: it hands the driver the function a `CudaFunction` holds

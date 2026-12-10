@@ -283,7 +283,10 @@ kernels on the stream retire; tilefish does not rewrite or statically analyze ke
   `launch_dependents` early and compare outputs bit-for-bit with `launch_pdl=True` vs `launch_pdl=False` (note that `compute-sanitizer --tool racecheck`
   checks intra-kernel shared-memory hazards only and does not detect cross-grid global-memory PDL races).
 * Calling `tl.extra.cuda.gdc_launch_dependents()` / `griddepcontrol.launch_dependents;` / `cudaTriggerProgrammaticLaunchCompletion()` in the
-  **producer** kernel when it wants to trigger a downstream PDL kernel early (this is orthogonal to `launch_pdl=True` on the producer itself).
+  **producer** kernel when it wants to trigger a downstream PDL kernel early (this is orthogonal to `launch_pdl=True` on the producer itself). When
+  the downstream consumer is an external (non-tilefish) PDL kernel (such as an external GEMM library), overlap safety likewise requires that
+  downstream kernel not to write any global memory that upstream kernels are still accessing—or that the stream just freed and recycled—before its
+  own `cudaGridDependencySynchronize()` / `griddepcontrol.wait`.
 
 **A pinned cuBLASLt GEMM.** `@tilefish.library("gemm", acc=f32, impl="cublaslt.gemm")` over `(a: Tensor[M, K, bf16], b: Tensor[N, K, bf16]) ->
 Tensor[M, N, bf16]` computes `a @ b.T` with an f32 accumulator and one rounding (`impl="cublaslt.gemm_bias"` adds `bias: Tensor[N, bf16]`, added in f32 before it).
